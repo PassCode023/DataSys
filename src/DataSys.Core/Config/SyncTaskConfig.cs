@@ -23,4 +23,13 @@ public sealed record SyncTaskConfig(
 
     /// <summary>复制完成后回读目标校验哈希（防传输损坏）。默认开。</summary>
     public bool VerifyAfterCopy { get; init; } = true;
+
+    /// <summary>历史版本管理：覆盖/删除前把旧版存入本机历史库。默认开。</summary>
+    public bool EnableHistory { get; init; } = true;
+
+    /// <summary>每个文件最多保留的历史版本份数。</summary>
+    public int HistoryMaxVersions { get; init; } = 10;
+
+    /// <summary>历史版本最大保留天数。</summary>
+    public int HistoryRetentionDays { get; init; } = 90;
 }

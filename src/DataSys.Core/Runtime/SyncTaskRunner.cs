@@ -17,6 +17,7 @@ public sealed class SyncTaskRunner : IDisposable
     private readonly SyncTaskConfig _config;
     private readonly SqliteStateStore _store;
     private readonly ExcludeMatcher _filter;
+    private readonly History.HistoryStore _history;
     private readonly ISyncLogger _log;
     private readonly TimeSpan[] _retryDelays;
 
@@ -44,6 +45,10 @@ public sealed class SyncTaskRunner : IDisposable
         _filter = new ExcludeMatcher(config.ExcludePatterns);
         _log = logger ?? new NullLogger();
         _retryDelays = retryDelays ?? DefaultRetryDelays;
+        // 历史版本库与状态库同根（%APPDATA%\DataSys\state\history\任务名\…），测试亦随沙盒目录隔离
+        _history = new History.HistoryStore(
+            Path.Combine(Path.GetDirectoryName(Path.GetFullPath(stateDbPath))!, "history"),
+            config.Name, config.HistoryMaxVersions, TimeSpan.FromDays(config.HistoryRetentionDays), _log);
         _status = new SyncTaskStatus(SyncTaskState.Idle, null, null);
     }
 
@@ -163,7 +168,11 @@ public sealed class SyncTaskRunner : IDisposable
         try
         {
             var result = SyncPass.Run(_config.Mode, _config.LocalPath, _config.RemotePath, _store, _filter,
-                new SyncPassOptions { VerifyAfterCopy = _config.VerifyAfterCopy });
+                new SyncPassOptions
+                {
+                    VerifyAfterCopy = _config.VerifyAfterCopy,
+                    History = _config.EnableHistory ? _history : null,
+                });
             var summary = SyncPassSummary.From(DateTime.UtcNow, result);
             _status = new SyncTaskStatus(SyncTaskState.Idle, summary.CompletedAtUtc, summary);
             PassCompleted?.Invoke(this, new PassCompletedEventArgs(summary));

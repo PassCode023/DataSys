@@ -86,7 +86,7 @@ public static class SyncExecutor
         {
             try
             {
-                Delete(localRoot, remoteRoot, action, store, log);
+                Delete(localRoot, remoteRoot, action, store, log, options);
                 deleted++;
             }
             catch (Exception ex)
@@ -150,6 +150,8 @@ public static class SyncExecutor
 
         if (Directory.Exists(dst))
             Directory.Delete(dst, recursive: true);          // 目标处是同名目录 → 让位（类型冲突场景）
+        if (File.Exists(dst))
+            options.History?.Archive(dstRoot, rel);          // 覆盖前存旧版
         Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
 
         var srcInfo = new FileInfo(src);
@@ -208,6 +210,7 @@ public static class SyncExecutor
 
         if (File.Exists(loserPath))
         {
+            options.History?.Archive(loserRoot, rel);         // 败方旧版进历史库
             var conflictPath = ConflictPath(loserPath);
             File.Move(loserPath, conflictPath);
             conflictName = Path.GetFileName(conflictPath);
@@ -249,7 +252,8 @@ public static class SyncExecutor
 
     // ---------- 删除 ----------
 
-    private static void Delete(string localRoot, string remoteRoot, ActionItem action, IStateStore store, List<string> log)
+    private static void Delete(string localRoot, string remoteRoot, ActionItem action,
+        IStateStore store, List<string> log, SyncPassOptions options)
     {
         var target = action.Kind == ActionKind.DeleteLocal
             ? FullPath(localRoot, action.RelPath)
@@ -261,6 +265,8 @@ public static class SyncExecutor
         }
         else if (File.Exists(target))
         {
+            // 删除前存旧版（按动作方向定位所属一侧）
+            options.History?.Archive(action.Kind == ActionKind.DeleteLocal ? localRoot : remoteRoot, action.RelPath);
             MakeWritable(target);
             File.Delete(target);
         }
