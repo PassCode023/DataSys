@@ -12,6 +12,7 @@ public sealed record SyncPassResult(
     int Copied,
     int Deleted,
     int Conflicts,
+    int Renamed,
     IReadOnlyList<FailedAction> Failures,
     IReadOnlyList<string> LogEntries);
 
@@ -30,15 +31,15 @@ public static class SyncExecutor
         string localRoot, string remoteRoot, IStateStore store, SyncPassOptions? options = null)
     {
         options ??= new SyncPassOptions();
-        int copied = 0, deleted = 0, conflicts = 0;
+        int copied = 0, deleted = 0, conflicts = 0, renamed = 0;
         var failures = new List<FailedAction>();
         var log = new List<string>();
 
-        // 复制/冲突动作按原顺序执行；删除动作统一排后（目录删除再排最后、由深到浅）
+        // 复制/冲突/重命名动作按原顺序执行；删除动作统一排后（目录删除再排最后、由深到浅）
         var deletes = actions.Where(a => a.Kind is ActionKind.DeleteLocal or ActionKind.DeleteRemote).ToList();
-        var copies = actions.Where(a => !deletes.Contains(a)).ToList();
+        var nonDeletes = actions.Where(a => !deletes.Contains(a)).ToList();
 
-        foreach (var action in copies)
+        foreach (var action in nonDeletes)
         {
             try
             {
@@ -57,6 +58,17 @@ public static class SyncExecutor
                         break;
                     case ActionKind.ConflictRemoteWins:
                         conflicts += ResolveConflict(remoteRoot, localRoot, action, store, log, options) ? 1 : 0;
+                        break;
+                    case ActionKind.RenameRemote:
+                        Rename(remoteRoot, action, store, log);
+                        renamed++;
+                        break;
+                    case ActionKind.RenameLocal:
+                        Rename(localRoot, action, store, log);
+                        renamed++;
+                        break;
+                    case ActionKind.MarkSynced:
+                        store.Upsert([action.Source!]);   // 仅补记基线，无文件操作
                         break;
                 }
             }
@@ -84,7 +96,39 @@ public static class SyncExecutor
             }
         }
 
-        return new SyncPassResult(copied, deleted, conflicts, failures, log);
+        return new SyncPassResult(copied, deleted, conflicts, renamed, failures, log);
+    }
+
+    // ---------- 重命名 ----------
+
+    /// <summary>在指定一侧把 RelPath 移动为 ToPath（源端已改名，对端跟着移动；Move 保留内容与时间戳）。</summary>
+    private static void Rename(string sideRoot, ActionItem action, IStateStore store, List<string> log)
+    {
+        var oldPath = FullPath(sideRoot, action.RelPath);
+        var newPath = FullPath(sideRoot, action.ToPath!);
+
+        if (!File.Exists(oldPath))
+        {
+            if (File.Exists(newPath))
+                return;   // 已移动过（重试/重复执行），幂等成功
+            throw new FileNotFoundException($"重命名源不存在：{oldPath}");
+        }
+
+        if (Directory.Exists(newPath))
+            Directory.Delete(newPath, recursive: true);
+        if (File.Exists(newPath))
+        {
+            MakeWritable(newPath);
+            File.Delete(newPath);   // 目标名被占 → 源端权威覆盖
+        }
+        Directory.CreateDirectory(Path.GetDirectoryName(newPath)!);
+
+        File.Move(oldPath, newPath);
+        File.SetLastWriteTimeUtc(newPath, action.Source!.MtimeUtc);   // 与基线/源端严格一致（真实配对场景本就相同）
+
+        store.Remove([action.RelPath]);
+        store.Upsert([action.Source! with { RelPath = action.ToPath! }]);
+        log.Add($"重命名 {SideName(action.Kind)} {action.RelPath} → {action.ToPath}");
     }
 
     // ---------- 复制 ----------
@@ -254,8 +298,8 @@ public static class SyncExecutor
 
     private static string SideName(ActionKind kind) => kind switch
     {
-        ActionKind.CopyToRemote or ActionKind.DeleteRemote => "本地→远程",
-        ActionKind.CopyToLocal or ActionKind.DeleteLocal => "远程→本地",
+        ActionKind.CopyToRemote or ActionKind.DeleteRemote or ActionKind.RenameRemote => "本地→远程",
+        ActionKind.CopyToLocal or ActionKind.DeleteLocal or ActionKind.RenameLocal => "远程→本地",
         _ => kind.ToString(),
     };
 }

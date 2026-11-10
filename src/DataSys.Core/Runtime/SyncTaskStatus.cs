@@ -16,11 +16,12 @@ public sealed record SyncPassSummary(
     int Copied,
     int Deleted,
     int Conflicts,
+    int Renamed,
     int Failed,
     IReadOnlyList<string> LogEntries)
 {
     public static SyncPassSummary From(DateTime completedAtUtc, SyncPassResult result)
-        => new(completedAtUtc, result.Copied, result.Deleted, result.Conflicts,
+        => new(completedAtUtc, result.Copied, result.Deleted, result.Conflicts, result.Renamed,
             result.Failures.Count, result.LogEntries);
 }
 

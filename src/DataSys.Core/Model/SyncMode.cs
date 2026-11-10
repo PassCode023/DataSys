@@ -27,7 +27,16 @@ public enum ActionKind
 
     /// <summary>冲突/单向覆盖：本地侧内容先存为冲突副本，再用远程内容覆盖本地。</summary>
     ConflictRemoteWins,
+
+    /// <summary>重命名：把远程侧 RelPath 移动为 ToPath（源端已改名，对端跟着改名而非删+重拷）。</summary>
+    RenameRemote,
+
+    /// <summary>重命名：把本地侧 RelPath 移动为 ToPath。</summary>
+    RenameLocal,
+
+    /// <summary>两端内容与元数据已一致但基线缺记/过期：只补记基线，无文件 I/O。</summary>
+    MarkSynced,
 }
 
-/// <summary>一条待执行动作。Source = 复制/胜方条目；删除动作 Source 为 null。</summary>
-public sealed record ActionItem(ActionKind Kind, string RelPath, FileEntry? Source = null);
+/// <summary>一条待执行动作。Source = 复制/胜方/新名条目；删除动作 Source 为 null；重命名动作带 ToPath。</summary>
+public sealed record ActionItem(ActionKind Kind, string RelPath, FileEntry? Source = null, string? ToPath = null);

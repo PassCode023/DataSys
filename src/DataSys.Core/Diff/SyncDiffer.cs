@@ -21,10 +21,28 @@ public static class SyncDiffer
         IReadOnlyDictionary<string, FileEntry> remote)
     {
         var actions = new List<ActionItem>();
+        var consumed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // rename 预配对：一侧路径消失 + 新路径出现且元数据吻合，且对端源路径未动、目标路径空闲
+        // → 对端执行移动（同卷瞬时，不重传内容）。仅文件；目录改名由子文件配对 + 空目录删/建兜底。
+        switch (mode)
+        {
+            case SyncMode.Bidirectional:
+                DetectRenames(baseline, renamedSide: local, otherSide: remote, ActionKind.RenameRemote, actions, consumed);
+                DetectRenames(baseline, renamedSide: remote, otherSide: local, ActionKind.RenameLocal, actions, consumed);
+                break;
+            case SyncMode.ToLocal:
+                DetectRenames(baseline, renamedSide: remote, otherSide: local, ActionKind.RenameLocal, actions, consumed);
+                break;   // 目标端（本地）擅自改名不配对：镜像语义由复活兜底
+            case SyncMode.ToRemote:
+                DetectRenames(baseline, renamedSide: local, otherSide: remote, ActionKind.RenameRemote, actions, consumed);
+                break;
+        }
 
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var key in baseline.Keys.Concat(local.Keys).Concat(remote.Keys))
             paths.Add(key);
+        paths.ExceptWith(consumed);
 
         foreach (var path in paths)
         {
@@ -49,6 +67,48 @@ public static class SyncDiffer
         }
         return actions;
     }
+
+    /// <summary>
+    /// 在 renamedSide 上推断 rename 对（一对一贪心，按路径序保证确定性），
+    /// 成立条件：旧路径在基线且已消失、新路径不在基线、size+mtime 吻合（双方哈希齐则需相等）、
+    /// 对端旧路径未改动、对端新路径空闲。命中则产出对端移动动作并消耗两个路径。
+    /// </summary>
+    private static void DetectRenames(IReadOnlyDictionary<string, FileEntry> baseline,
+        IReadOnlyDictionary<string, FileEntry> renamedSide, IReadOnlyDictionary<string, FileEntry> otherSide,
+        ActionKind renameOnOtherSide, List<ActionItem> actions, ISet<string> consumed)
+    {
+        var deletedPaths = baseline.Keys
+            .Where(p => !baseline[p].IsDir && !renamedSide.ContainsKey(p) && !consumed.Contains(p))
+            .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var createdEntries = renamedSide.Values
+            .Where(e => !e.IsDir && !baseline.ContainsKey(e.RelPath) && !consumed.Contains(e.RelPath))
+            .OrderBy(e => e.RelPath, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        foreach (var oldPath in deletedPaths)
+        {
+            var oldEntry = baseline[oldPath];
+            var match = createdEntries.FirstOrDefault(q =>
+                !consumed.Contains(q.RelPath)
+                && IsRenameMatch(oldEntry, q)
+                && otherSide.TryGetValue(oldPath, out var otherOld)
+                && IsSame(otherOld, oldEntry)
+                && !otherSide.ContainsKey(q.RelPath));
+            if (match is null)
+                continue;
+
+            actions.Add(new ActionItem(renameOnOtherSide, oldPath, match, ToPath: match.RelPath));
+            consumed.Add(oldPath);
+            consumed.Add(match.RelPath);
+        }
+    }
+
+    /// <summary>rename 身份判据：size 相同 + mtime 容差内（双方哈希齐则须相等）。纯元数据，不读文件。</summary>
+    private static bool IsRenameMatch(FileEntry old, FileEntry created)
+        => old.Size == created.Size
+           && Math.Abs((old.MtimeUtc - created.MtimeUtc).Ticks) <= MtimeTolerance.Ticks
+           && (old.Hash is null || created.Hash is null || old.Hash == created.Hash);
 
     // ---------- 双向 ----------
 
@@ -96,6 +156,12 @@ public static class SyncDiffer
                 break;
             case (State.Unchanged, State.Missing):
                 actions.Add(new(ActionKind.DeleteLocal, path));
+                break;
+
+            case (State.New, State.New) when IsSame(l!, r!):
+            case (State.Changed, State.Changed) when IsSame(l!, r!):
+                // 两端已一致（独立同改/首同步已存在相同文件）→ 不冲突，仅补记基线
+                actions.Add(new(ActionKind.MarkSynced, path, l));
                 break;
 
             case (State.New, State.New):
