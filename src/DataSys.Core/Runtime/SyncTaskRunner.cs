@@ -1,0 +1,303 @@
+using DataSys.Core.Config;
+using DataSys.Core.Logging;
+using DataSys.Core.Scan;
+using DataSys.Core.State;
+
+namespace DataSys.Core.Runtime;
+
+/// <summary>
+/// 单个同步任务的运行时：双端 FileSystemWatcher（防抖）+ 周期对账 + 失败退避重试，
+/// 串行执行同步通道。根目录不可达时置 Error 并退避重试（重连恢复）。
+/// </summary>
+public sealed class SyncTaskRunner : IDisposable
+{
+    private static readonly TimeSpan[] DefaultRetryDelays =
+        [TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(45), TimeSpan.FromMinutes(5)];
+
+    private readonly SyncTaskConfig _config;
+    private readonly SqliteStateStore _store;
+    private readonly ExcludeMatcher _filter;
+    private readonly ISyncLogger _log;
+    private readonly TimeSpan[] _retryDelays;
+
+    private readonly object _gate = new();
+    private bool _passRequested;
+    private bool _pollDue;
+    private bool _retryDue;
+    private bool _running;
+    private bool _paused;
+    private int _retryIndex;
+
+    private Thread? _loop;
+    private FileSystemWatcher? _localWatcher;
+    private FileSystemWatcher? _remoteWatcher;
+    private Timer? _debounceTimer;
+    private Timer? _pollTimer;
+    private Timer? _retryTimer;
+    private Timer? _watcherRebuildTimer;
+
+    public SyncTaskRunner(SyncTaskConfig config, string stateDbPath,
+        ISyncLogger? logger = null, TimeSpan[]? retryDelays = null)
+    {
+        _config = config;
+        _store = new SqliteStateStore(stateDbPath);
+        _filter = new ExcludeMatcher(config.ExcludePatterns);
+        _log = logger ?? new NullLogger();
+        _retryDelays = retryDelays ?? DefaultRetryDelays;
+        _status = new SyncTaskStatus(SyncTaskState.Idle, null, null);
+    }
+
+    /// <summary>任务名（来自配置）。</summary>
+    public string Name => _config.Name;
+    public SyncTaskConfig Config => _config;
+
+    private SyncTaskStatus _status;
+    public SyncTaskStatus Status => Volatile.Read(ref _status);
+
+    public event EventHandler<PassCompletedEventArgs>? PassCompleted;
+
+    // ---------- 生命周期 ----------
+
+    public void Start()
+    {
+        lock (_gate)
+        {
+            if (_running) return;
+            _running = true;
+            _paused = false;
+        }
+        StartWatchers();
+        // 防抖计时器：事件到达即重置静默期，静默期满触发一轮通道
+        _debounceTimer = new Timer(_ => TriggerNow(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        _pollTimer = new Timer(_ => { lock (_gate) { _pollDue = true; Pulse(); } },
+            null, TimeSpan.Zero, TimeSpan.FromSeconds(Math.Max(1, _config.PollIntervalSec)));
+        _loop = new Thread(PassLoop) { IsBackground = true, Name = $"datasync-{_config.Name}" };
+        _loop.Start();
+        _log.Info($"任务启动：{_config.Name}（{_config.Mode}）本地={_config.LocalPath} 远程={_config.RemotePath}");
+        TriggerNow();   // 启动即跑首轮对账
+    }
+
+    public void Stop()
+    {
+        Thread? loop;
+        lock (_gate)
+        {
+            if (!_running) return;
+            _running = false;
+            Pulse();
+            loop = _loop;
+        }
+        loop?.Join(TimeSpan.FromSeconds(10));
+        TeardownTimersAndWatchers();
+        SetState(SyncTaskState.Idle);
+        _log.Info($"任务停止：{_config.Name}");
+    }
+
+    public void Pause()
+    {
+        lock (_gate)
+        {
+            if (!_running) return;
+            _paused = true;
+        }
+        SetState(SyncTaskState.Paused);
+        _log.Info($"任务暂停：{_config.Name}");
+    }
+
+    public void Resume()
+    {
+        lock (_gate)
+        {
+            if (!_running) return;
+            _paused = false;
+        }
+        SetState(SyncTaskState.Idle);
+        _log.Info($"任务恢复：{_config.Name}");
+    }
+
+    /// <summary>立即触发一轮通道（跳过防抖）。暂停状态下忽略。</summary>
+    public void TriggerNow()
+    {
+        lock (_gate)
+        {
+            if (!_running || _paused) return;
+            _passRequested = true;
+            Pulse();
+        }
+    }
+
+    public void Dispose()
+    {
+        Stop();
+        _store.Dispose();
+    }
+
+    // ---------- 通道循环 ----------
+
+    private void Pulse()
+    {
+        // 调用方须已持有 _gate
+        Monitor.Pulse(_gate);
+    }
+
+    private void PassLoop()
+    {
+        while (true)
+        {
+            bool run;
+            lock (_gate)
+            {
+                while (_running && !_passRequested && !_pollDue && !_retryDue)
+                    Monitor.Wait(_gate, 500);
+                run = (_passRequested || _pollDue || _retryDue) && _running && !_paused;
+                _passRequested = _pollDue = _retryDue = false;
+            }
+            if (!run) continue;
+            RunOnePass();
+        }
+    }
+
+    private void RunOnePass()
+    {
+        SetState(SyncTaskState.Syncing);
+        try
+        {
+            var result = SyncPass.Run(_config.Mode, _config.LocalPath, _config.RemotePath, _store, _filter);
+            var summary = SyncPassSummary.From(DateTime.UtcNow, result);
+            _status = new SyncTaskStatus(SyncTaskState.Idle, summary.CompletedAtUtc, summary);
+            PassCompleted?.Invoke(this, new PassCompletedEventArgs(summary));
+
+            if (result.Failures.Count > 0)
+            {
+                _log.Warn($"任务 {_config.Name}：{result.Failures.Count} 个动作失败，进入重试（第 {_retryIndex + 1} 次）");
+                ArmRetry();
+            }
+            else
+            {
+                _retryIndex = 0;
+                StopRetryTimer();
+            }
+        }
+        catch (DirectoryNotFoundException ex)
+        {
+            // 根目录不可达（断网/盘符掉线）：置 Error，退避重试等待恢复
+            _log.Error($"任务 {_config.Name}：根目录不可达——{ex.Message}");
+            _status = new SyncTaskStatus(SyncTaskState.Error, null, Status.LastSummary);
+            ArmRetry();
+            RebuildWatchersLater();   // 路径恢复后重挂监听
+        }
+        catch (Exception ex)
+        {
+            _log.Error($"任务 {_config.Name}：通道异常——{ex.Message}");
+            _status = new SyncTaskStatus(SyncTaskState.Error, null, Status.LastSummary);
+            ArmRetry();
+        }
+    }
+
+    // ---------- 监听 ----------
+
+    private void StartWatchers()
+    {
+        TryStartWatcher(_config.LocalPath, ref _localWatcher);
+        TryStartWatcher(_config.RemotePath, ref _remoteWatcher);
+    }
+
+    private void TryStartWatcher(string path, ref FileSystemWatcher? watcher)
+    {
+        try
+        {
+            if (!Directory.Exists(path))
+                return;   // 恢复后由 RebuildWatchersLater 补挂
+            watcher?.Dispose();
+            watcher = new FileSystemWatcher(path)
+            {
+                IncludeSubdirectories = true,
+                InternalBufferSize = 64 * 1024,
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName
+                               | NotifyFilters.LastWrite | NotifyFilters.Size,
+            };
+            watcher.Created += OnFsEvent;
+            watcher.Changed += OnFsEvent;
+            watcher.Deleted += OnFsEvent;
+            watcher.Renamed += OnFsEvent;
+            watcher.Error += OnWatcherError;
+            watcher.EnableRaisingEvents = true;
+        }
+        catch (Exception ex)
+        {
+            // 监听挂不上（部分网盘映射盘符不支持）→ 靠周期对账兜底
+            _log.Warn($"任务 {_config.Name}：无法监听 {path}（{ex.Message}），依赖轮询兜底");
+        }
+    }
+
+    private void OnFsEvent(object sender, FileSystemEventArgs e)
+    {
+        // 防抖：每次事件把静默计时器往后推，静默期满触发一轮通道
+        _debounceTimer?.Change(Math.Max(50, _config.DebounceMs), Timeout.Infinite);
+    }
+
+    private void OnWatcherError(object sender, ErrorEventArgs e)
+    {
+        _log.Warn($"任务 {_config.Name}：监听中断（缓冲溢出或连接断开），触发全量对账");
+        TriggerNow();
+        RebuildWatchersLater();
+    }
+
+    private void RebuildWatchersLater()
+    {
+        _watcherRebuildTimer?.Dispose();
+        _watcherRebuildTimer = new Timer(_ =>
+        {
+            if (!_running) return;
+            StartWatchers();
+            if (_localWatcher is null || _remoteWatcher is null)
+                RebuildWatchersLater();   // 路径仍未恢复，继续退避重挂
+        }, null, TimeSpan.FromSeconds(2), Timeout.InfiniteTimeSpan);
+    }
+
+    // ---------- 重试 ----------
+
+    private void ArmRetry()
+    {
+        var delay = _retryDelays[Math.Min(_retryIndex, _retryDelays.Length - 1)];
+        _retryIndex++;
+        _retryTimer?.Dispose();
+        _retryTimer = new Timer(_ =>
+        {
+            lock (_gate) { _retryDue = true; Pulse(); }
+        }, null, delay, Timeout.InfiniteTimeSpan);
+    }
+
+    private void StopRetryTimer()
+    {
+        _retryTimer?.Dispose();
+        _retryTimer = null;
+    }
+
+    // ---------- 工具 ----------
+
+    private void SetState(SyncTaskState state)
+    {
+        var current = Status;
+        Volatile.Write(ref _status, current with { State = state });
+    }
+
+    private void TeardownTimersAndWatchers()
+    {
+        _debounceTimer?.Dispose();
+        _pollTimer?.Dispose();
+        _retryTimer?.Dispose();
+        _watcherRebuildTimer?.Dispose();
+        _debounceTimer = _pollTimer = _retryTimer = _watcherRebuildTimer = null;
+        _localWatcher?.Dispose();
+        _remoteWatcher?.Dispose();
+        _localWatcher = _remoteWatcher = null;
+    }
+
+    private sealed class NullLogger : ISyncLogger
+    {
+        public void Info(string message) { }
+        public void Warn(string message) { }
+        public void Error(string message) { }
+    }
+}

@@ -1,0 +1,23 @@
+using DataSys.Core.Exec;
+using DataSys.Core.Model;
+
+namespace DataSys.Core.Config;
+
+/// <summary>单个同步任务的配置。</summary>
+public sealed record SyncTaskConfig(
+    string Name,
+    SyncMode Mode,
+    string LocalPath,
+    string RemotePath)
+{
+    public bool Enabled { get; init; } = true;
+
+    /// <summary>排除通配符（见 ExcludeMatcher 口径）。默认排除引擎临时文件与冲突副本。</summary>
+    public string[] ExcludePatterns { get; init; } = SyncExecutor.DefaultExclusions;
+
+    /// <summary>文件变动后的静默期（防抖），静默期满才跑一轮通道。</summary>
+    public int DebounceMs { get; init; } = 1000;
+
+    /// <summary>周期对账间隔（兜底，网盘映射盘符可能收不到变更通知）。最小 1 秒。</summary>
+    public int PollIntervalSec { get; init; } = 30;
+}
