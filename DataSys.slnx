@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/DataSys.App/DataSys.App.csproj" />
+    <Project Path="src/DataSys.Core/DataSys.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/DataSys.Tests/DataSys.Tests.csproj" />
+  </Folder>
+</Solution>
