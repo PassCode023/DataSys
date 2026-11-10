@@ -1,0 +1,201 @@
+using System.Text.RegularExpressions;
+using DataSys.Core.Exec;
+using DataSys.Core.Model;
+using DataSys.Core.State;
+
+namespace DataSys.Tests;
+
+/// <summary>动作执行器：真实文件系统上的复制/删除/冲突副本/失败收集。</summary>
+public partial class SyncExecutorTests : IDisposable
+{
+    private readonly string _localRoot = TempDir("local");
+    private readonly string _remoteRoot = TempDir("remote");
+    private readonly string _dbPath = TempFile("state.db");
+    private readonly SqliteStateStore _store;
+
+    public SyncExecutorTests()
+    {
+        Directory.CreateDirectory(_localRoot);
+        Directory.CreateDirectory(_remoteRoot);
+        _store = new SqliteStateStore(_dbPath);
+    }
+
+    public void Dispose()
+    {
+        _store.Dispose();
+        try { Directory.Delete(_localRoot, true); } catch { }
+        try { Directory.Delete(_remoteRoot, true); } catch { }
+        try { File.Delete(_dbPath); } catch { }
+    }
+
+    private static string TempDir(string tag) => Path.Combine(Path.GetTempPath(), $"datasync-exec-{tag}-{Guid.NewGuid():N}");
+    private static string TempFile(string name) => Path.Combine(Path.GetTempPath(), $"datasync-exec-{Guid.NewGuid():N}-{name}");
+
+    private string LocalPath(string rel) => Path.Combine(_localRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+    private string RemotePath(string rel) => Path.Combine(_remoteRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+
+    private static FileEntry Entry(string rel, long size = 1, DateTime? mtime = null, bool isDir = false)
+        => new(rel, size, mtime ?? new DateTime(2026, 11, 10, 8, 0, 0, DateTimeKind.Utc), isDir);
+
+    private SyncPassResult Execute(params ActionItem[] actions)
+        => SyncExecutor.Execute(actions, _localRoot, _remoteRoot, _store);
+
+    [Fact]
+    public void 复制到远程_内容与时间戳一致_嵌套父目录自动创建()
+    {
+        var mtime = new DateTime(2026, 11, 9, 6, 30, 0, DateTimeKind.Utc);
+        Directory.CreateDirectory(Path.GetDirectoryName(LocalPath("a/b/c.txt"))!);
+        File.WriteAllText(LocalPath("a/b/c.txt"), "hello");
+        File.SetLastWriteTimeUtc(LocalPath("a/b/c.txt"), mtime);
+
+        var result = Execute(new ActionItem(ActionKind.CopyToRemote, "a/b/c.txt", Entry("a/b/c.txt", 5, mtime)));
+
+        Assert.Equal(1, result.Copied);
+        Assert.Equal("hello", File.ReadAllText(RemotePath("a/b/c.txt")));
+        Assert.Equal(mtime, File.GetLastWriteTimeUtc(RemotePath("a/b/c.txt")));
+        Assert.Equal(mtime, _store.LoadBaseline()["a/b/c.txt"].MtimeUtc);
+    }
+
+    [Fact]
+    public void 复制目录条目_在对端创建目录()
+    {
+        Directory.CreateDirectory(LocalPath("newdir"));
+
+        Execute(new ActionItem(ActionKind.CopyToRemote, "newdir", Entry("newdir", isDir: true)));
+
+        Assert.True(Directory.Exists(RemotePath("newdir")));
+        Assert.True(_store.LoadBaseline()["newdir"].IsDir);
+    }
+
+    [Fact]
+    public void 删除远程_文件被删_基线条目移除()
+    {
+        File.WriteAllText(RemotePath("x.txt"), "x");
+
+        var result = Execute(new ActionItem(ActionKind.DeleteRemote, "x.txt"));
+
+        Assert.Equal(1, result.Deleted);
+        Assert.False(File.Exists(RemotePath("x.txt")));
+        Assert.False(_store.LoadBaseline().ContainsKey("x.txt"));
+    }
+
+    [Fact]
+    public void 删除已不存在的目标_视为成功不抛异常()
+    {
+        var result = Execute(new ActionItem(ActionKind.DeleteLocal, "gone.txt"));
+
+        Assert.Equal(1, result.Deleted);
+    }
+
+    [Fact]
+    public void 冲突本地胜_远程旧版存为冲突副本_本地内容落位远程()
+    {
+        var t = new DateTime(2026, 11, 10, 9, 0, 0, DateTimeKind.Utc);
+        File.WriteAllText(LocalPath("doc.txt"), "local-new");
+        File.SetLastWriteTimeUtc(LocalPath("doc.txt"), t);
+        File.WriteAllText(RemotePath("doc.txt"), "remote-old");
+
+        var result = Execute(new ActionItem(ActionKind.ConflictLocalWins, "doc.txt", Entry("doc.txt", 9, t)));
+
+        Assert.Equal(1, result.Conflicts);
+        Assert.Equal("local-new", File.ReadAllText(RemotePath("doc.txt")));   // 胜方内容落位
+        var conflictCopy = Directory.GetFiles(_remoteRoot, "doc.conflict-*.txt").Single();
+        Assert.Equal("remote-old", File.ReadAllText(conflictCopy));           // 败方内容保留
+        Assert.Matches(ConflictNamePattern(), Path.GetFileName(conflictCopy));
+        // 冲突副本不进基线（由默认排除规则排除）
+        Assert.DoesNotContain(_store.LoadBaseline().Keys, k => k.StartsWith("doc.conflict-", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [GeneratedRegex(@"^doc\.conflict-\d{8}-\d{6}\.txt$")]
+    private static partial Regex ConflictNamePattern();
+
+    [Fact]
+    public void 冲突远程胜_本地旧版存为冲突副本()
+    {
+        var t = new DateTime(2026, 11, 10, 9, 0, 0, DateTimeKind.Utc);
+        File.WriteAllText(LocalPath("doc.txt"), "local-old");
+        File.WriteAllText(RemotePath("doc.txt"), "remote-new");
+        File.SetLastWriteTimeUtc(RemotePath("doc.txt"), t);
+
+        var result = Execute(new ActionItem(ActionKind.ConflictRemoteWins, "doc.txt", Entry("doc.txt", 9, t)));
+
+        Assert.Equal(1, result.Conflicts);
+        Assert.Equal("remote-new", File.ReadAllText(LocalPath("doc.txt")));
+        Assert.Equal("local-old", File.ReadAllText(Directory.GetFiles(_localRoot, "doc.conflict-*.txt").Single()));
+    }
+
+    [Fact]
+    public void 同名冲突副本已存在时追加序号()
+    {
+        var t = new DateTime(2026, 11, 10, 9, 0, 0, DateTimeKind.Utc);
+        File.WriteAllText(LocalPath("doc.txt"), "v2");
+        File.SetLastWriteTimeUtc(LocalPath("doc.txt"), t);
+        File.WriteAllText(RemotePath("doc.txt"), "v1");
+        var stamp = t.ToLocalTime().ToString("yyyyMMdd-HHmmss");
+        File.WriteAllText(RemotePath($"doc.conflict-{stamp}.txt"), "已有一份");
+
+        Execute(new ActionItem(ActionKind.ConflictLocalWins, "doc.txt", Entry("doc.txt", 2, t)));
+
+        Assert.Equal(2, Directory.GetFiles(_remoteRoot, "doc.conflict-*.txt").Length);
+    }
+
+    [Fact]
+    public void 源文件被占用_复制失败_进失败列表_基线不更新_无临时文件残留()
+    {
+        var src = LocalPath("locked.txt");
+        File.WriteAllText(src, "data");
+        using var lockStream = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.None);   // 独占
+
+        var result = Execute(new ActionItem(ActionKind.CopyToRemote, "locked.txt", Entry("locked.txt", 4)));
+
+        Assert.Single(result.Failures, f => f.Action.RelPath == "locked.txt");
+        Assert.False(_store.LoadBaseline().ContainsKey("locked.txt"));
+        Assert.Empty(Directory.GetFiles(_remoteRoot, "*datasync-tmp*", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public void 目标路径存在同名目录_复制前先清除目录树()
+    {
+        File.WriteAllText(LocalPath("x"), "file");
+        Directory.CreateDirectory(RemotePath("x/sub"));
+        File.WriteAllText(RemotePath("x/sub/inner.txt"), "inner");
+
+        var result = Execute(new ActionItem(ActionKind.CopyToRemote, "x", Entry("x", 4)));
+
+        Assert.Equal(1, result.Copied);
+        Assert.Equal("file", File.ReadAllText(RemotePath("x")));   // x 现在是文件
+    }
+
+    [Fact]
+    public void 基线只为成功动作更新()
+    {
+        var lockedSrc = LocalPath("locked.txt");
+        File.WriteAllText(lockedSrc, "data");
+        File.WriteAllText(LocalPath("ok.txt"), "fine");
+        using var lockStream = new FileStream(lockedSrc, FileMode.Open, FileAccess.Read, FileShare.None);
+
+        var result = Execute(
+            new ActionItem(ActionKind.CopyToRemote, "locked.txt", Entry("locked.txt", 4)),
+            new ActionItem(ActionKind.CopyToRemote, "ok.txt", Entry("ok.txt", 4)));
+
+        var baseline = _store.LoadBaseline();
+        Assert.False(baseline.ContainsKey("locked.txt"));
+        Assert.True(baseline.ContainsKey("ok.txt"));
+        Assert.Single(result.Failures);
+        Assert.Equal(1, result.Copied);
+    }
+
+    [Fact]
+    public void 目录删除排在文件删除之后执行()
+    {
+        Directory.CreateDirectory(RemotePath("sub"));
+        File.WriteAllText(RemotePath("sub/a.txt"), "a");
+
+        var result = Execute(
+            new ActionItem(ActionKind.DeleteRemote, "sub"),        // 故意把目录删除排在前面
+            new ActionItem(ActionKind.DeleteRemote, "sub/a.txt"));
+
+        Assert.Equal(2, result.Deleted);
+        Assert.False(Directory.Exists(RemotePath("sub")));
+    }
+}

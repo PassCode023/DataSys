@@ -8,7 +8,7 @@ namespace DataSys.Core.State;
 /// 基线状态库：记录上次同步成功时每条相对路径的 size + mtimeUtc + isDir。
 /// 路径键统一小写存储（Windows 文件系统大小写不敏感）。
 /// </summary>
-public sealed class SqliteStateStore : IDisposable
+public sealed class SqliteStateStore : IStateStore, IDisposable
 {
     private readonly SqliteConnection _conn;
     private readonly object _lock = new();

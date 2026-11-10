@@ -1,0 +1,237 @@
+using DataSys.Core.Model;
+using DataSys.Core.State;
+
+namespace DataSys.Core.Exec;
+
+/// <summary>单条动作执行失败信息。</summary>
+public sealed record FailedAction(ActionItem Action, string Reason);
+
+/// <summary>一次同步通道的执行结果。</summary>
+public sealed record SyncPassResult(
+    int Copied,
+    int Deleted,
+    int Conflicts,
+    IReadOnlyList<FailedAction> Failures,
+    IReadOnlyList<string> LogEntries);
+
+/// <summary>
+/// 动作执行器：对真实文件系统执行复制/删除/冲突副本，并为成功动作更新基线。
+/// 复制走「临时文件 + 原子改名」，保留源时间戳；被占用文件记为失败留给上层重试，不污染基线。
+/// </summary>
+public static class SyncExecutor
+{
+    public const string TmpSuffix = ".datasync-tmp";
+
+    /// <summary>默认排除规则：引擎自身的临时文件与冲突副本（可被任务配置覆盖）。</summary>
+    public static readonly string[] DefaultExclusions = [$"*{TmpSuffix}", "*.conflict-*"];
+
+    public static SyncPassResult Execute(IReadOnlyList<ActionItem> actions,
+        string localRoot, string remoteRoot, IStateStore store)
+    {
+        int copied = 0, deleted = 0, conflicts = 0;
+        var failures = new List<FailedAction>();
+        var log = new List<string>();
+
+        // 复制/冲突动作按原顺序执行；删除动作统一排后（目录删除再排最后、由深到浅）
+        var deletes = actions.Where(a => a.Kind is ActionKind.DeleteLocal or ActionKind.DeleteRemote).ToList();
+        var copies = actions.Where(a => !deletes.Contains(a)).ToList();
+
+        foreach (var action in copies)
+        {
+            try
+            {
+                switch (action.Kind)
+                {
+                    case ActionKind.CopyToRemote:
+                        Copy(localRoot, remoteRoot, action, store, log);
+                        copied++;
+                        break;
+                    case ActionKind.CopyToLocal:
+                        Copy(remoteRoot, localRoot, action, store, log);
+                        copied++;
+                        break;
+                    case ActionKind.ConflictLocalWins:
+                        conflicts += ResolveConflict(localRoot, remoteRoot, action, store, log) ? 1 : 0;
+                        break;
+                    case ActionKind.ConflictRemoteWins:
+                        conflicts += ResolveConflict(remoteRoot, localRoot, action, store, log) ? 1 : 0;
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                failures.Add(new FailedAction(action, ex.Message));
+                log.Add($"失败 [{action.Kind}] {action.RelPath}：{ex.Message}");
+            }
+        }
+
+        // 目录删除放到最后、由深到浅，保证先删内容再删空壳
+        foreach (var action in deletes
+                     .OrderBy(a => TargetIsDir(localRoot, remoteRoot, a) ? 1 : 0)
+                     .ThenByDescending(a => a.RelPath.Count(c => c == '/')))
+        {
+            try
+            {
+                Delete(localRoot, remoteRoot, action, store, log);
+                deleted++;
+            }
+            catch (Exception ex)
+            {
+                failures.Add(new FailedAction(action, ex.Message));
+                log.Add($"失败 [{action.Kind}] {action.RelPath}：{ex.Message}");
+            }
+        }
+
+        return new SyncPassResult(copied, deleted, conflicts, failures, log);
+    }
+
+    // ---------- 复制 ----------
+
+    private static void Copy(string srcRoot, string dstRoot, ActionItem action, IStateStore store, List<string> log)
+    {
+        var rel = action.RelPath;
+        var src = FullPath(srcRoot, rel);
+        var dst = FullPath(dstRoot, rel);
+
+        if (action.Source!.IsDir)
+        {
+            Directory.CreateDirectory(dst);
+            store.Upsert([new FileEntry(rel, 0, Directory.GetLastWriteTimeUtc(dst), IsDir: true)]);
+            log.Add($"目录 {SideName(action.Kind)} {rel}");
+            return;
+        }
+
+        if (Directory.Exists(dst))
+            Directory.Delete(dst, recursive: true);          // 目标处是同名目录 → 让位（类型冲突场景）
+        Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
+
+        var srcInfo = new FileInfo(src);
+        var tmp = dst + TmpSuffix;
+        try
+        {
+            using (var inStream = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var outStream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                inStream.CopyTo(outStream);
+            }
+            MakeWritable(dst);                                // 目标可能是只读文件（网盘常见）
+            File.Move(tmp, dst, overwrite: true);
+            File.SetLastWriteTimeUtc(dst, srcInfo.LastWriteTimeUtc);
+        }
+        catch
+        {
+            TryDeleteFile(tmp);                               // 不留半个临时文件
+            throw;
+        }
+
+        store.Upsert([new FileEntry(rel, srcInfo.Length, srcInfo.LastWriteTimeUtc, IsDir: false)]);
+        log.Add($"复制 {SideName(action.Kind)} {rel}（{srcInfo.Length} B）");
+    }
+
+    // ---------- 冲突 ----------
+
+    /// <summary>败方内容改名存为冲突副本，胜方内容落位；返回是否产生了冲突副本。</summary>
+    private static bool ResolveConflict(string winnerRoot, string loserRoot, ActionItem action, IStateStore store, List<string> log)
+    {
+        var rel = action.RelPath;
+        var loserPath = FullPath(loserRoot, rel);
+        var madeCopy = false;
+        string? conflictName = null;
+
+        if (File.Exists(loserPath))
+        {
+            var conflictPath = ConflictPath(loserPath);
+            File.Move(loserPath, conflictPath);
+            conflictName = Path.GetFileName(conflictPath);
+            madeCopy = true;
+        }
+        else if (Directory.Exists(loserPath))
+        {
+            Directory.Delete(loserPath, recursive: true);     // 理论上不会出现（比对器已按类型分流），防御处理
+        }
+
+        // 复用普通复制把胜方内容落到败方路径（方向按冲突种类还原，不依赖目录名）
+        var copyAction = action.Kind == ActionKind.ConflictLocalWins
+            ? action with { Kind = ActionKind.CopyToRemote }
+            : action with { Kind = ActionKind.CopyToLocal };
+        Copy(winnerRoot, loserRoot, copyAction, store, log);
+
+        log.Add(madeCopy
+            ? $"冲突 {rel}：败方旧版存为 {conflictName}，胜方内容落位"
+            : $"冲突 {rel}：胜方内容落位");
+        return madeCopy;
+    }
+
+    private static string ConflictPath(string path)
+    {
+        var dir = Path.GetDirectoryName(path)!;
+        var name = Path.GetFileNameWithoutExtension(path);
+        var ext = Path.GetExtension(path);
+        var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+
+        for (var i = 0; ; i++)
+        {
+            var candidate = Path.Combine(dir, i == 0
+                ? $"{name}.conflict-{stamp}{ext}"
+                : $"{name}.conflict-{stamp}-{i}{ext}");
+            if (!File.Exists(candidate))
+                return candidate;
+        }
+    }
+
+    // ---------- 删除 ----------
+
+    private static void Delete(string localRoot, string remoteRoot, ActionItem action, IStateStore store, List<string> log)
+    {
+        var target = action.Kind == ActionKind.DeleteLocal
+            ? FullPath(localRoot, action.RelPath)
+            : FullPath(remoteRoot, action.RelPath);
+
+        if (Directory.Exists(target))
+        {
+            Directory.Delete(target, recursive: true);
+        }
+        else if (File.Exists(target))
+        {
+            MakeWritable(target);
+            File.Delete(target);
+        }
+        // 目标已不存在：幂等成功（可能先前动作已连带删除）
+
+        store.Remove([action.RelPath]);
+        log.Add($"删除 {SideName(action.Kind)} {action.RelPath}");
+    }
+
+    // ---------- 工具 ----------
+
+    private static string FullPath(string root, string rel)
+        => Path.GetFullPath(Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar)));
+
+    private static bool TargetIsDir(string localRoot, string remoteRoot, ActionItem action)
+        => Directory.Exists(action.Kind == ActionKind.DeleteLocal
+            ? FullPath(localRoot, action.RelPath)
+            : FullPath(remoteRoot, action.RelPath));
+
+    private static void MakeWritable(string path)
+    {
+        if (File.Exists(path))
+        {
+            var attr = File.GetAttributes(path);
+            if (attr.HasFlag(FileAttributes.ReadOnly))
+                File.SetAttributes(path, attr & ~FileAttributes.ReadOnly);
+        }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try { if (File.Exists(path)) { MakeWritable(path); File.Delete(path); } }
+        catch { /* 清理尽力而为 */ }
+    }
+
+    private static string SideName(ActionKind kind) => kind switch
+    {
+        ActionKind.CopyToRemote or ActionKind.DeleteRemote => "本地→远程",
+        ActionKind.CopyToLocal or ActionKind.DeleteLocal => "远程→本地",
+        _ => kind.ToString(),
+    };
+}
