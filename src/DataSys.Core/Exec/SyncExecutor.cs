@@ -44,11 +44,11 @@ public static class SyncExecutor
                 {
                     case ActionKind.CopyToRemote:
                         Copy(localRoot, remoteRoot, action, store, log);
-                        copied++;
+                        if (!action.Source!.IsDir) copied++;   // 目录创建不计入复制数
                         break;
                     case ActionKind.CopyToLocal:
                         Copy(remoteRoot, localRoot, action, store, log);
-                        copied++;
+                        if (!action.Source!.IsDir) copied++;
                         break;
                     case ActionKind.ConflictLocalWins:
                         conflicts += ResolveConflict(localRoot, remoteRoot, action, store, log) ? 1 : 0;
