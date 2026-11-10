@@ -24,19 +24,27 @@ public sealed class SqliteStateStore : IStateStore, IDisposable
                 relpath TEXT PRIMARY KEY,
                 size    INTEGER NOT NULL,
                 mtime   INTEGER NOT NULL,
-                isdir   INTEGER NOT NULL
+                isdir   INTEGER NOT NULL,
+                hash    TEXT NULL
             )
             """;
         cmd.ExecuteNonQuery();
+        // 旧版库补列（新库已含）
+        try
+        {
+            cmd.CommandText = "ALTER TABLE baseline ADD COLUMN hash TEXT NULL";
+            cmd.ExecuteNonQuery();
+        }
+        catch (SqliteException) { /* 列已存在 */ }
     }
 
     /// <summary>加载整份基线快照（键为原始大小写，按 OrdinalIgnoreCase 比较）。</summary>
-    public IReadOnlyDictionary<string, FileEntry> LoadBaseline()
+    public Dictionary<string, FileEntry> LoadBaseline()
     {
         lock (_lock)
         {
             using var cmd = _conn.CreateCommand();
-            cmd.CommandText = "SELECT relpath, size, mtime, isdir FROM baseline";
+            cmd.CommandText = "SELECT relpath, size, mtime, isdir, hash FROM baseline";
             using var reader = cmd.ExecuteReader();
             var dict = new Dictionary<string, FileEntry>(StringComparer.OrdinalIgnoreCase);
             while (reader.Read())
@@ -46,7 +54,8 @@ public sealed class SqliteStateStore : IStateStore, IDisposable
                     relPath,
                     reader.GetInt64(1),
                     new DateTime(reader.GetInt64(2), DateTimeKind.Utc),
-                    reader.GetInt32(3) != 0);
+                    reader.GetInt32(3) != 0,
+                    reader.IsDBNull(4) ? null : reader.GetString(4));
             }
             return dict;
         }
@@ -61,19 +70,21 @@ public sealed class SqliteStateStore : IStateStore, IDisposable
             using var cmd = _conn.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = """
-                INSERT INTO baseline(relpath, size, mtime, isdir) VALUES($p, $s, $m, $d)
-                ON CONFLICT(relpath) DO UPDATE SET size=$s, mtime=$m, isdir=$d
+                INSERT INTO baseline(relpath, size, mtime, isdir, hash) VALUES($p, $s, $m, $d, $h)
+                ON CONFLICT(relpath) DO UPDATE SET size=$s, mtime=$m, isdir=$d, hash=$h
                 """;
             var p = cmd.Parameters.AddWithValue("$p", "");
             var s = cmd.Parameters.AddWithValue("$s", 0L);
             var m = cmd.Parameters.AddWithValue("$m", 0L);
             var d = cmd.Parameters.AddWithValue("$d", 0);
+            var h = cmd.Parameters.AddWithValue("$h", DBNull.Value);
             foreach (var e in entries)
             {
                 p.Value = e.RelPath.ToLowerInvariant();
                 s.Value = e.Size;
                 m.Value = e.MtimeUtc.Ticks;
                 d.Value = e.IsDir ? 1 : 0;
+                h.Value = (object?)e.Hash ?? DBNull.Value;
                 cmd.ExecuteNonQuery();
             }
             tx.Commit();

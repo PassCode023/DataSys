@@ -164,5 +164,7 @@ public static class SyncDiffer
     }
 
     private static bool IsSame(FileEntry a, FileEntry b)
-        => a.Size == b.Size && Math.Abs((a.MtimeUtc - b.MtimeUtc).Ticks) <= MtimeTolerance.Ticks;
+        => a.Size == b.Size
+           && (Math.Abs((a.MtimeUtc - b.MtimeUtc).Ticks) <= MtimeTolerance.Ticks
+               || (a.Hash is not null && b.Hash is not null && a.Hash == b.Hash));   // 时间戳碰了但哈希一致 → 未变
 }

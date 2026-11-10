@@ -1,29 +1,98 @@
 using DataSys.Core.Diff;
 using DataSys.Core.Exec;
+using DataSys.Core.Hashing;
 using DataSys.Core.Model;
 using DataSys.Core.Scan;
 using DataSys.Core.State;
 
 namespace DataSys.Core;
 
+/// <summary>单次通道的可选行为。</summary>
+public sealed record SyncPassOptions
+{
+    /// <summary>复制完成后回读目标校验哈希（防传输损坏）。默认开。</summary>
+    public bool VerifyAfterCopy { get; init; } = true;
+
+    /// <summary>历史版本库（覆盖/删除前存版）。null = 不存历史。</summary>
+    public History.HistoryStore? History { get; init; }
+}
+
 /// <summary>
-/// 一次同步通道：扫描两端 → 三方比对 → 执行动作 → 基线清理。
+/// 一次同步通道：扫描两端 → 按需哈希裁决 → 基线清理 → 三方比对 → 执行动作。
 /// 根目录不可达时抛 DirectoryNotFoundException，由上层（任务通道）退避重试。
 /// </summary>
 public static class SyncPass
 {
+    private static readonly TimeSpan MtimeTolerance = TimeSpan.FromSeconds(2);
+
     public static SyncPassResult Run(SyncMode mode, string localRoot, string remoteRoot,
-        IStateStore store, ExcludeMatcher filter)
+        IStateStore store, ExcludeMatcher filter, SyncPassOptions? options = null)
     {
+        options ??= new SyncPassOptions();
         var local = TreeScanner.Scan(localRoot, filter);
         var remote = TreeScanner.Scan(remoteRoot, filter);
+        var baseline = store.LoadBaseline();
+
+        // 按需哈希：size 相同而 mtime 变了 → 哈希裁决内容是否真变；假变更写回原时间戳自愈
+        ResolveHashes(baseline, local, remote, localRoot, remoteRoot);
 
         // 先清理基线遗留，再比对：单向模式下目标端被删的条目当轮移除，
         // 比对时源端即为「新建」，同轮完成复活（真镜像），无需等下一轮。
-        CleanupBaseline(mode, store, local.Keys, remote.Keys);
+        CleanupBaseline(mode, store, baseline, local.Keys, remote.Keys);
 
-        var actions = SyncDiffer.Diff(mode, store.LoadBaseline(), local, remote);
-        return SyncExecutor.Execute(actions, localRoot, remoteRoot, store);
+        var actions = SyncDiffer.Diff(mode, baseline, local, remote);
+        return SyncExecutor.Execute(actions, localRoot, remoteRoot, store, options);
+    }
+
+    /// <summary>
+    /// 按需哈希裁决：仅当「基线有哈希 + 当前文件 size 相同 + mtime 超出容差」才读文件计算。
+    /// 哈希与基线一致（假变更，网盘常见）→ 把基线里的原时间戳写回被碰的一侧，自愈收敛；
+    /// 写不回（只读共享等）→ 维持现状，下一轮继续按需裁决。
+    /// 哈希不一致（真变更）→ 哈希附到当前条目上供比对判等。
+    /// </summary>
+    private static void ResolveHashes(Dictionary<string, FileEntry> baseline,
+        Dictionary<string, FileEntry> local, Dictionary<string, FileEntry> remote,
+        string localRoot, string remoteRoot)
+    {
+        ResolveSide(baseline, local, localRoot);
+        ResolveSide(baseline, remote, remoteRoot);
+    }
+
+    private static void ResolveSide(Dictionary<string, FileEntry> baseline,
+        Dictionary<string, FileEntry> side, string sideRoot)
+    {
+        foreach (var (path, entry) in side.ToList())
+        {
+            if (entry.IsDir || entry.Hash is not null)
+                continue;
+            if (!baseline.TryGetValue(path, out var b) || b.Hash is null || b.IsDir)
+                continue;
+            if (entry.Size != b.Size || Math.Abs((entry.MtimeUtc - b.MtimeUtc).Ticks) <= MtimeTolerance.Ticks)
+                continue;   // 尺寸不同必为真变更；时间戳容差内本来就不算变更
+
+            var hash = FileHasher.HashFile(Path.Combine(sideRoot, path.Replace('/', Path.DirectorySeparatorChar)));
+            if (hash is null)
+                continue;   // 读不了（被占用等）→ 退回元数据口径
+
+            if (hash == b.Hash)
+            {
+                // 假变更：把「正」时间戳写回被碰的一侧（基线不动，避免另一侧被误判为已修改）
+                try
+                {
+                    File.SetLastWriteTimeUtc(
+                        Path.Combine(sideRoot, path.Replace('/', Path.DirectorySeparatorChar)), b.MtimeUtc);
+                    side[path] = entry with { MtimeUtc = b.MtimeUtc, Hash = hash };
+                }
+                catch
+                {
+                    side[path] = entry with { Hash = hash };   // 写不回：保持哈希判等，下轮再试
+                }
+            }
+            else
+            {
+                side[path] = entry with { Hash = hash };   // 真变更：带上哈希供比对判等
+            }
+        }
     }
 
     /// <summary>
@@ -32,12 +101,13 @@ public static class SyncPass
     /// - 单向：目标端缺失的条目移除——比对时源端条目变「新建」，目标被删文件从源端复活（真镜像）。
     /// </summary>
     private static void CleanupBaseline(SyncMode mode, IStateStore store,
+        Dictionary<string, FileEntry> baseline,
         IReadOnlyCollection<string> local, IReadOnlyCollection<string> remote)
     {
         var localSet = new HashSet<string>(local, StringComparer.OrdinalIgnoreCase);
         var remoteSet = new HashSet<string>(remote, StringComparer.OrdinalIgnoreCase);
 
-        var stale = store.LoadBaseline()
+        var stale = baseline
             .Where(kv => mode switch
             {
                 SyncMode.Bidirectional => !localSet.Contains(kv.Key) && !remoteSet.Contains(kv.Key),
@@ -49,6 +119,10 @@ public static class SyncPass
             .ToList();
 
         if (stale.Count > 0)
+        {
+            foreach (var path in stale)
+                baseline.Remove(path);
             store.Remove(stale);
+        }
     }
 }

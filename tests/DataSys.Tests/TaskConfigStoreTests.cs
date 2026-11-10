@@ -17,6 +17,7 @@ public class TaskConfigStoreTests : IDisposable
             {
                 Enabled = false,
                 ExcludePatterns = ["*.tmp", "build/*"],
+                VerifyAfterCopy = false,
             },
         };
 
@@ -36,6 +37,7 @@ public class TaskConfigStoreTests : IDisposable
         var second = loaded[1];
         Assert.Equal(SyncMode.ToLocal, second.Mode);
         Assert.False(second.Enabled);
+        Assert.False(second.VerifyAfterCopy);
         Assert.Contains("*.tmp", second.ExcludePatterns);
     }
 

@@ -20,4 +20,7 @@ public sealed record SyncTaskConfig(
 
     /// <summary>周期对账间隔（兜底，网盘映射盘符可能收不到变更通知）。最小 1 秒。</summary>
     public int PollIntervalSec { get; init; } = 30;
+
+    /// <summary>复制完成后回读目标校验哈希（防传输损坏）。默认开。</summary>
+    public bool VerifyAfterCopy { get; init; } = true;
 }

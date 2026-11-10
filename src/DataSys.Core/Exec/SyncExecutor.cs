@@ -1,3 +1,4 @@
+using DataSys.Core.Hashing;
 using DataSys.Core.Model;
 using DataSys.Core.State;
 
@@ -26,8 +27,9 @@ public static class SyncExecutor
     public static readonly string[] DefaultExclusions = [$"*{TmpSuffix}", "*.conflict-*"];
 
     public static SyncPassResult Execute(IReadOnlyList<ActionItem> actions,
-        string localRoot, string remoteRoot, IStateStore store)
+        string localRoot, string remoteRoot, IStateStore store, SyncPassOptions? options = null)
     {
+        options ??= new SyncPassOptions();
         int copied = 0, deleted = 0, conflicts = 0;
         var failures = new List<FailedAction>();
         var log = new List<string>();
@@ -43,18 +45,18 @@ public static class SyncExecutor
                 switch (action.Kind)
                 {
                     case ActionKind.CopyToRemote:
-                        Copy(localRoot, remoteRoot, action, store, log);
+                        Copy(localRoot, remoteRoot, action, store, log, options);
                         if (!action.Source!.IsDir) copied++;   // 目录创建不计入复制数
                         break;
                     case ActionKind.CopyToLocal:
-                        Copy(remoteRoot, localRoot, action, store, log);
+                        Copy(remoteRoot, localRoot, action, store, log, options);
                         if (!action.Source!.IsDir) copied++;
                         break;
                     case ActionKind.ConflictLocalWins:
-                        conflicts += ResolveConflict(localRoot, remoteRoot, action, store, log) ? 1 : 0;
+                        conflicts += ResolveConflict(localRoot, remoteRoot, action, store, log, options) ? 1 : 0;
                         break;
                     case ActionKind.ConflictRemoteWins:
-                        conflicts += ResolveConflict(remoteRoot, localRoot, action, store, log) ? 1 : 0;
+                        conflicts += ResolveConflict(remoteRoot, localRoot, action, store, log, options) ? 1 : 0;
                         break;
                 }
             }
@@ -87,7 +89,8 @@ public static class SyncExecutor
 
     // ---------- 复制 ----------
 
-    private static void Copy(string srcRoot, string dstRoot, ActionItem action, IStateStore store, List<string> log)
+    private static void Copy(string srcRoot, string dstRoot, ActionItem action, IStateStore store,
+        List<string> log, SyncPassOptions options)
     {
         var rel = action.RelPath;
         var src = FullPath(srcRoot, rel);
@@ -107,13 +110,33 @@ public static class SyncExecutor
 
         var srcInfo = new FileInfo(src);
         var tmp = dst + TmpSuffix;
+        string sourceHash;
         try
         {
             using (var inStream = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.Read))
             using (var outStream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
             {
-                inStream.CopyTo(outStream);
+                // 边拷边算源端 SHA-256（不产生额外读取）
+                using var sha = System.Security.Cryptography.SHA256.Create();
+                var buffer = new byte[1024 * 1024];
+                int read;
+                while ((read = inStream.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    sha.TransformBlock(buffer, 0, read, buffer, 0);
+                    outStream.Write(buffer, 0, read);
+                }
+                sha.TransformFinalBlock([], 0, 0);
+                sourceHash = Convert.ToHexString(sha.Hash!).ToLowerInvariant();
             }
+
+            // 复制后校验：回读目标临时文件比对哈希，防传输/网盘写损坏
+            if (options.VerifyAfterCopy)
+            {
+                var writtenHash = FileHasher.HashFile(tmp);
+                if (writtenHash != sourceHash)
+                    throw new IOException($"复制校验失败：目标哈希 {writtenHash ?? "<读取失败>"} ≠ 源哈希 {sourceHash}");
+            }
+
             MakeWritable(dst);                                // 目标可能是只读文件（网盘常见）
             File.Move(tmp, dst, overwrite: true);
             File.SetLastWriteTimeUtc(dst, srcInfo.LastWriteTimeUtc);
@@ -124,14 +147,15 @@ public static class SyncExecutor
             throw;
         }
 
-        store.Upsert([new FileEntry(rel, srcInfo.Length, srcInfo.LastWriteTimeUtc, IsDir: false)]);
+        store.Upsert([new FileEntry(rel, srcInfo.Length, srcInfo.LastWriteTimeUtc, IsDir: false, Hash: sourceHash)]);
         log.Add($"复制 {SideName(action.Kind)} {rel}（{srcInfo.Length} B）");
     }
 
     // ---------- 冲突 ----------
 
     /// <summary>败方内容改名存为冲突副本，胜方内容落位；返回是否产生了冲突副本。</summary>
-    private static bool ResolveConflict(string winnerRoot, string loserRoot, ActionItem action, IStateStore store, List<string> log)
+    private static bool ResolveConflict(string winnerRoot, string loserRoot, ActionItem action,
+        IStateStore store, List<string> log, SyncPassOptions options)
     {
         var rel = action.RelPath;
         var loserPath = FullPath(loserRoot, rel);
@@ -154,7 +178,7 @@ public static class SyncExecutor
         var copyAction = action.Kind == ActionKind.ConflictLocalWins
             ? action with { Kind = ActionKind.CopyToRemote }
             : action with { Kind = ActionKind.CopyToLocal };
-        Copy(winnerRoot, loserRoot, copyAction, store, log);
+        Copy(winnerRoot, loserRoot, copyAction, store, log, options);
 
         log.Add(madeCopy
             ? $"冲突 {rel}：败方旧版存为 {conflictName}，胜方内容落位"

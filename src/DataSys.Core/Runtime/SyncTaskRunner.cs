@@ -162,7 +162,8 @@ public sealed class SyncTaskRunner : IDisposable
         SetState(SyncTaskState.Syncing);
         try
         {
-            var result = SyncPass.Run(_config.Mode, _config.LocalPath, _config.RemotePath, _store, _filter);
+            var result = SyncPass.Run(_config.Mode, _config.LocalPath, _config.RemotePath, _store, _filter,
+                new SyncPassOptions { VerifyAfterCopy = _config.VerifyAfterCopy });
             var summary = SyncPassSummary.From(DateTime.UtcNow, result);
             _status = new SyncTaskStatus(SyncTaskState.Idle, summary.CompletedAtUtc, summary);
             PassCompleted?.Invoke(this, new PassCompletedEventArgs(summary));
