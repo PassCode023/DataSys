@@ -1,16 +1,78 @@
-namespace DataSys.App;
+using System.Text.Json;
+using DataSys.App;
+using DataSys.App.Gate;
+using DataSys.App.UI;
 
 static class Program
 {
-    /// <summary>
-    ///  The main entry point for the application.
-    /// </summary>
     [STAThread]
-    static void Main()
+    static int Main(string[] args)
     {
-        // To customize application configuration such as set high DPI settings or default font,
-        // see https://aka.ms/applicationconfiguration.
+        if (args.Contains("--verify-layout"))
+            return RunLayoutGate(args);
+
         ApplicationConfiguration.Initialize();
-        Application.Run(new Form1());
-    }    
+        Application.Run(new TrayContext());
+        return 0;
+    }
+
+    /// <summary>
+    /// UI 交付红线门禁：离屏渲染每个窗体（常规尺寸 + 最小尺寸）截图留档，
+    /// 扫描同容器可见控件矩形相交，输出 layout_overlap_count，非 0 返回非零退出码。
+    /// 用法：DataSys.App.exe --verify-layout &lt;截图输出目录&gt;
+    /// </summary>
+    static int RunLayoutGate(string[] args)
+    {
+        var outDir = args.Length > 1 ? args[1] : "screenshots";
+        Directory.CreateDirectory(outDir);
+
+        using var main = new MainForm();
+        using var edit = new TaskEditDialog();
+        using var log = new LogForm();
+
+        (string Name, Form Form)[] forms =
+        {
+            ("MainForm", main),
+            ("TaskEditDialog", edit),
+            ("LogForm", log),
+        };
+
+        var report = new Dictionary<string, object>();
+        var totalOverlaps = 0;
+        foreach (var (name, form) in forms)
+        {
+            form.PerformLayout();
+            var overlaps = LayoutOverlapScanner.Scan(form);
+            totalOverlaps += overlaps.Count;
+
+            Shot(form, Path.Combine(outDir, $"{name}.png"));          // 常规尺寸
+            form.Size = form.MinimumSize;
+            form.PerformLayout();
+            Shot(form, Path.Combine(outDir, $"{name}-min.png"));      // 最小尺寸（红线要求目检）
+
+            report[name] = overlaps.Count == 0
+                ? "OK"
+                : string.Join(" | ", overlaps.Select(o =>
+                    $"{o.Container}: [{o.ControlA}] × [{o.ControlB}] @ {o.Intersection}"));
+        }
+
+        report["layout_overlap_count"] = totalOverlaps;
+        var json = JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true });
+        Console.WriteLine(json);
+        File.WriteAllText(Path.Combine(outDir, "layout-report.json"), json);
+        return totalOverlaps == 0 ? 0 : 1;
+    }
+
+    static void Shot(Form form, string path)
+    {
+        // 离屏真实显示一帧：创建全部子控件句柄并完成实际布局，DrawToBitmap 才能画出子控件
+        form.StartPosition = FormStartPosition.Manual;
+        form.Location = new Point(-20000, -20000);
+        form.Visible = true;
+        Application.DoEvents();
+        using var bitmap = new Bitmap(form.Width, form.Height);
+        form.DrawToBitmap(bitmap, new Rectangle(0, 0, form.Width, form.Height));
+        bitmap.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+        form.Visible = false;
+    }
 }

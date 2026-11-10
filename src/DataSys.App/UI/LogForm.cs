@@ -1,0 +1,60 @@
+namespace DataSys.App.UI;
+
+/// <summary>日志查看窗体：最近日志 + 刷新 + 打开日志目录。</summary>
+public sealed class LogForm : Form
+{
+    private readonly TextBox _content = new()
+    {
+        Multiline = true,
+        ReadOnly = true,
+        Dock = DockStyle.Fill,
+        ScrollBars = ScrollBars.Vertical,
+        Font = new Font("Consolas", 9F),
+        WordWrap = false,
+    };
+    private readonly Button _btnRefresh = new() { Text = "刷新", AutoSize = true };
+    private readonly Button _btnOpenDir = new() { Text = "打开日志目录", AutoSize = true };
+
+    public LogForm()
+    {
+        Text = "同步日志";
+        MinimumSize = new Size(640, 360);
+        Size = new Size(860, 520);
+        StartPosition = FormStartPosition.CenterParent;
+
+        var toolbar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            WrapContents = false,
+            Padding = new Padding(8),
+        };
+        toolbar.Controls.AddRange([_btnRefresh, _btnOpenDir]);
+
+        Controls.Add(_content);
+        Controls.Add(toolbar);
+
+        _btnRefresh.Click += (_, _) => LoadLog();
+        _btnOpenDir.Click += (_, _) =>
+        {
+            System.Diagnostics.Process.Start("explorer.exe", AppPaths.LogDir);
+        };
+
+        LoadLog();
+    }
+
+    private void LoadLog()
+    {
+        var today = Path.Combine(AppPaths.LogDir, $"sync-{DateTime.Now:yyyyMMdd}.log");
+        try
+        {
+            _content.Text = File.Exists(today)
+                ? string.Join(Environment.NewLine, File.ReadAllLines(today).TakeLast(500))
+                : $"今日暂无日志：{today}";
+        }
+        catch (Exception ex)
+        {
+            _content.Text = $"读取日志失败：{ex.Message}";
+        }
+    }
+}
