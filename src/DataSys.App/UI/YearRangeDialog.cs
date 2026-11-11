@@ -2,9 +2,15 @@ using DataSys.Core.Scan;
 
 namespace DataSys.App.UI;
 
-/// <summary>「只同步最近 N 年」生成器：输入 N 与文件夹样式，产出对应的排除规则。</summary>
+/// <summary>
+/// 「只同步最近 N 年」生成器：文件夹名格式为可编辑模板（YYYY=年份，?=任意一个字符），
+/// 下拉内置常用预设，也可完全自定义；带实时预览。
+/// </summary>
 public sealed class YearRangeDialog : Form
 {
+    private const string PresetTimestamp = "YYYY????????";   // 202109110844 这类 12 位时间戳
+    private const string PresetYear = "YYYY";                // 2021 这类纯年份
+
     private readonly NumericUpDown _years = new()
     {
         Minimum = 1,
@@ -12,10 +18,19 @@ public sealed class YearRangeDialog : Form
         Value = 1,
         Dock = DockStyle.Fill,
     };
-    private readonly ComboBox _style = new()
+    private readonly ComboBox _format = new()
     {
-        DropDownStyle = ComboBoxStyle.DropDownList,
+        DropDownStyle = ComboBoxStyle.DropDown,   // 可编辑：预设可直接改
         Dock = DockStyle.Fill,
+    };
+    private readonly Label _preview = new()
+    {
+        AutoSize = false,
+        Height = 28,
+        Dock = DockStyle.Top,
+        TextAlign = ContentAlignment.MiddleLeft,
+        Padding = new Padding(12, 0, 0, 0),
+        ForeColor = SystemColors.GrayText,
     };
     private readonly Button _btnOk = new() { Text = "生成", AutoSize = true };
     private readonly Button _btnCancel = new() { Text = "取消", AutoSize = true };
@@ -29,23 +44,25 @@ public sealed class YearRangeDialog : Form
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
-        MinimumSize = new Size(460, 230);
-        ClientSize = new Size(460, 230);
+        MinimumSize = new Size(460, 300);
+        ClientSize = new Size(460, 300);
         StartPosition = FormStartPosition.CenterParent;
 
-        _style.Items.AddRange(
+        _format.Items.AddRange(
         [
-            "时间戳文件夹（如 202109110844）",
-            "年份文件夹（如 2021）",
+            PresetTimestamp,
+            PresetYear,
         ]);
-        _style.SelectedIndex = 0;
+        _format.Text = PresetTimestamp;
+        _format.TextChanged += (_, _) => UpdatePreview();
+        UpdatePreview();
 
         var hint = new Label
         {
-            Text = $"将排除 {DateTime.Now.Year} 年之前的所有年份条目（2000 年起）。",
+            Text = $"将排除 {DateTime.Now.Year} 年之前的所有年份条目（2000 年起）。格式中 YYYY=年份，?=任意一个字符。",
             Dock = DockStyle.Top,
             AutoSize = false,
-            Height = 28,
+            Height = 30,
             TextAlign = ContentAlignment.MiddleLeft,
             Padding = new Padding(12, 0, 0, 0),
             ForeColor = SystemColors.GrayText,
@@ -61,7 +78,11 @@ public sealed class YearRangeDialog : Form
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         AddRow(grid, "最近年数：", _years);
-        AddRow(grid, "文件夹样式：", _style);
+        AddRow(grid, "文件夹名格式：", _format);
+        grid.RowCount++;
+        grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        grid.Controls.Add(_preview, 0, grid.RowCount - 1);
+        grid.SetColumnSpan(_preview, 2);
 
         var buttons = new FlowLayoutPanel
         {
@@ -100,15 +121,27 @@ public sealed class YearRangeDialog : Form
         grid.Controls.Add(input, 1, row);
     }
 
+    private void UpdatePreview()
+    {
+        var template = _format.Text.Trim();
+        _preview.Text = template.Contains("YYYY")
+            ? $"预览：{template.Replace("YYYY", DateTime.Now.Year.ToString())}"
+            : "预览：格式中需包含 YYYY（4 位年份）";
+    }
+
     private void OnOk()
     {
-        var keepFromYear = DateTime.Now.Year - (int)_years.Value + 1;
-        GeneratedRules = ExclusionSuggestions.YearRangeRules(
-            keepFromYear, timestampFolders: _style.SelectedIndex == 0, oldestYear: 2000);
-        if (GeneratedRules.Length == 0)
+        string template;
+        try
         {
-            MessageBox.Show(this, "没有需要排除的年份（保留范围已覆盖全部）。", "提示",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            template = _format.Text.Trim();
+            var keepFromYear = DateTime.Now.Year - (int)_years.Value + 1;
+            GeneratedRules = ExclusionSuggestions.TemplateYearRules(
+                template, keepFromYear, oldestYear: 2000);
+        }
+        catch (ArgumentException ex)
+        {
+            MessageBox.Show(this, ex.Message, "校验", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
         DialogResult = DialogResult.OK;

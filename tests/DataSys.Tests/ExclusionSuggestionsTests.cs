@@ -30,11 +30,11 @@ public class ExclusionSuggestionsTests
     }
 
     [Fact]
-    public void 只同步最近N年_时间戳样式_生成八问号规则()
+    public void 年份模板_时间戳格式_生成八问号规则()
     {
-        var rules = ExclusionSuggestions.YearRangeRules(keepFromYear: 2026, timestampFolders: true, oldestYear: 2020);
+        var rules = ExclusionSuggestions.TemplateYearRules("YYYY????????", keepFromYear: 2026, oldestYear: 2020);
 
-        // 2020..2025 每年一条：12 位时间戳 = 年(4) + 后 8 位任意
+        // 2020..2025 每年一条：YYYY 替换为年份，? 保留
         Assert.Equal(
         [
             "2020????????", "2021????????", "2022????????", "2023????????", "2024????????", "2025????????",
@@ -42,11 +42,29 @@ public class ExclusionSuggestionsTests
     }
 
     [Fact]
-    public void 只同步最近N年_年份样式_生成裸年份规则()
+    public void 年份模板_裸年份格式_生成年份规则()
     {
-        var rules = ExclusionSuggestions.YearRangeRules(keepFromYear: 2026, timestampFolders: false, oldestYear: 2023);
+        var rules = ExclusionSuggestions.TemplateYearRules("YYYY", keepFromYear: 2026, oldestYear: 2023);
 
         Assert.Equal(["2023", "2024", "2025"], rules);
+    }
+
+    [Fact]
+    public void 年份模板_自定义格式_字面与问号保留年份替换()
+    {
+        Assert.Equal(["备份2020??", "备份2021??"],
+            ExclusionSuggestions.TemplateYearRules("备份YYYY??", keepFromYear: 2022, oldestYear: 2020));
+        Assert.Equal(["2020-MM", "2021-MM"],
+            ExclusionSuggestions.TemplateYearRules("YYYY-MM", keepFromYear: 2022, oldestYear: 2020));
+    }
+
+    [Fact]
+    public void 年份模板_缺少YYYY占位_抛出参数异常()
+    {
+        Assert.Throws<ArgumentException>(
+            () => ExclusionSuggestions.TemplateYearRules("????????????", keepFromYear: 2026, oldestYear: 2020));
+        Assert.Throws<ArgumentException>(
+            () => ExclusionSuggestions.TemplateYearRules("", keepFromYear: 2026, oldestYear: 2020));
     }
 
     [Fact]
@@ -60,6 +78,6 @@ public class ExclusionSuggestionsTests
     [Fact]
     public void 年份范围起点晚于最旧年_不生成任何规则()
     {
-        Assert.Empty(ExclusionSuggestions.YearRangeRules(keepFromYear: 2000, timestampFolders: true, oldestYear: 2020));
+        Assert.Empty(ExclusionSuggestions.TemplateYearRules("YYYY????????", keepFromYear: 2000, oldestYear: 2020));
     }
 }

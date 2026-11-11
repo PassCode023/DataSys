@@ -17,14 +17,19 @@ public static class ExclusionSuggestions
             .ToArray();
 
     /// <summary>
-    /// 「只同步最近 N 年」：为 [oldestYear, keepFromYear-1] 每年生成一条排除规则。
-    /// 时间戳样式（202109110844）→ "年????????"；年份样式（2021）→ "年"。
+    /// 「只同步最近 N 年」（文件夹名格式模板版）：模板中 <c>YYYY</c> 代表 4 位年份，
+    /// <c>?</c> 代表任意一个字符，其余字符按字面匹配（<c>*</c> 原样透传给通配规则）。
+    /// 为 [oldestYear, keepFromYear-1] 每年生成一条规则。
+    /// 模板必须含 YYYY，否则抛 ArgumentException。
     /// </summary>
-    public static string[] YearRangeRules(int keepFromYear, bool timestampFolders, int oldestYear = 2000)
+    public static string[] TemplateYearRules(string template, int keepFromYear, int oldestYear = 2000)
     {
+        if (string.IsNullOrWhiteSpace(template) || !template.Contains("YYYY"))
+            throw new ArgumentException("文件夹名格式模板必须包含 YYYY（4 位年份占位）。", nameof(template));
+
         var rules = new List<string>();
         for (var y = oldestYear; y < keepFromYear; y++)
-            rules.Add(timestampFolders ? $"{y}????????" : y.ToString());
+            rules.Add(template.Replace("YYYY", y.ToString()));
         return [.. rules];
     }
 
