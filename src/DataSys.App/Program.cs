@@ -23,6 +23,19 @@ static class Program
     /// </summary>
     static int RunLayoutGate(string[] args)
     {
+        try
+        {
+            return RunLayoutGateCore(args);
+        }
+        finally
+        {
+            // 离屏显示过的窗体可能残留消息循环，强制清线程保证进程退出（否则 exe 被锁无法重发布）
+            Application.ExitThread();
+        }
+    }
+
+    static int RunLayoutGateCore(string[] args)
+    {
         var outDir = args.Length > 1 ? args[1] : "screenshots";
         Directory.CreateDirectory(outDir);
 
