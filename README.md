@@ -24,7 +24,7 @@
 1. 运行 `DataSys.App.exe`（首次启动自动打开管理器）。
 2. 「新增」任务：填任务名、选模式、选本地/远程目录（即你已映射的盘符路径，如 `Z:\Work`）。
 3. 高级选项：排除规则（每行一个通配符，默认排除 `*.datasync-tmp` 与 `*.conflict-*`）、防抖毫秒、轮询秒、复制后校验、历史版本开关/份数/天数。
-4. 开机自启：`Win+R` → `shell:startup` → 放入 `DataSys.App.exe` 的快捷方式。
+4. 开机自启：勾选主窗体工具条的「开机自启」（或托盘右键菜单同名项）。写入当前用户注册表 Run 键（免管理员），开机后**静默进托盘**不弹窗；再次点击取消。
 
 配置文件：`%APPDATA%\DataSys\tasks.json`；状态库：`%APPDATA%\DataSys\state\`；日志：`%APPDATA%\DataSys\logs\sync-yyyyMMdd.log`。
 

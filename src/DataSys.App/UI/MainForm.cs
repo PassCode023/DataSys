@@ -18,6 +18,13 @@ public sealed class MainForm : Form
     private readonly Button _btnSyncNow = new() { Text = "立即同步", AutoSize = true };
     private readonly Button _btnPauseResume = new() { Text = "暂停", AutoSize = true };
     private readonly Button _btnLog = new() { Text = "查看日志", AutoSize = true };
+    private readonly CheckBox _autostart = new()
+    {
+        Text = "开机自启",
+        AutoSize = true,
+        Checked = AutostartManager.IsEnabled(),
+        Margin = new Padding(12, 9, 3, 3),
+    };
     private readonly ToolStripStatusLabel _statusLabel = new("就绪");
 
     public MainForm(SyncOrchestrator? orchestrator = null)
@@ -38,7 +45,7 @@ public sealed class MainForm : Form
             WrapContents = false,
             Padding = new Padding(8),
         };
-        toolbar.Controls.AddRange([_btnAdd, _btnEdit, _btnDelete, _btnSyncNow, _btnPauseResume, _btnLog]);
+        toolbar.Controls.AddRange([_btnAdd, _btnEdit, _btnDelete, _btnSyncNow, _btnPauseResume, _btnLog, _autostart]);
 
         // 任务列表
         _list.Dock = DockStyle.Fill;
@@ -69,6 +76,19 @@ public sealed class MainForm : Form
         _btnSyncNow.Click += (_, _) => SyncNowSelected();
         _btnPauseResume.Click += (_, _) => PauseResumeSelected();
         _btnLog.Click += (_, _) => ShowLog();
+        _autostart.Click += (_, _) =>
+        {
+            try
+            {
+                AutostartManager.SetEnabled(_autostart.Checked);
+            }
+            catch (Exception ex)
+            {
+                _autostart.Checked = !_autostart.Checked;   // 回滚勾选态
+                MessageBox.Show(this, $"设置开机自启失败：{ex.Message}", "错误",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        };
         _list.DoubleClick += (_, _) => EditSelected();
 
         _refreshTimer.Tick += (_, _) => RefreshRows();

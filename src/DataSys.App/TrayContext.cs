@@ -29,6 +29,25 @@ public sealed class TrayContext : ApplicationContext
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("打开管理器", null, (_, _) => ShowMain());
+        var autostartItem = new ToolStripMenuItem("开机自启")
+        {
+            CheckOnClick = true,
+            Checked = AutostartManager.IsEnabled(),
+        };
+        autostartItem.Click += (_, _) =>
+        {
+            try
+            {
+                AutostartManager.SetEnabled(autostartItem.Checked);
+            }
+            catch (Exception ex)
+            {
+                _log.Error($"设置开机自启失败：{ex.Message}");
+                autostartItem.Checked = !autostartItem.Checked;   // 回滚勾选态
+                MessageBox.Show($"设置开机自启失败：{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        };
+        menu.Items.Add(autostartItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("全部立即同步", null, (_, _) => { foreach (var t in _orchestrator.Tasks) t.TriggerNow(); });
         menu.Items.Add("全部暂停", null, (_, _) => { foreach (var t in _orchestrator.Tasks) t.Pause(); });
@@ -63,7 +82,9 @@ public sealed class TrayContext : ApplicationContext
             MessageBox.Show($"启动同步任务失败：{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
 
-        ShowMain();   // 首启动直接展示管理器，便于配置
+        // --tray（开机自启路径）静默进托盘；正常启动展示管理器便于配置
+        if (!Environment.GetCommandLineArgs().Contains("--tray"))
+            ShowMain();
     }
 
     private void ShowMain()
