@@ -2,5 +2,7 @@
   "MainForm": "OK",
   "TaskEditDialog": "OK",
   "LogForm": "OK",
+  "FolderPickDialog": "OK",
+  "YearRangeDialog": "OK",
   "layout_overlap_count": 0
 }

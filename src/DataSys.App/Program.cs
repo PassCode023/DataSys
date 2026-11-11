@@ -29,12 +29,16 @@ static class Program
         using var main = new MainForm();
         using var edit = new TaskEditDialog();
         using var log = new LogForm();
+        using var pick = new FolderPickDialog();
+        using var year = new YearRangeDialog();
 
         (string Name, Form Form)[] forms =
         {
             ("MainForm", main),
             ("TaskEditDialog", edit),
             ("LogForm", log),
+            ("FolderPickDialog", pick),
+            ("YearRangeDialog", year),
         };
 
         var report = new Dictionary<string, object>();

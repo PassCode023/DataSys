@@ -1,5 +1,6 @@
 using DataSys.Core.Config;
 using DataSys.Core.Model;
+using DataSys.Core.Scan;
 
 namespace DataSys.App.UI;
 
@@ -50,9 +51,9 @@ public sealed class TaskEditDialog : Form
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
-        MinimumSize = new Size(620, 640);   // 固定尺寸对话框：最小=自身（门禁按最小尺寸渲染时不变）
+        MinimumSize = new Size(620, 690);   // 固定尺寸对话框：最小=自身（门禁按最小尺寸渲染时不变）
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(620, 640);
+        ClientSize = new Size(620, 690);
         AutoScaleMode = AutoScaleMode.Dpi;
 
         _mode.Items.AddRange(
@@ -92,7 +93,7 @@ public sealed class TaskEditDialog : Form
         };
         advGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         advGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        AddRow(advGrid, "排除规则（每行一个）：", _exclude);
+        AddRow(advGrid, "排除规则（每行一个）：", ExcludeCell());
         AddRow(advGrid, "", _verifyAfterCopy);
         AddRow(advGrid, "", _enableHistory);
         AddRow(advGrid, "历史保留份数/天：", VersionsDaysRow());
@@ -167,6 +168,91 @@ public sealed class TaskEditDialog : Form
                 box.Text = dialog.SelectedPath;
         };
         return panel;
+    }
+
+    /// <summary>排除规则单元格：规则框 + 快捷按钮行（勾选式选择器 / 常用模板）。</summary>
+    private Control ExcludeCell()
+    {
+        var btnPick = new Button { Text = "勾选要同步的内容…", AutoSize = true };
+        var btnTemplates = new Button { Text = "常用模板 ▾", AutoSize = true };
+        var row = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            WrapContents = false,
+            Padding = new Padding(0, 4, 0, 0),
+        };
+        row.Controls.AddRange([btnPick, btnTemplates]);
+
+        var cell = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            AutoSize = true,
+        };
+        cell.RowStyles.Add(new RowStyle(SizeType.Absolute, 88));   // 规则框
+        cell.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 按钮行
+        _exclude.Dock = DockStyle.Fill;
+        cell.Controls.Add(_exclude, 0, 0);
+        cell.Controls.Add(row, 0, 1);
+
+        btnPick.Click += (_, _) => PickSyncContent();
+        btnTemplates.Click += (_, _) => TemplateMenu().Show(btnTemplates, new Point(0, btnTemplates.Height));
+        return cell;
+    }
+
+    /// <summary>打开勾选器并把未勾选条目翻译成排除规则追加（去重）。</summary>
+    private void PickSyncContent()
+    {
+        using var dialog = new FolderPickDialog(
+            localPathGet: () => _localPath.Text,
+            remotePathGet: () => _remotePath.Text);
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        ApplyGeneratedRules(dialog.GeneratedRules, "勾选结果已写入排除规则");
+    }
+
+    /// <summary>常用模板菜单。</summary>
+    private ContextMenuStrip TemplateMenu()
+    {
+        var menu = new ContextMenuStrip();
+        menu.Items.Add(MakeTemplateItem("临时与备份文件", ["*.tmp", "*.bak", "~$*"]));
+        menu.Items.Add(MakeTemplateItem("系统缩略图", ["Thumbs.db", "desktop.ini"]));
+        var yearItem = new ToolStripMenuItem("只同步最近 N 年…");
+        yearItem.Click += (_, _) => PickYearRange();
+        menu.Items.Add(yearItem);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(MakeTemplateItem("本引擎临时文件（默认已含）", ["*.datasync-tmp", "*.conflict-*"]));
+        return menu;
+    }
+
+    private ToolStripMenuItem MakeTemplateItem(string title, string[] rules)
+    {
+        var item = new ToolStripMenuItem(title);
+        item.Click += (_, _) => ApplyGeneratedRules(rules, $"已追加模板：{title}");
+        return item;
+    }
+
+    /// <summary>「只同步最近 N 年」：打开生成器并把规则去重追加。</summary>
+    private void PickYearRange()
+    {
+        using var dialog = new YearRangeDialog();
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        ApplyGeneratedRules(dialog.GeneratedRules, "年份范围规则已写入排除规则");
+    }
+
+    /// <summary>把生成的规则去重追加进排除框并提示。</summary>
+    private void ApplyGeneratedRules(string[] additions, string successHint)
+    {
+        if (additions.Length == 0) return;
+        var existing = _exclude.Text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            .Select(p => p.Trim())
+            .Where(p => p.Length > 0)
+            .ToList();
+        var merged = ExclusionSuggestions.AppendUnique(existing, additions);
+        var added = merged.Length - existing.Count;
+        _exclude.Text = string.Join(Environment.NewLine, merged);
+        MessageBox.Show(this, added > 0 ? $"{successHint}（新增 {added} 条）" : "规则已存在，未新增。",
+            "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private Control VersionsDaysRow()

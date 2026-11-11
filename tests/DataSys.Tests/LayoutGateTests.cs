@@ -69,10 +69,14 @@ public class LayoutGateTests
         using var main = new MainForm();
         using var edit = new TaskEditDialog();
         using var log = new LogForm();
+        using var pick = new FolderPickDialog();
+        using var year = new YearRangeDialog();
 
         Assert.Equal(0, LayoutOverlapScanner.CountOverlaps(main));
         Assert.Equal(0, LayoutOverlapScanner.CountOverlaps(edit));
         Assert.Equal(0, LayoutOverlapScanner.CountOverlaps(log));
+        Assert.Equal(0, LayoutOverlapScanner.CountOverlaps(pick));
+        Assert.Equal(0, LayoutOverlapScanner.CountOverlaps(year));
     });
 }
 
