@@ -5,14 +5,19 @@ using DataSys.Core.Runtime;
 
 namespace DataSys.App;
 
-/// <summary>托盘常驻宿主：编排器生命周期 + NotifyIcon + 主窗体显隐。</summary>
+/// <summary>托盘常驻宿主：编排器生命周期 + NotifyIcon（闪烁/悬停提示/气泡） + 主窗体显隐。</summary>
 public sealed class TrayContext : ApplicationContext
 {
+    private static readonly TimeSpan BalloonThrottle = TimeSpan.FromSeconds(30);
+
     private readonly SyncOrchestrator _orchestrator;
     private readonly FileSyncLogger _log;
     private readonly NotifyIcon _tray;
     private readonly Mutex _singleInstance;
+    private readonly System.Windows.Forms.Timer _blinkTimer = new() { Interval = 500 };
     private MainForm? _mainForm;
+    private bool _blinkFrame;
+    private DateTime _lastBalloonUtc = DateTime.MinValue;
 
     public TrayContext()
     {
@@ -64,10 +69,28 @@ public sealed class TrayContext : ApplicationContext
         };
         _tray.DoubleClick += (_, _) => ShowMain();
 
-        // 托盘状态随任务刷新
-        var trayTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+        // 状态/悬停提示刷新 + 同步中图标闪烁
+        var trayTimer = new System.Windows.Forms.Timer { Interval = 500 };
         trayTimer.Tick += (_, _) => RefreshTray();
         trayTimer.Start();
+
+        // 有实际动作的通道完成 → 气泡提示（节流防打扰）
+        _orchestrator.PassCompleted += (_, e) =>
+        {
+            var s = e.Summary;
+            if (s.Copied + s.Deleted + s.Conflicts + s.Renamed == 0 && s.Failed == 0) return;
+            if (DateTime.UtcNow - _lastBalloonUtc < BalloonThrottle) return;
+            _lastBalloonUtc = DateTime.UtcNow;
+            if (s.Failed > 0)
+            {
+                ShowBalloon($"{s.Failed} 个动作失败，将自动重试", ToolTipIcon.Warning);
+            }
+            else
+            {
+                ShowBalloon($"同步完成：复制 {s.Copied}，删除 {s.Deleted}，改名 {s.Renamed}，冲突 {s.Conflicts}",
+                    ToolTipIcon.Info);
+            }
+        };
 
         Application.ThreadException += (_, e) => _log.Error($"UI 异常：{e.Exception.Message}");
         TaskScheduler.UnobservedTaskException += (_, e) => { e.SetObserved(); _log.Error($"后台任务异常：{e.Exception.Message}"); };
@@ -87,6 +110,20 @@ public sealed class TrayContext : ApplicationContext
             ShowMain();
     }
 
+    private void ShowBalloon(string text, ToolTipIcon icon, string? title = null)
+    {
+        try
+        {
+            _tray.BalloonTipTitle = title ?? "DataSys";
+            _tray.BalloonTipText = text;
+            _tray.ShowBalloonTip(3000);
+        }
+        catch
+        {
+            // 气泡失败不影响主流程
+        }
+    }
+
     private void ShowMain()
     {
         _mainForm ??= new MainForm(_orchestrator);
@@ -98,15 +135,38 @@ public sealed class TrayContext : ApplicationContext
     private void RefreshTray()
     {
         var tasks = _orchestrator.Tasks;
-        var state = tasks.Any(t => t.Status.State == SyncTaskState.Error) ? TrayState.Error
-            : tasks.Any(t => t.Status.State == SyncTaskState.Syncing) ? TrayState.Syncing
-            : TrayState.Ok;
-        var icon = TrayIcons.AppIcon(state);
-        if (!ReferenceEquals(_tray.Icon, icon))
-            _tray.Icon = icon;
-        var syncing = tasks.Count(t => t.Status.State == SyncTaskState.Syncing);
-        _tray.Text = syncing > 0 ? $"DataSys 同步中（{syncing}）" : "DataSys 文件同步";
+        var syncingCount = tasks.Count(t => t.Status.State == SyncTaskState.Syncing);
+        var hasError = tasks.Any(t => t.Status.State == SyncTaskState.Error);
+
+        // 图标：同步中 → 双帧闪烁；静止 → Ok/Error 语义色
+        Icon target;
+        if (syncingCount > 0)
+        {
+            _blinkFrame = !_blinkFrame;
+            target = TrayIcons.SyncingFrame(_blinkFrame ? 1 : 0);
+        }
+        else
+        {
+            _blinkFrame = false;
+            target = TrayIcons.AppIcon(hasError ? TrayState.Error : TrayState.Ok);
+        }
+        if (!ReferenceEquals(_tray.Icon, target))
+            _tray.Icon = target;
+
+        // 悬停提示（≤63 字符限制）：状态 + 最近一次结果摘要
+        _tray.Text = Truncate(BuildTooltip(syncingCount, hasError, tasks.Count));
     }
+
+    private static string BuildTooltip(int syncingCount, bool hasError, int total)
+    {
+        if (syncingCount > 0)
+            return $"DataSys：{syncingCount} 个任务同步中（共 {total} 个任务）";
+        if (hasError)
+            return $"DataSys：有任务异常，正在自动重试（共 {total} 个任务）";
+        return $"DataSys：全部空闲（{total} 个任务）";
+    }
+
+    private static string Truncate(string text) => text.Length <= 63 ? text : text[..63];
 
     private void ExitApp()
     {

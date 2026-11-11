@@ -28,6 +28,9 @@ public sealed class SyncOrchestrator : IDisposable
         get { lock (_gate) return [.. _runners.Values]; }
     }
 
+    /// <summary>任意任务完成一轮通道时触发（摘要转发，供托盘气泡等 UI 使用）。</summary>
+    public event EventHandler<PassCompletedEventArgs>? PassCompleted;
+
     public SyncTaskRunner? Find(string name)
     {
         lock (_gate) return _runners.GetValueOrDefault(name);
@@ -81,7 +84,9 @@ public sealed class SyncOrchestrator : IDisposable
         // 任务名做文件名安全化 + 散列，避免重名/非法字符冲突
         var safe = string.Concat(config.Name.Select(c => char.IsLetterOrDigit(c) ? c : '_'));
         var db = Path.Combine(_stateDir, $"{safe}-{config.Name.GetHashCode():X8}.db");
-        return new SyncTaskRunner(config, db, _log);
+        var runner = new SyncTaskRunner(config, db, _log);
+        runner.PassCompleted += (_, e) => PassCompleted?.Invoke(this, e);
+        return runner;
     }
 
     public void Dispose()

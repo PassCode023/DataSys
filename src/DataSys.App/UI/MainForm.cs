@@ -35,7 +35,7 @@ public sealed class MainForm : Form
         MinimumSize = new Size(760, 420);
         Size = new Size(960, 560);
         StartPosition = FormStartPosition.CenterScreen;
-        Icon = TrayIcons.AppIcon(TrayState.Ok);
+        Icon = TrayIcons.WindowIcon();   // 与 exe 图标同源（淡蓝双向箭头）
 
         // 顶部工具条
         var toolbar = new FlowLayoutPanel
