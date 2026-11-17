@@ -29,7 +29,7 @@ public sealed class MainForm : Form
     private readonly ToolStripStatusLabel _statusLabel = new("就绪");
     private readonly Label _detailHeader = new()
     {
-        Text = "选中上方任务查看实时进度",
+        Text = "勾选上方任务查看实时进度",
         AutoSize = false,
         Height = 26,
         Dock = DockStyle.Top,
@@ -87,12 +87,13 @@ public sealed class MainForm : Form
         };
         toolbar.Controls.AddRange([_btnAdd, _btnEdit, _btnDelete, _btnSyncNow, _btnPauseResume, _btnLog, _autostart]);
 
-        // 任务列表
+        // 任务列表（复选框勾选 = 选定任务，详情面板跟随勾选项）
         _list.Dock = DockStyle.Fill;
         _list.View = View.Details;
         _list.FullRowSelect = true;
         _list.HideSelection = true;
         _list.MultiSelect = false;
+        _list.CheckBoxes = true;
         _list.Columns.AddRange([
             new ColumnHeader { Text = "任务名", Width = 120 },
             new ColumnHeader { Text = "模式", Width = 130 },
@@ -147,15 +148,26 @@ public sealed class MainForm : Form
         _list.DoubleClick += (_, _) => EditSelected();
 
         _refreshTimer.Tick += (_, _) => { RefreshRows(); UpdateDetails(); UpdateTaskbar(); };
+        _list.ItemChecked += (_, _) => UpdateDetails();
         _refreshTimer.Start();
         RefreshRows();
     }
 
     private SyncTaskRunner? SelectedRunner()
     {
-        if (_list.SelectedItems.Count == 0) return null;
-        var name = _list.SelectedItems[0].Text;
-        return _orchestrator?.Find(name);
+        // 优先勾选项，其次点击选中项
+        if (_list.CheckedItems.Count > 0)
+            return _orchestrator?.Find(_list.CheckedItems[0].Text);
+        if (_list.SelectedItems.Count > 0)
+            return _orchestrator?.Find(_list.SelectedItems[0].Text);
+        return null;
+    }
+
+    private string? SelectedTaskName()
+    {
+        if (_list.CheckedItems.Count > 0) return _list.CheckedItems[0].Text;
+        if (_list.SelectedItems.Count > 0) return _list.SelectedItems[0].Text;
+        return null;
     }
 
     private void AddTask()
@@ -173,7 +185,7 @@ public sealed class MainForm : Form
 
     private void EditSelected()
     {
-        var name = _list.SelectedItems.Count > 0 ? _list.SelectedItems[0].Text : null;
+        var name = SelectedTaskName();
         if (name is null) { Info("请先选中一个任务。"); return; }
 
         var config = LoadConfigs().FirstOrDefault(c => c.Name == name);
@@ -195,7 +207,7 @@ public sealed class MainForm : Form
 
     private void DeleteSelected()
     {
-        var name = _list.SelectedItems.Count > 0 ? _list.SelectedItems[0].Text : null;
+        var name = SelectedTaskName();
         if (name is null) { Info("请先选中一个任务。"); return; }
 
         if (MessageBox.Show(this, $"确定删除任务「{name}」吗？（同步目录中的文件不受影响）",
@@ -317,7 +329,7 @@ public sealed class MainForm : Form
         var runner = SelectedRunner();
         if (runner is null)
         {
-            _detailHeader.Text = "选中上方任务查看实时进度";
+            _detailHeader.Text = "勾选上方任务查看实时进度";
             _detailCurrent.Text = "";
             _detailBar.Visible = false;
             return;
@@ -326,23 +338,40 @@ public sealed class MainForm : Form
         var status = runner.Status;
         var live = status.Live ?? LiveProgress.Empty;
 
-        if (status.State == SyncTaskState.Syncing || live.Phase != SyncProgressPhase.Idle)
+        if (live.Phase == SyncProgressPhase.Execute && live.Total > 0)
         {
-            var totalText = live.Total > 0 ? $"{live.Done}/{live.Total}" : "统计中…";
-            _detailHeader.Text = $"阶段：{PhaseText(live.Phase)}　已完成 {totalText}　最近同步：{FormatTime(status.LastPassAtUtc)}";
+            var rest = Math.Max(0, live.Total - live.Done);
+            var speed = BuildSpeedText(live);
+            _detailHeader.Text = $"阶段：同步执行中　已完成 {live.Done}/{live.Total}（剩余 {rest}）{speed}";
             _detailCurrent.Text = live.CurrentItem is null ? "" : $"正在处理：{live.CurrentItem}";
-            _detailBar.Visible = live.Total > 0;
-            if (live.Total > 0)
-            {
-                _detailBar.Maximum = live.Total;
-                _detailBar.Value = Math.Min(live.Done, live.Total);
-            }
+            _detailBar.Visible = true;
+            _detailBar.Maximum = live.Total;
+            _detailBar.Value = Math.Min(live.Done, live.Total);
+        }
+        else if (status.State == SyncTaskState.Syncing || live.Phase != SyncProgressPhase.Idle)
+        {
+            _detailHeader.Text = $"阶段：{PhaseText(live.Phase)}　统计中…　最近同步：{FormatTime(status.LastPassAtUtc)}";
+            _detailCurrent.Text = "";
+            _detailBar.Visible = false;
+        }
+        else if (live.Total > 0)
+        {
+            // 空闲但保留最近一轮的完整进度信息（不折叠成一行摘要）
+            var elapsedText = live.PassStartedUtc is not null && live.PassEndedUtc is not null
+                ? $"，用时 {(live.PassEndedUtc.Value - live.PassStartedUtc.Value).TotalSeconds:F1} 秒"
+                : "";
+            _detailHeader.Text = $"上轮同步：完成 {live.Done}/{live.Total}{elapsedText}，共 {FormatBytes(live.BytesDone)}　" +
+                                 $"最近同步：{FormatTime(status.LastPassAtUtc)}";
+            _detailCurrent.Text = "";
+            _detailBar.Visible = true;
+            _detailBar.Maximum = Math.Max(1, live.Total);
+            _detailBar.Value = Math.Min(live.Done, _detailBar.Maximum);
         }
         else
         {
             var summary = status.LastSummary;
             _detailHeader.Text = summary is null
-                ? $"空闲　最近同步：尚无"
+                ? "空闲　最近同步：尚无"
                 : $"空闲　最近同步：{FormatTime(status.LastPassAtUtc)}　（复制 {summary.Copied}，删除 {summary.Deleted}，改名 {summary.Renamed}，冲突 {summary.Conflicts}，失败 {summary.Failed}）";
             _detailCurrent.Text = "";
             _detailBar.Visible = false;
@@ -368,6 +397,24 @@ public sealed class MainForm : Form
 
     private static string FormatTime(DateTime? utc)
         => utc is null ? "尚无" : utc.Value.ToLocalTime().ToString("MM-dd HH:mm:ss");
+
+    private static string BuildSpeedText(LiveProgress live)
+    {
+        if (live.PassStartedUtc is null) return "";
+        var seconds = (DateTime.UtcNow - live.PassStartedUtc.Value).TotalSeconds;
+        if (seconds < 0.5) return "";
+        var filesPerSec = live.Done / seconds;
+        var mbPerSec = live.BytesDone / seconds / (1024 * 1024);
+        return $"　速度：{filesPerSec:F1} 文件/秒（{mbPerSec:F2} MB/s）";
+    }
+
+    private static string FormatBytes(long bytes) => bytes switch
+    {
+        >= 1024 * 1024 * 1024 => $"{bytes / 1024.0 / 1024 / 1024:F2} GB",
+        >= 1024 * 1024 => $"{bytes / 1024.0 / 1024:F2} MB",
+        >= 1024 => $"{bytes / 1024.0:F1} KB",
+        _ => $"{bytes} B",
+    };
 
     // ---------- 任务栏进度 ----------
 

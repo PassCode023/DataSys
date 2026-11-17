@@ -1,4 +1,5 @@
 using DataSys.Core.Config;
+using DataSys.Core.Exec;
 using DataSys.Core.Logging;
 using DataSys.Core.Scan;
 using DataSys.Core.State;
@@ -62,6 +63,7 @@ public sealed class SyncTaskRunner : IDisposable
     private readonly List<string> _liveLog = [];
     private readonly List<Exec.FailedAction> _liveFailures = [];
     private string _nextRetryHint = "";
+    private string[] _affectedFiles = [];   // 上一轮成功写入/删除的对端路径：其 watcher 事件按回声忽略（Interlocked 原子替换）
 
     /// <summary>状态快照（组合实时进度；两者独立原子替换，读取方拿到一致视图）。</summary>
     public SyncTaskStatus Status
@@ -180,9 +182,11 @@ public sealed class SyncTaskRunner : IDisposable
     {
         SetState(SyncTaskState.Syncing);
         ResetLiveFailures();
+        _affectedFiles = [];   // 新通道开始：清空上一轮回声集合（新写入的路径由 FinishLive 记录）
+        var result = new SyncPassResult(0, 0, 0, 0, [], [], []);
         try
         {
-            var result = SyncPass.Run(_config.Mode, _config.LocalPath, _config.RemotePath, _store, _filter,
+            result = SyncPass.Run(_config.Mode, _config.LocalPath, _config.RemotePath, _store, _filter,
                 new SyncPassOptions
                 {
                     VerifyAfterCopy = _config.VerifyAfterCopy,
@@ -219,7 +223,7 @@ public sealed class SyncTaskRunner : IDisposable
             _status = new SyncTaskStatus(SyncTaskState.Error, null, Status.LastSummary);
             ArmRetry();
         }
-        FinishLive();   // 本轮收尾：Phase=Idle，保留日志/失败清单与重试提示供 UI 查看
+        FinishLive(result);   // 本轮收尾：Phase=Idle，保留进度供 UI 查看；记录受影响路径抑制回声
     }
 
     // ---------- 监听 ----------
@@ -260,8 +264,24 @@ public sealed class SyncTaskRunner : IDisposable
 
     private void OnFsEvent(object sender, FileSystemEventArgs e)
     {
+        if (IsEcho(e.FullPath)) return;   // 上一轮自己写入的路径：忽略回声
         // 防抖：每次事件把静默计时器往后推，静默期满触发一轮通道
         _debounceTimer?.Change(Math.Max(50, _config.DebounceMs), Timeout.Infinite);
+    }
+
+    /// <summary>事件路径是否落在上一轮受影响路径集合内（自身写入的回声）。</summary>
+    private bool IsEcho(string fullPath)
+    {
+        var affected = Volatile.Read(ref _affectedFiles);
+        foreach (var a in affected)
+        {
+            if (string.Equals(a, fullPath, StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (fullPath.StartsWith(a + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                || a.StartsWith(fullPath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                return true;   // 文件/目录互相覆盖（复制目录、目录删除事件）
+        }
+        return false;
     }
 
     private void OnWatcherError(object sender, ErrorEventArgs e)
@@ -294,8 +314,10 @@ public sealed class SyncTaskRunner : IDisposable
             {
                 if (e.Phase != Exec.SyncProgressPhase.Execute)
                 {
-                    Volatile.Write(ref owner._live, new LiveProgress(e.Phase, 0, 0, null,
-                        owner._liveLog.ToArray(), owner._liveFailures.ToArray(), owner._nextRetryHint));
+                    // 扫描/比对阶段：动作总数未知（-1），不清零上一轮保留的计数与日志
+                    Volatile.Write(ref owner._live, new LiveProgress(e.Phase, -1, 0, null,
+                        owner._liveLog.ToArray(), owner._liveFailures.ToArray(), owner._nextRetryHint,
+                        0, e.PassStartedUtc, null));
                     return;
                 }
                 if (e.LogLine is not null)
@@ -310,7 +332,7 @@ public sealed class SyncTaskRunner : IDisposable
                 }
                 Volatile.Write(ref owner._live, new LiveProgress(Exec.SyncProgressPhase.Execute,
                     e.Total, e.Done, e.Current, owner._liveLog.ToArray(), owner._liveFailures.ToArray(),
-                    owner._nextRetryHint));
+                    owner._nextRetryHint, Math.Max(0, e.BytesDone), e.PassStartedUtc, e.PassEndedUtc));
             }
         }
     }
@@ -320,17 +342,31 @@ public sealed class SyncTaskRunner : IDisposable
         lock (_liveGate)
         {
             _liveFailures.Clear();
-            Volatile.Write(ref _live, _live with { Phase = Exec.SyncProgressPhase.Scan, Failures = [] });
+            Volatile.Write(ref _live, _live with
+            {
+                Phase = Exec.SyncProgressPhase.Scan,
+                Failures = [],
+                BytesDone = 0,
+                PassStartedUtc = DateTime.UtcNow,
+                PassEndedUtc = null,
+            });
         }
     }
 
-    /// <summary>通道收尾：置 Idle、保留最近日志与失败清单供 UI 查看。</summary>
-    private void FinishLive()
+    /// <summary>通道收尾：置 Idle、保留最近日志/失败清单/上轮计数与起止时间供 UI 查看；记录受影响路径、丢弃排队中的回声触发。</summary>
+    private void FinishLive(SyncPassResult result)
     {
+        string[] affected = result.AffectedFiles as string[] ?? [.. result.AffectedFiles ?? []];
+        Interlocked.Exchange(ref _affectedFiles, affected);
+        lock (_gate)
+        {
+            _passRequested = false;   // 本轮写入引发的回声事件已触发排队（写入发生在防抖窗内），丢弃之
+        }
         lock (_liveGate)
         {
             Volatile.Write(ref _live, new LiveProgress(Exec.SyncProgressPhase.Idle,
-                _live.Total, _live.Done, null, _liveLog.ToArray(), _liveFailures.ToArray(), _nextRetryHint));
+                _live.Total, _live.Done, null, _liveLog.ToArray(), _liveFailures.ToArray(), _nextRetryHint,
+                _live.BytesDone, _live.PassStartedUtc, DateTime.UtcNow));
         }
     }
 

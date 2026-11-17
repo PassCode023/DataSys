@@ -7,14 +7,15 @@ namespace DataSys.Core.Exec;
 /// <summary>单条动作执行失败信息。</summary>
 public sealed record FailedAction(ActionItem Action, string Reason);
 
-/// <summary>一次同步通道的执行结果。</summary>
+/// <summary>一次同步通道的执行结果。AffectedFiles=本轮成功写入/删除的对端绝对路径（供回声抑制）。</summary>
 public sealed record SyncPassResult(
     int Copied,
     int Deleted,
     int Conflicts,
     int Renamed,
     IReadOnlyList<FailedAction> Failures,
-    IReadOnlyList<string> LogEntries);
+    IReadOnlyList<string> LogEntries,
+    IReadOnlyList<string>? AffectedFiles = null);
 
 /// <summary>
 /// 动作执行器：对真实文件系统执行复制/删除/冲突副本，并为成功动作更新基线。
@@ -34,12 +35,20 @@ public static class SyncExecutor
         int copied = 0, deleted = 0, conflicts = 0, renamed = 0;
         var failures = new List<FailedAction>();
         var log = new List<string>();
+        var affected = new List<string>();   // 本轮成功写入/删除的对端路径（回声抑制用）
         var progress = options.Progress;
         var total = actions.Count;
         var done = 0;
+        long bytesDone = 0;
+        var startedUtc = DateTime.UtcNow;
 
         void Report(string? current = null, string? logLine = null, FailedAction? failure = null)
-            => progress?.Report(new SyncPassProgress(SyncProgressPhase.Execute, total, done, current, logLine, failure));
+            => progress?.Report(new SyncPassProgress(SyncProgressPhase.Execute, total, done, current, logLine,
+                failure, bytesDone, startedUtc));
+
+        void ReportEnd()
+            => progress?.Report(new SyncPassProgress(SyncProgressPhase.Execute, total, done, null,
+                null, null, bytesDone, startedUtc, DateTime.UtcNow));   // LogLine 不带：成功事件已报过，避免双重记账
 
         // 复制/冲突/重命名动作按原顺序执行；删除动作统一排后（目录删除再排最后、由深到浅）
         var deletes = actions.Where(a => a.Kind is ActionKind.DeleteLocal or ActionKind.DeleteRemote).ToList();
@@ -54,11 +63,21 @@ public static class SyncExecutor
                 {
                     case ActionKind.CopyToRemote:
                         Copy(localRoot, remoteRoot, action, store, log, options);
-                        if (!action.Source!.IsDir) copied++;   // 目录创建不计入复制数
+                        if (!action.Source!.IsDir)
+                        {
+                            copied++;   // 目录创建不计入复制数
+                            bytesDone += new FileInfo(FullPath(localRoot, action.RelPath)).Length;
+                        }
+                        affected.Add(FullPath(remoteRoot, action.RelPath));
                         break;
                     case ActionKind.CopyToLocal:
                         Copy(remoteRoot, localRoot, action, store, log, options);
-                        if (!action.Source!.IsDir) copied++;
+                        if (!action.Source!.IsDir)
+                        {
+                            copied++;
+                            bytesDone += new FileInfo(FullPath(remoteRoot, action.RelPath)).Length;
+                        }
+                        affected.Add(FullPath(localRoot, action.RelPath));
                         break;
                     case ActionKind.ConflictLocalWins:
                         conflicts += ResolveConflict(localRoot, remoteRoot, action, store, log, options) ? 1 : 0;
@@ -69,10 +88,12 @@ public static class SyncExecutor
                     case ActionKind.RenameRemote:
                         Rename(remoteRoot, action, store, log);
                         renamed++;
+                        affected.Add(FullPath(remoteRoot, action.ToPath!));
                         break;
                     case ActionKind.RenameLocal:
                         Rename(localRoot, action, store, log);
                         renamed++;
+                        affected.Add(FullPath(localRoot, action.ToPath!));
                         break;
                     case ActionKind.MarkSynced:
                         store.Upsert([action.Source!]);   // 仅补记基线，无文件操作
@@ -102,6 +123,8 @@ public static class SyncExecutor
                 done++;
                 Report(logLine: log[^1]);
                 deleted++;
+                affected.Add(FullPath(
+                    action.Kind == ActionKind.DeleteLocal ? localRoot : remoteRoot, action.RelPath));
             }
             catch (Exception ex)
             {
@@ -112,7 +135,8 @@ public static class SyncExecutor
             }
         }
 
-        return new SyncPassResult(copied, deleted, conflicts, renamed, failures, log);
+        ReportEnd();   // 末事件带通道结束时刻，供 UI 计算耗时/速度
+        return new SyncPassResult(copied, deleted, conflicts, renamed, failures, log, affected);
     }
 
     // ---------- 重命名 ----------

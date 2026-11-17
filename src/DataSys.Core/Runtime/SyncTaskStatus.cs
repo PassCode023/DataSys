@@ -2,7 +2,7 @@ using DataSys.Core.Exec;
 
 namespace DataSys.Core.Runtime;
 
-/// <summary>通道实时进度快照（UI 轮询读取；不可变，整份替换保证线程安全）。</summary>
+/// <summary>通道实时进度快照（UI 轮询读取；不可变，整份替换保证线程安全）。空闲后保留最近一轮的计数/字节/起止时间。</summary>
 public sealed record LiveProgress(
     SyncProgressPhase Phase,
     int Total,
@@ -10,7 +10,10 @@ public sealed record LiveProgress(
     string? CurrentItem,
     IReadOnlyList<string> RecentLog,
     IReadOnlyList<FailedAction> Failures,
-    string NextRetryHint = "")
+    string NextRetryHint = "",
+    long BytesDone = 0,
+    DateTime? PassStartedUtc = null,
+    DateTime? PassEndedUtc = null)
 {
     public static LiveProgress Empty { get; } = new(SyncProgressPhase.Idle, 0, 0, null, [], []);
 }

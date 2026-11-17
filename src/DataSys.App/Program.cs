@@ -9,7 +9,11 @@ static class Program
     static int Main(string[] args)
     {
         if (args.Contains("--verify-layout"))
-            return RunLayoutGate(args);
+        {
+            var code = RunLayoutGate(args);
+            Console.Out.Flush();
+            Environment.Exit(code);   // 强制退出：离屏窗体可能残留消息循环，阻塞进程会锁死 exe 影响重发布
+        }
 
         ApplicationConfiguration.Initialize();
         Application.Run(new TrayContext());
