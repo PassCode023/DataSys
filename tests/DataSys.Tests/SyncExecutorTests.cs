@@ -198,4 +198,47 @@ public partial class SyncExecutorTests : IDisposable
         Assert.Equal(2, result.Deleted);
         Assert.False(Directory.Exists(RemotePath("sub")));
     }
+
+    // ---------- 冲突日志明确化：胜出方/理由/副本去向/两端一致 ----------
+
+    [Fact]
+    public void 冲突日志_本地胜出_写明理由_副本名_两端一致()
+    {
+        var winner = new DateTime(2026, 11, 17, 10, 0, 0, DateTimeKind.Utc);
+        var loser = new DateTime(2026, 11, 16, 9, 0, 0, DateTimeKind.Utc);
+        File.WriteAllText(LocalPath("doc.txt"), "local-new");
+        File.SetLastWriteTimeUtc(LocalPath("doc.txt"), winner);
+        File.WriteAllText(RemotePath("doc.txt"), "remote-old");
+        File.SetLastWriteTimeUtc(RemotePath("doc.txt"), loser);
+
+        var result = Execute(new ActionItem(ActionKind.ConflictLocalWins, "doc.txt", Entry("doc.txt", 9, winner)));
+
+        var logText = string.Join("\n", result.LogEntries);
+        Assert.Equal(1, result.Conflicts);
+        Assert.Contains("本地胜出", logText);
+        Assert.Contains("远程侧旧版", logText);
+        Assert.Contains(".conflict-", logText);
+        Assert.Contains("两端现已一致", logText);
+        Assert.Contains("各自修改过", logText);   // 冲突理由：两端都改过，而非"已存在"
+        Assert.Equal("local-new", File.ReadAllText(RemotePath("doc.txt")));   // 胜方内容已落位远程
+        Assert.Contains("remote-old", Directory.GetFiles(_remoteRoot, "*", SearchOption.TopDirectoryOnly)
+            .Select(File.ReadAllText));                                       // 败方旧版存为副本
+    }
+
+    [Fact]
+    public void 冲突日志_远程胜出_写明方向()
+    {
+        var winner = new DateTime(2026, 11, 17, 10, 0, 0, DateTimeKind.Utc);
+        File.WriteAllText(LocalPath("doc.txt"), "local-old");
+        File.SetLastWriteTimeUtc(LocalPath("doc.txt"), new DateTime(2026, 11, 15, 8, 0, 0, DateTimeKind.Utc));
+        File.WriteAllText(RemotePath("doc.txt"), "remote-new");
+        File.SetLastWriteTimeUtc(RemotePath("doc.txt"), winner);
+
+        var result = Execute(new ActionItem(ActionKind.ConflictRemoteWins, "doc.txt", Entry("doc.txt", 10, winner)));
+
+        var logText = string.Join("\n", result.LogEntries);
+        Assert.Contains("远程胜出", logText);
+        Assert.Contains("本地侧旧版", logText);
+        Assert.Equal("remote-new", File.ReadAllText(LocalPath("doc.txt")));
+    }
 }

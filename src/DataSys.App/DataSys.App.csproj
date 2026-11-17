@@ -11,8 +11,12 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationIcon>Resources\app-icon.ico</ApplicationIcon>
-    <Version>1.2.0</Version>
+    <Version>1.3.0</Version>
   </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="DataSys.Tests" />
+  </ItemGroup>
 
   <ItemGroup>
     <EmbeddedResource Include="Resources\app-icon.ico" />

@@ -271,9 +271,19 @@ public sealed class MainForm : Form
         _ => state.ToString(),
     };
 
-    private void RefreshRows()
+    /// <summary>任务列表控件（测试访问勾选/选中状态）。</summary>
+    internal ListView TaskList => _list;
+
+    private void RefreshRows() => RefreshRows(LoadConfigs());
+
+    internal void RefreshRows(IReadOnlyList<SyncTaskConfig> configs)
     {
-        var configs = LoadConfigs();
+        // 整表重建会丢掉用户状态：先记住勾选/选中的任务名，重建后按名恢复。
+        // 勾选 = 详情面板跟随该任务，绝不能被每秒一次的定时刷新抹掉。
+        var checkedNames = _list.CheckedItems.Cast<ListViewItem>()
+            .Select(i => i.Text).ToHashSet(StringComparer.Ordinal);
+        var selectedName = _list.SelectedItems.Count > 0 ? _list.SelectedItems[0].Text : null;
+
         _list.BeginUpdate();
         try
         {
@@ -297,6 +307,8 @@ public sealed class MainForm : Form
                 if (!config.Enabled)
                     item.ForeColor = Color.Gray;
                 _list.Items.Add(item);
+                if (checkedNames.Contains(config.Name)) item.Checked = true;
+                if (config.Name == selectedName) item.Selected = true;
             }
             _statusLabel.Text = $"{configs.Count(c => c.Enabled)}/{configs.Count} 个任务运行中";
             if (_list.SelectedItems.Count > 0)

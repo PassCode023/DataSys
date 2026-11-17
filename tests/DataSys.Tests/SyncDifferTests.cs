@@ -367,4 +367,47 @@ public class SyncDifferTests
 
         Assert.Empty(actions);
     }
+
+    // ---------- 两侧同名目录并存：目录只看存在性，不算冲突（防递归删除数据丢失） ----------
+
+    [Fact]
+    public void 双向_两侧各自新建同名目录_并存不算冲突()
+    {
+        var l = D(F("资料", isDir: true, mtime: T0.AddHours(1)));
+        var r = D(F("资料", isDir: true, mtime: T0.AddHours(5)));
+
+        var actions = Diff(SyncMode.Bidirectional, D(), l, r);
+
+        var action = Assert.Single(actions);
+        Assert.Equal(ActionKind.MarkSynced, action.Kind);   // 两侧都在=已同步；子文件按各自路径比对
+    }
+
+    [Fact]
+    public void 双向_两侧各自新建同名目录_目录内文件按各自路径比对不删除()
+    {
+        var l = D(F("资料", isDir: true, mtime: T0.AddHours(1)), F("资料/本地独有.txt", 2));
+        var r = D(F("资料", isDir: true, mtime: T0.AddHours(5)), F("资料/远程独有.txt", 3));
+
+        var actions = Diff(SyncMode.Bidirectional, D(), l, r);
+
+        Assert.DoesNotContain(actions, a => a.Kind is ActionKind.DeleteLocal or ActionKind.DeleteRemote);
+        Assert.DoesNotContain(actions, a => a.Kind is ActionKind.ConflictLocalWins or ActionKind.ConflictRemoteWins);
+        Assert.Contains(actions, a => a.Kind == ActionKind.CopyToRemote && a.RelPath == "资料/本地独有.txt");
+        Assert.Contains(actions, a => a.Kind == ActionKind.CopyToLocal && a.RelPath == "资料/远程独有.txt");
+    }
+
+    [Fact]
+    public void 单向_两侧各自新建同名目录_不算冲突且目标自建内容保留()
+    {
+        var l = D(F("相册", isDir: true, mtime: T0.AddHours(1)), F("相册/源文件.txt", 2));
+        var r = D(F("相册", isDir: true, mtime: T0.AddHours(5)), F("相册/目标自建.txt", 3));
+
+        var actions = Diff(SyncMode.ToRemote, D(), l, r);
+
+        Assert.DoesNotContain(actions, a => a.Kind is ActionKind.ConflictLocalWins or ActionKind.ConflictRemoteWins);
+        Assert.DoesNotContain(actions, a => a.Kind is ActionKind.DeleteRemote);
+        Assert.Contains(actions, a => a.Kind == ActionKind.MarkSynced && a.RelPath == "相册");
+        Assert.Contains(actions, a => a.Kind == ActionKind.CopyToRemote && a.RelPath == "相册/源文件.txt");
+        Assert.DoesNotContain(actions, a => a.RelPath == "相册/目标自建.txt");   // 目标自建：无动作=保留
+    }
 }

@@ -166,6 +166,13 @@ public static class SyncDiffer
 
             case (State.New, State.New):
             case (State.Changed, State.Changed):
+                if (l!.IsDir && r!.IsDir)
+                {
+                    // 两侧同名目录并存：目录只看存在性，不算冲突（避免递归删除整棵目录树的数据丢失）；
+                    // 目录内文件按各自路径逐一比对
+                    actions.Add(new(ActionKind.MarkSynced, path, l));
+                    break;
+                }
                 // 双边独立新建/都改过：新者胜，败方存冲突副本。时间相同本地胜。
                 bool localWins = l!.MtimeUtc >= r!.MtimeUtc;
                 actions.Add(new(localWins ? ActionKind.ConflictLocalWins : ActionKind.ConflictRemoteWins,
@@ -196,6 +203,12 @@ public static class SyncDiffer
         {
             case State.New:
             case State.Changed:
+                if (source!.IsDir && target is not null && target.IsDir)
+                {
+                    // 两侧同名目录并存：目录只看存在性，不算冲突，目标目录树原样保留
+                    actions.Add(new(ActionKind.MarkSynced, path, source));
+                    break;
+                }
                 // 目标自建/自改过 → 覆盖前先存冲突副本防丢；否则直接复制
                 actions.Add(new(ts is State.New or State.Changed
                     ? conflictSourceWins

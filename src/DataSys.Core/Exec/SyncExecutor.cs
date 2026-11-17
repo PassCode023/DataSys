@@ -80,10 +80,10 @@ public static class SyncExecutor
                         affected.Add(FullPath(localRoot, action.RelPath));
                         break;
                     case ActionKind.ConflictLocalWins:
-                        conflicts += ResolveConflict(localRoot, remoteRoot, action, store, log, options) ? 1 : 0;
+                        conflicts += ResolveConflict(localRoot, remoteRoot, "本地", "远程", action, store, log, options) ? 1 : 0;
                         break;
                     case ActionKind.ConflictRemoteWins:
-                        conflicts += ResolveConflict(remoteRoot, localRoot, action, store, log, options) ? 1 : 0;
+                        conflicts += ResolveConflict(remoteRoot, localRoot, "远程", "本地", action, store, log, options) ? 1 : 0;
                         break;
                     case ActionKind.RenameRemote:
                         Rename(remoteRoot, action, store, log);
@@ -239,17 +239,22 @@ public static class SyncExecutor
 
     // ---------- 冲突 ----------
 
-    /// <summary>败方内容改名存为冲突副本，胜方内容落位；返回是否产生了冲突副本。</summary>
-    private static bool ResolveConflict(string winnerRoot, string loserRoot, ActionItem action,
-        IStateStore store, List<string> log, SyncPassOptions options)
+    /// <summary>
+    /// 冲突裁决落盘：败方旧版改名存为冲突副本，胜方内容复制过去，两端恢复一致；
+    /// 日志写明胜出方/冲突理由/副本名。返回是否产生了冲突副本。
+    /// </summary>
+    private static bool ResolveConflict(string winnerRoot, string loserRoot, string winnerSide, string loserSide,
+        ActionItem action, IStateStore store, List<string> log, SyncPassOptions options)
     {
         var rel = action.RelPath;
         var loserPath = FullPath(loserRoot, rel);
         var madeCopy = false;
         string? conflictName = null;
+        var winnerTime = action.Source!.MtimeUtc.ToLocalTime().ToString("MM-dd HH:mm:ss");
 
         if (File.Exists(loserPath))
         {
+            var loserTime = File.GetLastWriteTimeUtc(loserPath).ToLocalTime().ToString("MM-dd HH:mm:ss");
             options.History?.Archive(loserRoot, rel);         // 败方旧版进历史库
             var conflictPath = ConflictPath(loserPath);
             File.Move(loserPath, conflictPath);
@@ -268,8 +273,10 @@ public static class SyncExecutor
         Copy(winnerRoot, loserRoot, copyAction, store, log, options);
 
         log.Add(madeCopy
-            ? $"冲突 {rel}：败方旧版存为 {conflictName}，胜方内容落位"
-            : $"冲突 {rel}：胜方内容落位");
+            ? $"冲突 {rel}：上次同步后两端各自修改过，按修改时间新者胜——{winnerSide}胜出（{winnerTime}）；" +
+              $"{loserSide}侧旧版已另存为 {conflictName}；胜方内容已复制到{loserSide}，两端现已一致"
+            : $"冲突 {rel}：上次同步后两端各自新建，按修改时间新者胜——{winnerSide}胜出（{winnerTime}）；" +
+              $"{loserSide}侧无旧版可另存；胜方内容已复制到{loserSide}，两端现已一致");
         return madeCopy;
     }
 
