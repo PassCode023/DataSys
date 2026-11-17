@@ -1,0 +1,42 @@
+@echo off
+rem ============================================================
+rem DataSys release packaging (single step, always use this):
+rem   1) publish self-contained single-file exe -> publish\
+rem   2) create versioned zip -> publish\DataSys.App-<version>.zip
+rem Version is read from csproj automatically (never hardcoded).
+rem ASCII only: cmd.exe parses batch files in ANSI codepage.
+rem ============================================================
+setlocal
+cd /d "%~dp0.."
+
+set "DOTNET_EXE=%~d0\dotnet\dotnet.exe"
+if not exist "%DOTNET_EXE%" set "DOTNET_EXE=dotnet"
+
+set "VER="
+for /f "tokens=3 delims=<>" %%v in ('findstr /c:"<Version>" src\DataSys.App\DataSys.App.csproj') do set "VER=%%v"
+if "%VER%"=="" (
+    echo [pack] FAILED: cannot read Version from DataSys.App.csproj
+    exit /b 1
+)
+
+echo [pack] publishing v%VER% ...
+"%DOTNET_EXE%" publish src\DataSys.App -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
+if errorlevel 1 (
+    echo [pack] PUBLISH FAILED
+    exit /b 1
+)
+
+echo [pack] verifying exe version ...
+powershell -NoProfile -Command "$v=(Get-Item 'publish\DataSys.App.exe').VersionInfo.FileVersion; if($v -ne '%VER%.0'){ Write-Host ('[pack] FAILED: exe version ' + $v + ' != ' + '%VER%'); exit 1 }"
+if errorlevel 1 exit /b 1
+
+echo [pack] creating versioned zip ...
+powershell -NoProfile -Command "Compress-Archive -Path 'publish\DataSys.App.exe' -DestinationPath ('publish\DataSys.App-' + '%VER%' + '.zip') -Force"
+if errorlevel 1 (
+    echo [pack] ZIP FAILED
+    exit /b 1
+)
+
+echo [pack] DONE: publish\DataSys.App.exe (v%VER%) + publish\DataSys.App-%VER%.zip
+echo [pack] NOTE: run isolated-dir smoke test (empty dir + exe only) before delivery.
+exit /b 0
