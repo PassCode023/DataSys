@@ -1,0 +1,338 @@
+using System.Diagnostics;
+using System.Text;
+using DataSys.App;
+using DataSys.App.UI;
+using DataSys.Core.Runtime;
+
+namespace DataSys.Tests;
+
+/// <summary>
+/// 整个测试进程的数据目录固定重定向到临时沙盒（ModuleInitializer 先于一切测试触碰 AppPaths），
+/// 任何测试都不会读写用户真实 %APPDATA%。
+/// </summary>
+internal static class TestBootstrap
+{
+    [System.Runtime.CompilerServices.ModuleInitializer]
+    internal static void Init()
+    {
+        var home = Path.Combine(Path.GetTempPath(), $"datasync-tests-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(home);
+        Environment.SetEnvironmentVariable("DATASYS_HOME", home);
+    }
+}
+
+/// <summary>
+/// 本机全流程 E2E（用户实测口径）：在与生产一致的 Application.Run 消息泵里，屏幕外驱动**真实窗体**——
+/// 点「新增」→ 真实对话框里填路径 → 确定 → 任务行自动勾选 → 点「立即同步」不得弹「请先选中一个任务」
+/// → 文件真实从 D:\TestSrc 复制到 E:\TestDes。全程窗口定位屏幕外，不打扰前台；数据走 DATASYS_HOME 沙盒。
+/// </summary>
+public sealed class LocalJourneyE2ETests : IDisposable
+{
+    private const string TaskName = "测试任务";
+    private const string SrcRoot = @"D:\TestSrc";
+    private const string DstRoot = @"E:\TestDes";
+    private const string ProbeFile = "journey-本机实测.txt";
+
+    public LocalJourneyE2ETests()
+    {
+        // 沙盒驱动器就绪（用户指定：D:\TestSrc / E:\TestDes），确保源端有探针文件
+        Directory.CreateDirectory(SrcRoot);
+        Directory.CreateDirectory(DstRoot);
+        File.WriteAllText(Path.Combine(SrcRoot, ProbeFile), DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+    }
+
+    public void Dispose()
+    {
+        // 沙盒数据目录由 TestBootstrap 统一管理，无需逐测试清理
+    }
+
+    [Fact]
+    public void 全流程_新增对话框到立即同步真实落盘()
+    {
+        if (File.Exists(AppPaths.ConfigPath)) File.Delete(AppPaths.ConfigPath);   // 沙盒配置从空开始
+
+        string? autoChecked = null;
+        bool runnerStarted = false, copied = false;
+        var timeline = new List<string>();
+        SyncOrchestrator? orchestrator = null;
+
+        RunJourney((owner, popups) =>
+        {
+            orchestrator = new SyncOrchestrator(AppPaths.ConfigPath, AppPaths.StateDir);
+            var main = Offscreen<MainForm>(() => new MainForm(orchestrator));
+            main.Show(owner);
+
+            var pump = new System.Windows.Forms.Timer { Interval = 120 };
+            var sw = Stopwatch.StartNew();
+            var stage = 0;
+            pump.Tick += (_, _) =>
+            {
+                try
+                {
+                    if (sw.Elapsed > TimeSpan.FromSeconds(25))
+                        throw new TimeoutException("旅程超时");
+                    switch (stage)
+                    {
+                        case 0:   // 点真实「新增」——ShowDialog 阻塞在本 tick，模态期间的 tick 走 case 1
+                            stage = 1;
+                            FindDescendantButton(main, "新增")!.PerformClick();
+                            stage = 2;   // 模态已解除
+                            break;
+
+                        case 1:   // 模态循环内：真实对话框已打开，填字段后点「确定」
+                            var dialog = Application.OpenForms.OfType<TaskEditDialog>().LastOrDefault();
+                            if (dialog is null) return;
+                            SetDialogField(dialog, "_name", TaskName);
+                            SetDialogField(dialog, "_localPath", SrcRoot);
+                            SetDialogField(dialog, "_remotePath", DstRoot);
+                            ((System.Windows.Forms.Button)dialog.AcceptButton!).PerformClick();
+                            break;
+
+                        case 2:   // 任务行应已出现且自动勾选；直接点「立即同步」验证无需手动勾选
+                            var row = main.TaskList.Items.Cast<System.Windows.Forms.ListViewItem>()
+                                .FirstOrDefault(i => i.Text == TaskName);
+                            if (row is null) return;
+                            autoChecked = row.Checked ? "已勾选" : "未勾选";
+                            runnerStarted = orchestrator.Find(TaskName) is not null;
+                            timeline.Add($"任务行出现，自动勾选={autoChecked}，runner={runnerStarted}");
+                            stage = 3;
+                            FindDescendantButton(main, "立即同步")!.PerformClick();
+                            break;
+
+                        case 3:   // 等真实落盘
+                            if (File.Exists(Path.Combine(DstRoot, ProbeFile)))
+                            {
+                                copied = true;
+                                timeline.Add($"文件已复制到 {DstRoot}");
+                                pump.Stop();
+                                main.Close();
+                                owner.Close();
+                            }
+                            break;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    timeline.Add($"异常：{ex.Message}");
+                    pump.Stop();
+                    main.Close();
+                    owner.Close();
+                }
+            };
+            pump.Start();
+        });
+
+        try
+        {
+            Assert.Empty(popupsOfLastRun);   // 全程不得出现「请先选中一个任务」等弹窗
+            Assert.True(File.Exists(AppPaths.ConfigPath), "新增「确定」后 tasks.json 未落盘");
+            Assert.Equal("已勾选", autoChecked);
+            Assert.True(runnerStarted, "编排器没有该任务的 runner");
+            Assert.True(copied, $"立即同步后文件没有真实复制到 {DstRoot}。时间线：{string.Join(" | ", timeline)}");
+        }
+        finally
+        {
+            // 必须回收：泄漏的 runner 会持续轮询扫描沙盒盘，扰动后续时序敏感测试
+            try { orchestrator?.Dispose(); } catch { /* 清理尽力而为 */ }
+        }
+    }
+
+    [Fact]
+    public void 全流程_空列表点立即同步_提示指向新增()
+    {
+        if (File.Exists(AppPaths.ConfigPath)) File.Delete(AppPaths.ConfigPath);
+
+        var (popups, _) = RunJourney((owner, popups) =>
+        {
+            var orchestrator = new SyncOrchestrator(AppPaths.ConfigPath, AppPaths.StateDir);
+            var main = Offscreen(() => new MainForm(orchestrator));
+            main.Show(owner);
+            var pump = new System.Windows.Forms.Timer { Interval = 120 };
+            var clicked = false;
+            pump.Tick += (_, _) =>
+            {
+                if (popups.Count > 0)
+                {
+                    pump.Stop();
+                    main.Close();
+                    owner.Close();
+                    return;
+                }
+                if (clicked) return;
+                clicked = true;
+                FindDescendantButton(main, "立即同步")!.PerformClick();
+            };
+            pump.Start();
+        });
+
+        var popup = Assert.Single(popups);
+        Assert.Contains("新增", popup);   // 空列表必须指向「去新增」，而不是让用户莫名其妙
+    }
+
+    [Fact]
+    public void 全流程_路径未填点勾选内容_被拦截并引导先填路径()
+    {
+        var (popups, _) = RunJourney((owner, popups) =>
+        {
+            var edit = Offscreen(() => new TaskEditDialog());   // 路径留空（用户陷阱场景）
+            var pickBtn = FindDescendantButton(edit, "勾选要同步的内容…");
+            Assert.NotNull(pickBtn);
+            edit.Show(owner);   // 必须真实显示（屏幕外）：归属不可见窗体的 MessageBox 会直接返回、不显示
+
+            var pump = new System.Windows.Forms.Timer { Interval = 120 };
+            var clicked = false;
+            var sw = Stopwatch.StartNew();
+            pump.Tick += (_, _) =>
+            {
+                if (popups.Count > 0)
+                {
+                    pump.Stop();
+                    edit.Close();
+                    owner.Close();
+                    return;
+                }
+                if (sw.Elapsed > TimeSpan.FromSeconds(8))
+                {
+                    popups.Add("提示：超时未见拦截弹窗");
+                    pump.Stop();
+                    edit.Close();
+                    owner.Close();
+                    return;
+                }
+                if (clicked) return;
+                clicked = true;   // one-shot：MessageBox 模态期间的 tick 不得重复点击
+                pickBtn.PerformClick();
+                if (Application.OpenForms.OfType<FolderPickDialog>().Any())
+                    popups.Add("提示：回归——空路径仍打开了勾选器");
+            };
+            pump.Start();
+        });
+
+        var popup = Assert.Single(popups);
+        Assert.Contains("请先填写", popup);
+    }
+
+    // ---------- 离屏旅程驱动 ----------
+
+    private static List<string> popupsOfLastRun = [];
+
+    /// <summary>屏幕外宿主 + Application.Run 真实消息泵；期间弹出的「提示/校验」MessageBox 会被记录并自动关闭。</summary>
+    private static (List<string> popups, List<string> timeline) RunJourney(
+        Action<Form, List<string>> wire)
+    {
+        var popups = new List<string>();
+        var timeline = new List<string>();
+        Exception? failure = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var owner = new Form
+                {
+                    StartPosition = FormStartPosition.Manual,
+                    Location = new Point(-20000, -20000),
+                    Text = "datasync-e2e",
+                };
+                var closer = new System.Windows.Forms.Timer { Interval = 120 };
+                closer.Tick += (_, _) =>
+                {
+                    // 只枚举本线程的窗口：绝不能碰桌面上其他程序的对话框（FindWindow 是全局搜索，会误伤）
+                    var tid = GetCurrentThreadId();
+                    EnumThreadWindows(tid, (hwnd, _) =>
+                    {
+                        var cls = new StringBuilder(64);
+                        GetClassName(hwnd, cls, cls.Capacity);
+                        if (cls.ToString() != "#32770") return true;
+                        var title = new StringBuilder(128);
+                        GetWindowText(hwnd, title, title.Capacity);
+                        var titleText = title.ToString();
+                        if (titleText is not ("提示" or "校验")) return true;
+                        var body = new StringBuilder(1024);
+                        GetMessageBoxBody(hwnd, body);
+                        popups.Add($"{titleText}：{body}");
+                        PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                        return true;
+                    }, IntPtr.Zero);
+                };
+                closer.Start();
+                owner.Shown += (_, _) => wire(owner, popups);
+                Application.Run(owner);
+                closer.Stop();
+                closer.Dispose();
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join(TimeSpan.FromSeconds(40));
+        popupsOfLastRun = popups;
+        if (!thread.IsAlive && failure is not null) throw failure;
+        if (thread.IsAlive) throw new TimeoutException("旅程线程未在时限内结束");
+        return (popups, timeline);
+    }
+
+    private static T Offscreen<T>(Func<T> create) where T : Form
+    {
+        var form = create();
+        form.StartPosition = FormStartPosition.Manual;
+        form.Location = new Point(-20000, -20000);
+        return form;
+    }
+
+    private static void SetDialogField(Form dialog, string fieldName, string value)
+    {
+        var field = typeof(TaskEditDialog).GetField(fieldName,
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        Assert.NotNull(field);
+        ((System.Windows.Forms.TextBox)field!.GetValue(dialog)!).Text = value;
+    }
+
+    private static System.Windows.Forms.Button? FindDescendantButton(Control root, string text)
+        => Descendants(root).OfType<System.Windows.Forms.Button>().FirstOrDefault(b => b.Text == text);
+
+    private static IEnumerable<Control> Descendants(Control c)
+        => c.Controls.OfType<Control>().SelectMany(c => new[] { c }.Concat(Descendants(c)));
+
+    // ---------- Win32：识别并关闭本线程的原生 MessageBox ----------
+
+    private const uint WM_CLOSE = 0x0010;
+
+    private delegate bool EnumThreadWindowsProc(IntPtr hwnd, IntPtr lParam);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool EnumThreadWindows(uint threadId, EnumThreadWindowsProc callback, IntPtr lParam);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hwnd, StringBuilder className, int maxCount);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int maxCount);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern int PostMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, IntPtr windowName);
+
+    /// <summary>读取 MessageBox 正文（最长的 Static 子控件文本）。</summary>
+    private static void GetMessageBoxBody(IntPtr hwnd, StringBuilder body)
+    {
+        var after = IntPtr.Zero;
+        var best = new StringBuilder(1024);
+        while (true)
+        {
+            after = FindWindowEx(hwnd, after, "Static", IntPtr.Zero);
+            if (after == IntPtr.Zero) break;
+            var text = new StringBuilder(1024);
+            GetWindowText(after, text, text.Capacity);
+            if (text.Length > best.Length) best = text;
+        }
+        body.Append(best);
+    }
+}

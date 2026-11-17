@@ -201,9 +201,15 @@ public sealed class TaskEditDialog : Form
         return cell;
     }
 
-    /// <summary>打开勾选器并把未勾选条目翻译成排除规则追加（去重）。</summary>
+    /// <summary>打开勾选器并把未勾选条目翻译成排除规则追加（去重）。路径未填时先拦截引导。</summary>
     private void PickSyncContent()
     {
+        if (string.IsNullOrWhiteSpace(_localPath.Text) || string.IsNullOrWhiteSpace(_remotePath.Text))
+        {
+            MessageBox.Show(this, "请先填写「本地路径」与「远程路径」，再勾选要同步的内容。",
+                "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
         using var dialog = new FolderPickDialog(
             localPathGet: () => _localPath.Text,
             remotePathGet: () => _remotePath.Text);
@@ -303,11 +309,20 @@ public sealed class TaskEditDialog : Form
         if (string.IsNullOrWhiteSpace(_name.Text))
         {
             MessageBox.Show(this, "任务名不能为空。", "校验", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            _name.Focus();
+            _name.SelectAll();
             return;
         }
-        if (string.IsNullOrWhiteSpace(_localPath.Text) || string.IsNullOrWhiteSpace(_remotePath.Text))
+        if (string.IsNullOrWhiteSpace(_localPath.Text))
         {
-            MessageBox.Show(this, "本地与远程路径都不能为空。", "校验", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, "本地路径不能为空。", "校验", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            _localPath.Focus();
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(_remotePath.Text))
+        {
+            MessageBox.Show(this, "远程路径不能为空。", "校验", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            _remotePath.Focus();
             return;
         }
 

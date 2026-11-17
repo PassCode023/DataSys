@@ -181,6 +181,14 @@ public sealed class MainForm : Form
         });
         _orchestrator?.Reload();
         RefreshRows();
+        // 新任务自动勾选+选中：列表里立即可见「已选定」，「立即同步」无需再手动勾选
+        foreach (ListViewItem item in _list.Items)
+        {
+            if (item.Text != dialog.Config.Name) continue;
+            item.Checked = true;
+            item.Selected = true;
+            break;
+        }
     }
 
     private void EditSelected()
@@ -227,15 +235,31 @@ public sealed class MainForm : Form
     private void SyncNowSelected()
     {
         var runner = SelectedRunner();
-        if (runner is null) { Info("请先选中一个任务。"); return; }
-        runner.TriggerNow();
+        if (runner is not null)
+        {
+            runner.TriggerNow();
+            return;
+        }
+        var name = SelectedTaskName();
+        Info(name is null
+            ? (_list.Items.Count == 0
+                ? "任务列表为空：请先点「新增」创建同步任务。"
+                : "请先在列表中勾选（或点选）一个任务，再立即同步。")
+            : $"任务「{name}」当前是禁用状态，请点「编辑」勾选「启用任务」后再同步。");
     }
 
     private void PauseResumeSelected()
     {
         var runner = SelectedRunner();
-        if (runner is null) { Info("请先选中一个任务。"); return; }
-        if (runner.Status.State == SyncTaskState.Paused) runner.Resume(); else runner.Pause();
+        if (runner is not null)
+        {
+            if (runner.Status.State == SyncTaskState.Paused) runner.Resume(); else runner.Pause();
+            return;
+        }
+        var name = SelectedTaskName();
+        Info(name is null
+            ? "请先在列表中勾选（或点选）一个任务。"
+            : $"任务「{name}」已禁用或未运行，无需暂停/恢复。");
     }
 
     private void ShowLog()

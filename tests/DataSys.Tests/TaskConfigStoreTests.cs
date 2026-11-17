@@ -56,6 +56,43 @@ public class TaskConfigStoreTests : IDisposable
         Assert.Contains("ToRemote", json);   // 枚举名可读，不落数字
     }
 
+    [Fact]
+    public void 手写配置_小写字段名_大小写不敏感可读()
+    {
+        // 用户按注释文档手写小写 "tasks"/"name" 也必须能读出（静默 0 任务是实测踩过的坑）
+        const string json = """
+            {
+              "tasks": [
+                { "name": "手写任务", "mode": "Bidirectional",
+                  "localPath": "D:\\TestSrc", "remotePath": "E:\\TestDes", "enabled": true }
+              ]
+            }
+            """;
+        File.WriteAllText(_path, json);
+
+        var loaded = TaskConfigStore.Load(_path);
+
+        Assert.Single(loaded);
+        Assert.Equal("手写任务", loaded[0].Name);
+        Assert.Equal(@"D:\TestSrc", loaded[0].LocalPath);
+        Assert.True(loaded[0].Enabled);
+    }
+
+    [Fact]
+    public void 配置损坏_备份原件并按空配置启动_不再每次启动报错()
+    {
+        File.WriteAllText(_path, "{ \"tasks\": [ { \"Name\": \"坏文档\" ");   // 半截 JSON（模拟写一半断电）
+
+        var loaded = TaskConfigStore.Load(_path);
+
+        Assert.Empty(loaded);                                              // 按空配置启动
+        var dir = Path.GetDirectoryName(_path)!;
+        var backup = Directory.GetFiles(dir, Path.GetFileName(_path) + ".bad-*");
+        Assert.Single(backup);                                             // 原件已备份
+        Assert.Contains("坏文档", File.ReadAllText(backup[0]));            // 备份里是原始内容
+        File.Delete(backup[0]);
+    }
+
     public void Dispose()
     {
         try { File.Delete(_path); } catch { }
