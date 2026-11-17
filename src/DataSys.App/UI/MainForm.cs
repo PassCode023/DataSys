@@ -1,5 +1,6 @@
 using DataSys.App.Resources;
 using DataSys.Core.Config;
+using DataSys.Core.Exec;
 using DataSys.Core.Model;
 using DataSys.Core.Runtime;
 
@@ -26,14 +27,53 @@ public sealed class MainForm : Form
         Margin = new Padding(12, 9, 3, 3),
     };
     private readonly ToolStripStatusLabel _statusLabel = new("就绪");
+    private readonly Label _detailHeader = new()
+    {
+        Text = "选中上方任务查看实时进度",
+        AutoSize = false,
+        Height = 26,
+        Dock = DockStyle.Top,
+        TextAlign = ContentAlignment.MiddleLeft,
+        Padding = new Padding(10, 4, 0, 0),
+    };
+    private readonly ProgressBar _detailBar = new() { Dock = DockStyle.Top, Height = 16, Visible = false };
+    private readonly Label _detailCurrent = new()
+    {
+        Text = "",
+        AutoSize = false,
+        Height = 24,
+        Dock = DockStyle.Top,
+        TextAlign = ContentAlignment.MiddleLeft,
+        Padding = new Padding(10, 2, 0, 0),
+        ForeColor = SystemColors.GrayText,
+    };
+    private readonly TextBox _detailLog = new()
+    {
+        Multiline = true,
+        ReadOnly = true,
+        Dock = DockStyle.Fill,
+        ScrollBars = ScrollBars.Vertical,
+        Font = new Font("Consolas", 9F),
+        Height = 90,
+    };
+    private readonly TextBox _detailFailures = new()
+    {
+        Multiline = true,
+        ReadOnly = true,
+        Dock = DockStyle.Fill,
+        ScrollBars = ScrollBars.Vertical,
+        Font = new Font("Consolas", 9F),
+        ForeColor = Color.Firebrick,
+        Height = 70,
+    };
 
     public MainForm(SyncOrchestrator? orchestrator = null)
     {
         _orchestrator = orchestrator;
 
-        Text = "DataSys 文件同步";
-        MinimumSize = new Size(760, 420);
-        Size = new Size(960, 560);
+        Text = $"DataSys 文件同步 v{AppInfo.DisplayVersion}";
+        MinimumSize = new Size(760, 640);
+        Size = new Size(960, 780);
         StartPosition = FormStartPosition.CenterScreen;
         Icon = TrayIcons.WindowIcon();   // 与 exe 图标同源（淡蓝双向箭头）
 
@@ -66,7 +106,22 @@ public sealed class MainForm : Form
         var status = new StatusStrip();
         status.Items.Add(_statusLabel);
 
+        // 实时进度详情面板（Dock Bottom，选中任务即显示；行序：标题→进度条→当前项→最近操作→失败）
+        var detailPanel = new TableLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, ColumnCount = 1 };
+        detailPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        detailPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        detailPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        detailPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        detailPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        detailPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        detailPanel.Controls.Add(_detailHeader);
+        detailPanel.Controls.Add(_detailBar);
+        detailPanel.Controls.Add(_detailCurrent);
+        detailPanel.Controls.Add(_detailLog);
+        detailPanel.Controls.Add(_detailFailures);
+
         Controls.Add(_list);
+        Controls.Add(detailPanel);
         Controls.Add(toolbar);
         Controls.Add(status);
 
@@ -91,7 +146,7 @@ public sealed class MainForm : Form
         };
         _list.DoubleClick += (_, _) => EditSelected();
 
-        _refreshTimer.Tick += (_, _) => RefreshRows();
+        _refreshTimer.Tick += (_, _) => { RefreshRows(); UpdateDetails(); UpdateTaskbar(); };
         _refreshTimer.Start();
         RefreshRows();
     }
@@ -246,6 +301,106 @@ public sealed class MainForm : Form
 
     private static void Info(string message)
         => MessageBox.Show(message, "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+
+    // ---------- 实时进度详情面板 ----------
+
+    private static string PhaseText(SyncProgressPhase phase) => phase switch
+    {
+        SyncProgressPhase.Scan => "扫描中",
+        SyncProgressPhase.Diff => "比对中",
+        SyncProgressPhase.Execute => "同步执行中",
+        _ => "空闲",
+    };
+
+    private void UpdateDetails()
+    {
+        var runner = SelectedRunner();
+        if (runner is null)
+        {
+            _detailHeader.Text = "选中上方任务查看实时进度";
+            _detailCurrent.Text = "";
+            _detailBar.Visible = false;
+            return;
+        }
+
+        var status = runner.Status;
+        var live = status.Live ?? LiveProgress.Empty;
+
+        if (status.State == SyncTaskState.Syncing || live.Phase != SyncProgressPhase.Idle)
+        {
+            var totalText = live.Total > 0 ? $"{live.Done}/{live.Total}" : "统计中…";
+            _detailHeader.Text = $"阶段：{PhaseText(live.Phase)}　已完成 {totalText}　最近同步：{FormatTime(status.LastPassAtUtc)}";
+            _detailCurrent.Text = live.CurrentItem is null ? "" : $"正在处理：{live.CurrentItem}";
+            _detailBar.Visible = live.Total > 0;
+            if (live.Total > 0)
+            {
+                _detailBar.Maximum = live.Total;
+                _detailBar.Value = Math.Min(live.Done, live.Total);
+            }
+        }
+        else
+        {
+            var summary = status.LastSummary;
+            _detailHeader.Text = summary is null
+                ? $"空闲　最近同步：尚无"
+                : $"空闲　最近同步：{FormatTime(status.LastPassAtUtc)}　（复制 {summary.Copied}，删除 {summary.Deleted}，改名 {summary.Renamed}，冲突 {summary.Conflicts}，失败 {summary.Failed}）";
+            _detailCurrent.Text = "";
+            _detailBar.Visible = false;
+        }
+
+        var logText = string.Join(Environment.NewLine, live.RecentLog);
+        if (_detailLog.Text != logText)
+        {
+            _detailLog.Text = logText;
+            _detailLog.SelectionStart = _detailLog.TextLength;
+            _detailLog.ScrollToCaret();
+        }
+
+        var failLines = live.Failures.Select(f => $"{f.Action.RelPath} — {f.Reason}").ToList();
+        if (failLines.Count > 0)
+        {
+            failLines.Insert(0, "以下动作暂未完成，已自动重试（5秒→15秒→45秒→5分钟封顶）：" + live.NextRetryHint);
+        }
+        var failText = string.Join(Environment.NewLine, failLines);
+        if (_detailFailures.Text != failText)
+            _detailFailures.Text = failText;
+    }
+
+    private static string FormatTime(DateTime? utc)
+        => utc is null ? "尚无" : utc.Value.ToLocalTime().ToString("MM-dd HH:mm:ss");
+
+    // ---------- 任务栏进度 ----------
+
+    private void UpdateTaskbar()
+    {
+        if (!IsHandleCreated) return;
+        var tasks = _orchestrator?.Tasks ?? [];
+        var (done, total) = tasks
+            .Where(t => t.Status.State == SyncTaskState.Syncing && t.Status.Live is { Total: > 0 })
+            .Aggregate((0, 0), (acc, t) => (acc.Item1 + t.Status.Live!.Done, acc.Item2 + t.Status.Live!.Total));
+
+        if (total > 0)
+        {
+            TaskbarProgress.SetState(Handle, TaskbarProgressState.Normal);
+            TaskbarProgress.SetValue(Handle, done, total);
+        }
+        else if (tasks.Any(t => t.Status.State == SyncTaskState.Syncing))
+        {
+            TaskbarProgress.SetState(Handle, TaskbarProgressState.Indeterminate);
+        }
+        else if (tasks.Any(t => t.Status.State == SyncTaskState.Error))
+        {
+            TaskbarProgress.SetState(Handle, TaskbarProgressState.Error);
+        }
+        else if (tasks.Any(t => t.Status.State == SyncTaskState.Paused))
+        {
+            TaskbarProgress.SetState(Handle, TaskbarProgressState.Paused);
+        }
+        else
+        {
+            TaskbarProgress.SetState(Handle, TaskbarProgressState.NoProgress);
+        }
+    }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {

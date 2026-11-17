@@ -34,6 +34,12 @@ public static class SyncExecutor
         int copied = 0, deleted = 0, conflicts = 0, renamed = 0;
         var failures = new List<FailedAction>();
         var log = new List<string>();
+        var progress = options.Progress;
+        var total = actions.Count;
+        var done = 0;
+
+        void Report(string? current = null, string? logLine = null, FailedAction? failure = null)
+            => progress?.Report(new SyncPassProgress(SyncProgressPhase.Execute, total, done, current, logLine, failure));
 
         // 复制/冲突/重命名动作按原顺序执行；删除动作统一排后（目录删除再排最后、由深到浅）
         var deletes = actions.Where(a => a.Kind is ActionKind.DeleteLocal or ActionKind.DeleteRemote).ToList();
@@ -41,6 +47,7 @@ public static class SyncExecutor
 
         foreach (var action in nonDeletes)
         {
+            Report(current: $"[{SideName(action.Kind)}] {action.RelPath}");
             try
             {
                 switch (action.Kind)
@@ -71,11 +78,15 @@ public static class SyncExecutor
                         store.Upsert([action.Source!]);   // 仅补记基线，无文件操作
                         break;
                 }
+                done++;
+                Report(logLine: log[^1]);
             }
             catch (Exception ex)
             {
-                failures.Add(new FailedAction(action, ex.Message));
+                var failed = new FailedAction(action, ex.Message);
+                failures.Add(failed);
                 log.Add($"失败 [{action.Kind}] {action.RelPath}：{ex.Message}");
+                Report(logLine: log[^1], failure: failed);
             }
         }
 
@@ -84,15 +95,20 @@ public static class SyncExecutor
                      .OrderBy(a => TargetIsDir(localRoot, remoteRoot, a) ? 1 : 0)
                      .ThenByDescending(a => a.RelPath.Count(c => c == '/')))
         {
+            Report(current: $"[{SideName(action.Kind)}] {action.RelPath}");
             try
             {
                 Delete(localRoot, remoteRoot, action, store, log, options);
+                done++;
+                Report(logLine: log[^1]);
                 deleted++;
             }
             catch (Exception ex)
             {
-                failures.Add(new FailedAction(action, ex.Message));
+                var failed = new FailedAction(action, ex.Message);
+                failures.Add(failed);
                 log.Add($"失败 [{action.Kind}] {action.RelPath}：{ex.Message}");
+                Report(logLine: log[^1], failure: failed);
             }
         }
 

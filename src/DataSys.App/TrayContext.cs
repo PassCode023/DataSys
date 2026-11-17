@@ -58,6 +58,9 @@ public sealed class TrayContext : ApplicationContext
         menu.Items.Add("全部暂停", null, (_, _) => { foreach (var t in _orchestrator.Tasks) t.Pause(); });
         menu.Items.Add("全部恢复", null, (_, _) => { foreach (var t in _orchestrator.Tasks) t.Resume(); });
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add($"关于（v{AppInfo.DisplayVersion}）", null, (_, _) =>
+            MessageBox.Show($"DataSys 文件同步 v{AppInfo.DisplayVersion}\n三模式实时同步：双向 / 本地同步（远→本） / 远程同步（本→远）",
+                "关于 DataSys", MessageBoxButtons.OK, MessageBoxIcon.Information));
         menu.Items.Add("退出", null, (_, _) => ExitApp());
 
         _tray = new NotifyIcon
@@ -74,22 +77,14 @@ public sealed class TrayContext : ApplicationContext
         trayTimer.Tick += (_, _) => RefreshTray();
         trayTimer.Start();
 
-        // 有实际动作的通道完成 → 气泡提示（节流防打扰）
+        // 仅失败时气泡告警（节流）——同步过程保持静默，不弹窗打扰；进度看托盘悬停/主窗体/任务栏
         _orchestrator.PassCompleted += (_, e) =>
         {
             var s = e.Summary;
-            if (s.Copied + s.Deleted + s.Conflicts + s.Renamed == 0 && s.Failed == 0) return;
+            if (s.Failed == 0) return;
             if (DateTime.UtcNow - _lastBalloonUtc < BalloonThrottle) return;
             _lastBalloonUtc = DateTime.UtcNow;
-            if (s.Failed > 0)
-            {
-                ShowBalloon($"{s.Failed} 个动作失败，将自动重试", ToolTipIcon.Warning);
-            }
-            else
-            {
-                ShowBalloon($"同步完成：复制 {s.Copied}，删除 {s.Deleted}，改名 {s.Renamed}，冲突 {s.Conflicts}",
-                    ToolTipIcon.Info);
-            }
+            ShowBalloon($"{s.Failed} 个动作暂未完成，已自动重试（详情见主窗体）", ToolTipIcon.Warning);
         };
 
         Application.ThreadException += (_, e) => _log.Error($"UI 异常：{e.Exception.Message}");
@@ -153,17 +148,24 @@ public sealed class TrayContext : ApplicationContext
         if (!ReferenceEquals(_tray.Icon, target))
             _tray.Icon = target;
 
-        // 悬停提示（≤63 字符限制）：状态 + 最近一次结果摘要
-        _tray.Text = Truncate(BuildTooltip(syncingCount, hasError, tasks.Count));
+        // 悬停提示（≤63 字符限制）：状态 + 同步进度
+        _tray.Text = Truncate(BuildTooltip(syncingCount, hasError, tasks));
     }
 
-    private static string BuildTooltip(int syncingCount, bool hasError, int total)
+    private static string BuildTooltip(int syncingCount, bool hasError, IReadOnlyList<SyncTaskRunner> tasks)
     {
         if (syncingCount > 0)
-            return $"DataSys：{syncingCount} 个任务同步中（共 {total} 个任务）";
+        {
+            var (done, total) = tasks
+                .Where(t => t.Status.State == SyncTaskState.Syncing && t.Status.Live is { Total: > 0 })
+                .Aggregate((0, 0), (acc, t) => (acc.Item1 + t.Status.Live!.Done, acc.Item2 + t.Status.Live!.Total));
+            return total > 0
+                ? $"DataSys：{syncingCount} 任务同步中（{done}/{total}）"
+                : $"DataSys：{syncingCount} 个任务同步中";
+        }
         if (hasError)
-            return $"DataSys：有任务异常，正在自动重试（共 {total} 个任务）";
-        return $"DataSys：全部空闲（{total} 个任务）";
+            return $"DataSys：有任务异常，正在自动重试";
+        return $"DataSys：全部空闲（{tasks.Count} 个任务）";
     }
 
     private static string Truncate(string text) => text.Length <= 63 ? text : text[..63];

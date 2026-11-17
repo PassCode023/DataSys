@@ -2,6 +2,19 @@ using DataSys.Core.Exec;
 
 namespace DataSys.Core.Runtime;
 
+/// <summary>通道实时进度快照（UI 轮询读取；不可变，整份替换保证线程安全）。</summary>
+public sealed record LiveProgress(
+    SyncProgressPhase Phase,
+    int Total,
+    int Done,
+    string? CurrentItem,
+    IReadOnlyList<string> RecentLog,
+    IReadOnlyList<FailedAction> Failures,
+    string NextRetryHint = "")
+{
+    public static LiveProgress Empty { get; } = new(SyncProgressPhase.Idle, 0, 0, null, [], []);
+}
+
 public enum SyncTaskState
 {
     Idle,      // 空闲（含等待触发）
@@ -25,8 +38,12 @@ public sealed record SyncPassSummary(
             result.Failures.Count, result.LogEntries);
 }
 
-/// <summary>任务当前状态快照（UI 轮询用）。</summary>
-public sealed record SyncTaskStatus(SyncTaskState State, DateTime? LastPassAtUtc, SyncPassSummary? LastSummary);
+/// <summary>任务当前状态快照（UI 轮询用）。Live=通道进行中/最近一轮的实时进度。</summary>
+public sealed record SyncTaskStatus(
+    SyncTaskState State,
+    DateTime? LastPassAtUtc,
+    SyncPassSummary? LastSummary,
+    LiveProgress? Live = null);
 
 public sealed class PassCompletedEventArgs(SyncPassSummary summary) : EventArgs
 {

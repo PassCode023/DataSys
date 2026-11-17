@@ -15,6 +15,9 @@ public sealed record SyncPassOptions
 
     /// <summary>历史版本库（覆盖/删除前存版）。null = 不存历史。</summary>
     public History.HistoryStore? History { get; init; }
+
+    /// <summary>进度事件接收器（扫描/比对/执行逐动作上报）。null = 不上报。</summary>
+    public IProgress<Exec.SyncPassProgress>? Progress { get; init; }
 }
 
 /// <summary>
@@ -29,9 +32,14 @@ public static class SyncPass
         IStateStore store, ExcludeMatcher filter, SyncPassOptions? options = null)
     {
         options ??= new SyncPassOptions();
+        var progress = options.Progress;
+
+        progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan));
         var local = TreeScanner.Scan(localRoot, filter);
         var remote = TreeScanner.Scan(remoteRoot, filter);
         var baseline = store.LoadBaseline();
+
+        progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff));
 
         // 按需哈希：size 相同而 mtime 变了 → 哈希裁决内容是否真变；假变更写回原时间戳自愈
         ResolveHashes(baseline, local, remote, localRoot, remoteRoot);

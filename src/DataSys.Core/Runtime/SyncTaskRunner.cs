@@ -57,7 +57,21 @@ public sealed class SyncTaskRunner : IDisposable
     public SyncTaskConfig Config => _config;
 
     private SyncTaskStatus _status;
-    public SyncTaskStatus Status => Volatile.Read(ref _status);
+    private LiveProgress _live = LiveProgress.Empty;
+    private readonly object _liveGate = new();
+    private readonly List<string> _liveLog = [];
+    private readonly List<Exec.FailedAction> _liveFailures = [];
+    private string _nextRetryHint = "";
+
+    /// <summary>状态快照（组合实时进度；两者独立原子替换，读取方拿到一致视图）。</summary>
+    public SyncTaskStatus Status
+    {
+        get
+        {
+            var status = Volatile.Read(ref _status);
+            return status with { Live = Volatile.Read(ref _live) };
+        }
+    }
 
     public event EventHandler<PassCompletedEventArgs>? PassCompleted;
 
@@ -165,6 +179,7 @@ public sealed class SyncTaskRunner : IDisposable
     private void RunOnePass()
     {
         SetState(SyncTaskState.Syncing);
+        ResetLiveFailures();
         try
         {
             var result = SyncPass.Run(_config.Mode, _config.LocalPath, _config.RemotePath, _store, _filter,
@@ -172,6 +187,7 @@ public sealed class SyncTaskRunner : IDisposable
                 {
                     VerifyAfterCopy = _config.VerifyAfterCopy,
                     History = _config.EnableHistory ? _history : null,
+                    Progress = new PassProgressReporter(this),
                 });
             var summary = SyncPassSummary.From(DateTime.UtcNow, result);
             _status = new SyncTaskStatus(SyncTaskState.Idle, summary.CompletedAtUtc, summary);
@@ -186,6 +202,7 @@ public sealed class SyncTaskRunner : IDisposable
             {
                 _retryIndex = 0;
                 StopRetryTimer();
+                _nextRetryHint = "";
             }
         }
         catch (DirectoryNotFoundException ex)
@@ -202,6 +219,7 @@ public sealed class SyncTaskRunner : IDisposable
             _status = new SyncTaskStatus(SyncTaskState.Error, null, Status.LastSummary);
             ArmRetry();
         }
+        FinishLive();   // 本轮收尾：Phase=Idle，保留日志/失败清单与重试提示供 UI 查看
     }
 
     // ---------- 监听 ----------
@@ -265,12 +283,64 @@ public sealed class SyncTaskRunner : IDisposable
         }, null, TimeSpan.FromSeconds(2), Timeout.InfiniteTimeSpan);
     }
 
+    // ---------- 实时进度 ----------
+
+    /// <summary>把通道进度事件聚合进 LiveProgress 快照（锁内追加，锁外整份替换）。</summary>
+    private sealed class PassProgressReporter(SyncTaskRunner owner) : IProgress<Exec.SyncPassProgress>
+    {
+        public void Report(Exec.SyncPassProgress e)
+        {
+            lock (owner._liveGate)
+            {
+                if (e.Phase != Exec.SyncProgressPhase.Execute)
+                {
+                    Volatile.Write(ref owner._live, new LiveProgress(e.Phase, 0, 0, null,
+                        owner._liveLog.ToArray(), owner._liveFailures.ToArray(), owner._nextRetryHint));
+                    return;
+                }
+                if (e.LogLine is not null)
+                {
+                    owner._liveLog.Add(e.LogLine);
+                    if (owner._liveLog.Count > 60) owner._liveLog.RemoveRange(0, owner._liveLog.Count - 60);
+                }
+                if (e.Failure is not null)
+                {
+                    owner._liveFailures.Add(e.Failure);
+                    if (owner._liveFailures.Count > 60) owner._liveFailures.RemoveRange(0, owner._liveFailures.Count - 60);
+                }
+                Volatile.Write(ref owner._live, new LiveProgress(Exec.SyncProgressPhase.Execute,
+                    e.Total, e.Done, e.Current, owner._liveLog.ToArray(), owner._liveFailures.ToArray(),
+                    owner._nextRetryHint));
+            }
+        }
+    }
+
+    private void ResetLiveFailures()
+    {
+        lock (_liveGate)
+        {
+            _liveFailures.Clear();
+            Volatile.Write(ref _live, _live with { Phase = Exec.SyncProgressPhase.Scan, Failures = [] });
+        }
+    }
+
+    /// <summary>通道收尾：置 Idle、保留最近日志与失败清单供 UI 查看。</summary>
+    private void FinishLive()
+    {
+        lock (_liveGate)
+        {
+            Volatile.Write(ref _live, new LiveProgress(Exec.SyncProgressPhase.Idle,
+                _live.Total, _live.Done, null, _liveLog.ToArray(), _liveFailures.ToArray(), _nextRetryHint));
+        }
+    }
+
     // ---------- 重试 ----------
 
     private void ArmRetry()
     {
         var delay = _retryDelays[Math.Min(_retryIndex, _retryDelays.Length - 1)];
         _retryIndex++;
+        _nextRetryHint = $"失败动作将于 {delay.TotalSeconds:0} 秒后自动重试（退避节奏 5秒→15秒→45秒→5分钟）";
         _retryTimer?.Dispose();
         _retryTimer = new Timer(_ =>
         {
