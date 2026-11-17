@@ -1,4 +1,5 @@
 using DataSys.App;
+using DataSys.App.UI;
 using DataSys.Core;
 using DataSys.Core.Config;
 using DataSys.Core.Diff;
@@ -7,6 +8,7 @@ using DataSys.Core.Model;
 using DataSys.Core.Runtime;
 using DataSys.Core.Scan;
 using DataSys.Core.State;
+using Exec = DataSys.Core.Exec;
 
 namespace DataSys.Tests;
 
@@ -113,7 +115,7 @@ public class SyncProgressTests : IDisposable
         // 重试自动补拷成功 → 失败清单清零
         Assert.True(WaitUntil(() => File.Exists(Path.Combine(_r, "locked.txt"))), "解锁后重试应补拷");
         Assert.True(WaitUntil(() => runner.Status.Live!.Failures.Count == 0), "成功后失败清单应清零");
-        Assert.Equal("", runner.Status.Live!.NextRetryHint);
+        Assert.True(WaitUntil(() => runner.Status.Live!.NextRetryHint == ""), "成功后重试提示应清除");
     }
 
     [Fact]
@@ -137,5 +139,78 @@ public class SyncProgressTests : IDisposable
     private sealed class Collector(List<SyncPassProgress> sink) : IProgress<SyncPassProgress>
     {
         public void Report(SyncPassProgress value) => sink.Add(value);
+    }
+
+    // ---------- 状态×阶段快照一致性 + 扫描进度可见性（用户实测：状态空闲但阶段显示扫描中，自相矛盾） ----------
+
+    [Fact]
+    public void 运行时_非同步状态时阶段必为空闲_扫描比对阶段必处于同步中()
+    {
+        File.WriteAllText(L("a.txt"), "a");
+        using var runner = new SyncTaskRunner(
+            new SyncTaskConfig("snap", SyncMode.Bidirectional, _l, _r) { PollIntervalSec = 1, DebounceMs = 200 },
+            _db);
+        var firstPass = new ManualResetEventSlim();
+        runner.PassCompleted += (_, _) =>
+        {
+            firstPass.Set();
+            Thread.Sleep(400);   // 故意拖慢完成回调，放大历史「状态已空闲、阶段还是扫描/执行」的竞态窗口
+        };
+
+        runner.Start();
+        Assert.True(firstPass.Wait(TimeSpan.FromSeconds(10)), "首轮未完成");
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        long reads = 0, idleWithPhase = 0, scanWithoutSyncing = 0;
+        while (sw.Elapsed < TimeSpan.FromSeconds(4))
+        {
+            var s = runner.Status;
+            var phase = s.Live?.Phase ?? Exec.SyncProgressPhase.Idle;
+            reads++;
+            if (s.State == SyncTaskState.Idle && phase != Exec.SyncProgressPhase.Idle) idleWithPhase++;
+            if (phase is Exec.SyncProgressPhase.Scan or Exec.SyncProgressPhase.Diff
+                && s.State != SyncTaskState.Syncing) scanWithoutSyncing++;
+        }
+
+        Assert.True(reads > 500, $"快照读取过少：{reads}");
+        Assert.Equal(0, idleWithPhase);
+        Assert.Equal(0, scanWithoutSyncing);
+    }
+
+    [Fact]
+    public void 运行时_扫描阶段上报已扫描条目数_完成后保留上轮扫描总数()
+    {
+        File.WriteAllText(L("a.txt"), "a");
+        File.WriteAllText(L("b.txt"), "b");
+        Directory.CreateDirectory(L("sub"));
+        File.WriteAllText(L("sub/c.txt"), "c");
+
+        using var runner = new SyncTaskRunner(
+            new SyncTaskConfig("scan", SyncMode.Bidirectional, _l, _r) { PollIntervalSec = 3600 },
+            _db);
+        LiveProgress seen = null;
+        var done = new ManualResetEventSlim();
+        runner.PassCompleted += (_, e) =>
+        {
+            seen = runner.Status.Live;
+            done.Set();
+        };
+
+        runner.Start();
+        Assert.True(done.Wait(TimeSpan.FromSeconds(10)), "首轮未完成");
+
+        // 通道进行中扫描计数无法事后回放；这里验证两个可观测结果：
+        // 1) 完成后的快照保留「上轮扫描总数」（5 条目 = a/b/c + sub + 根下已含 4 文件夹文件——精确数：a,b,c 文件 + sub 目录 = 4）
+        Assert.NotNull(seen);
+        Assert.Equal(4, seen.LastScanItems);   // a.txt + b.txt + sub/c.txt + sub 目录
+    }
+
+    [Fact]
+    public void 执行阶段头部含预计剩余时间_由速度与剩余量推得()
+    {
+        // UI 文案层：EtaSecondsToText 的语义锁定（速度未知时不出预计时间）
+        Assert.Equal("不到 1 秒", MainForm.EtaSecondsToText(0.2));
+        Assert.Equal("约 5 秒", MainForm.EtaSecondsToText(5));
+        Assert.Equal("约 3 分钟", MainForm.EtaSecondsToText(185));
     }
 }

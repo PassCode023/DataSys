@@ -13,7 +13,9 @@ public sealed record LiveProgress(
     string NextRetryHint = "",
     long BytesDone = 0,
     DateTime? PassStartedUtc = null,
-    DateTime? PassEndedUtc = null)
+    DateTime? PassEndedUtc = null,
+    int ScannedItems = -1,
+    int LastScanItems = -1)
 {
     public static LiveProgress Empty { get; } = new(SyncProgressPhase.Idle, 0, 0, null, [], []);
 }

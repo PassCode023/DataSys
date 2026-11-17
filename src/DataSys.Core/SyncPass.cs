@@ -34,9 +34,24 @@ public static class SyncPass
         options ??= new SyncPassOptions();
         var progress = options.Progress;
 
-        progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan));
-        var local = TreeScanner.Scan(localRoot, filter);
-        var remote = TreeScanner.Scan(remoteRoot, filter);
+        // 扫描计数：每 500 条目上报一次进度（避免大树上事件风暴），结束时补报最终值
+        var scanned = 0;
+
+        progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: 0));
+        var local = TreeScanner.Scan(localRoot, filter, _ =>
+        {
+            scanned++;
+            if (scanned % 500 == 0)
+                progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: scanned));
+        });
+        var remote = TreeScanner.Scan(remoteRoot, filter, _ =>
+        {
+            scanned++;
+            if (scanned % 500 == 0)
+                progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: scanned));
+        });
+        scanned = local.Count + remote.Count;
+        progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: scanned));
         var baseline = store.LoadBaseline();
 
         progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff));
@@ -49,7 +64,7 @@ public static class SyncPass
         CleanupBaseline(mode, store, baseline, local.Keys, remote.Keys);
 
         var actions = SyncDiffer.Diff(mode, baseline, local, remote);
-        return SyncExecutor.Execute(actions, localRoot, remoteRoot, store, options);
+        return SyncExecutor.Execute(actions, localRoot, remoteRoot, store, options) with { ScannedEntries = scanned };
     }
 
     /// <summary>

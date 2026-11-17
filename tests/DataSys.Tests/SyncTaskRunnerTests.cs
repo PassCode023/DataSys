@@ -113,7 +113,7 @@ public class SyncTaskRunnerTests : IDisposable
         runner.TriggerNow();
 
         Assert.True(WaitUntil(() => File.Exists(R("while-paused.txt"))), "恢复并手动触发后应补同步");
-        Assert.Equal(SyncTaskState.Idle, runner.Status.State);
+        Assert.True(WaitUntil(() => runner.Status.State == SyncTaskState.Idle), "补同步完成后应回到空闲");
     }
 
     [Fact]

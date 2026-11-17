@@ -65,13 +65,16 @@ public sealed class SyncTaskRunner : IDisposable
     private string _nextRetryHint = "";
     private string[] _affectedFiles = [];   // 上一轮成功写入/删除的对端路径：其 watcher 事件按回声忽略（Interlocked 原子替换）
 
-    /// <summary>状态快照（组合实时进度；两者独立原子替换，读取方拿到一致视图）。</summary>
+    /// <summary>状态快照（组合实时进度）。状态与阶段在同一锁内发布/读取，UI 永远拿到一致的 (状态, 阶段) 组合，
+    /// 不会出现「状态=空闲 但 阶段=扫描中」的自相矛盾。</summary>
     public SyncTaskStatus Status
     {
         get
         {
-            var status = Volatile.Read(ref _status);
-            return status with { Live = Volatile.Read(ref _live) };
+            lock (_liveGate)
+            {
+                return _status with { Live = _live };
+            }
         }
     }
 
@@ -180,8 +183,22 @@ public sealed class SyncTaskRunner : IDisposable
 
     private void RunOnePass()
     {
-        SetState(SyncTaskState.Syncing);
-        ResetLiveFailures();
+        // 通道开始快照：状态与阶段原子置位（Syncing + Scan 同帧发布）
+        lock (_liveGate)
+        {
+            _liveFailures.Clear();
+            _status = _status with { State = SyncTaskState.Syncing };
+            _live = _live with
+            {
+                Phase = Exec.SyncProgressPhase.Scan,
+                Failures = [],
+                BytesDone = 0,
+                PassStartedUtc = DateTime.UtcNow,
+                PassEndedUtc = null,
+                ScannedItems = 0,
+                CurrentItem = null,
+            };
+        }
         _affectedFiles = [];   // 新通道开始：清空上一轮回声集合（新写入的路径由 FinishLive 记录）
         var result = new SyncPassResult(0, 0, 0, 0, [], [], []);
         try
@@ -194,7 +211,7 @@ public sealed class SyncTaskRunner : IDisposable
                     Progress = new PassProgressReporter(this),
                 });
             var summary = SyncPassSummary.From(DateTime.UtcNow, result);
-            _status = new SyncTaskStatus(SyncTaskState.Idle, summary.CompletedAtUtc, summary);
+            CompletePass(SyncTaskState.Idle, summary, result);
             PassCompleted?.Invoke(this, new PassCompletedEventArgs(summary));
 
             if (result.Failures.Count > 0)
@@ -213,17 +230,17 @@ public sealed class SyncTaskRunner : IDisposable
         {
             // 根目录不可达（断网/盘符掉线）：置 Error，退避重试等待恢复
             _log.Error($"任务 {_config.Name}：根目录不可达——{ex.Message}");
-            _status = new SyncTaskStatus(SyncTaskState.Error, null, Status.LastSummary);
+            CompletePass(SyncTaskState.Error, null, result);
             ArmRetry();
             RebuildWatchersLater();   // 路径恢复后重挂监听
         }
         catch (Exception ex)
         {
             _log.Error($"任务 {_config.Name}：通道异常——{ex.Message}");
-            _status = new SyncTaskStatus(SyncTaskState.Error, null, Status.LastSummary);
+            CompletePass(SyncTaskState.Error, null, result);
             ArmRetry();
         }
-        FinishLive(result);   // 本轮收尾：Phase=Idle，保留进度供 UI 查看；记录受影响路径抑制回声
+        FinishLive(result);   // 本轮收尾：记录受影响路径抑制回声（live/状态已在 CompletePass 原子发布）
     }
 
     // ---------- 监听 ----------
@@ -314,10 +331,13 @@ public sealed class SyncTaskRunner : IDisposable
             {
                 if (e.Phase != Exec.SyncProgressPhase.Execute)
                 {
-                    // 扫描/比对阶段：动作总数未知（-1），不清零上一轮保留的计数与日志
-                    Volatile.Write(ref owner._live, new LiveProgress(e.Phase, -1, 0, null,
-                        owner._liveLog.ToArray(), owner._liveFailures.ToArray(), owner._nextRetryHint,
-                        0, e.PassStartedUtc, null));
+                    // 扫描/比对阶段：保留上一轮动作计数与日志，只更新阶段与已扫描条目数
+                    owner._live = owner._live with
+                    {
+                        Phase = e.Phase,
+                        ScannedItems = e.ScannedItems >= 0 ? e.ScannedItems : owner._live.ScannedItems,
+                        CurrentItem = null,
+                    };
                     return;
                 }
                 if (e.LogLine is not null)
@@ -330,30 +350,34 @@ public sealed class SyncTaskRunner : IDisposable
                     owner._liveFailures.Add(e.Failure);
                     if (owner._liveFailures.Count > 60) owner._liveFailures.RemoveRange(0, owner._liveFailures.Count - 60);
                 }
-                Volatile.Write(ref owner._live, new LiveProgress(Exec.SyncProgressPhase.Execute,
+                owner._live = new LiveProgress(Exec.SyncProgressPhase.Execute,
                     e.Total, e.Done, e.Current, owner._liveLog.ToArray(), owner._liveFailures.ToArray(),
-                    owner._nextRetryHint, Math.Max(0, e.BytesDone), e.PassStartedUtc, e.PassEndedUtc));
+                    owner._nextRetryHint, Math.Max(0, e.BytesDone), e.PassStartedUtc, e.PassEndedUtc);
             }
         }
     }
 
-    private void ResetLiveFailures()
+    /// <summary>
+    /// 通道收尾快照：live 定稿（Phase=Idle、保留上轮计数/扫描总数/起止时间供 UI 查看）与状态切换
+    /// 在同一锁内发布——UI 永远看到一致的 (状态, 阶段)，不再出现「状态=空闲但阶段=扫描中」。
+    /// </summary>
+    private void CompletePass(SyncTaskState endState, SyncPassSummary? summary, SyncPassResult result)
     {
         lock (_liveGate)
         {
-            _liveFailures.Clear();
-            Volatile.Write(ref _live, _live with
-            {
-                Phase = Exec.SyncProgressPhase.Scan,
-                Failures = [],
-                BytesDone = 0,
-                PassStartedUtc = DateTime.UtcNow,
-                PassEndedUtc = null,
-            });
+            _live = new LiveProgress(Exec.SyncProgressPhase.Idle,
+                _live.Total, _live.Done, null, _liveLog.ToArray(), _liveFailures.ToArray(), _nextRetryHint,
+                _live.BytesDone, _live.PassStartedUtc, DateTime.UtcNow,
+                ScannedItems: -1,
+                LastScanItems: result.ScannedEntries >= 0 ? result.ScannedEntries : _live.LastScanItems);
+            _status = new SyncTaskStatus(endState,
+                summary?.CompletedAtUtc ?? _status.LastPassAtUtc,
+                summary ?? _status.LastSummary,
+                _live);
         }
     }
 
-    /// <summary>通道收尾：置 Idle、保留最近日志/失败清单/上轮计数与起止时间供 UI 查看；记录受影响路径、丢弃排队中的回声触发。</summary>
+    /// <summary>通道收尾：记录受影响路径抑制回声、丢弃排队中的回声触发（live/状态已在 CompletePass 原子发布）。</summary>
     private void FinishLive(SyncPassResult result)
     {
         string[] affected = result.AffectedFiles as string[] ?? [.. result.AffectedFiles ?? []];
@@ -361,12 +385,6 @@ public sealed class SyncTaskRunner : IDisposable
         lock (_gate)
         {
             _passRequested = false;   // 本轮写入引发的回声事件已触发排队（写入发生在防抖窗内），丢弃之
-        }
-        lock (_liveGate)
-        {
-            Volatile.Write(ref _live, new LiveProgress(Exec.SyncProgressPhase.Idle,
-                _live.Total, _live.Done, null, _liveLog.ToArray(), _liveFailures.ToArray(), _nextRetryHint,
-                _live.BytesDone, _live.PassStartedUtc, DateTime.UtcNow));
         }
     }
 
@@ -394,8 +412,10 @@ public sealed class SyncTaskRunner : IDisposable
 
     private void SetState(SyncTaskState state)
     {
-        var current = Status;
-        Volatile.Write(ref _status, current with { State = state });
+        lock (_liveGate)
+        {
+            _status = _status with { State = state };
+        }
     }
 
     private void TeardownTimersAndWatchers()

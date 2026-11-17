@@ -10,7 +10,7 @@ namespace DataSys.Core.Scan;
 /// </summary>
 public static class TreeScanner
 {
-    public static Dictionary<string, FileEntry> Scan(string root, ExcludeMatcher filter)
+    public static Dictionary<string, FileEntry> Scan(string root, ExcludeMatcher filter, Action<int>? onScanned = null)
     {
         if (!Directory.Exists(root))
             throw new DirectoryNotFoundException($"目录不存在或暂不可达：{root}");
@@ -18,6 +18,7 @@ public static class TreeScanner
         var result = new Dictionary<string, FileEntry>(StringComparer.OrdinalIgnoreCase);
         var filtered = new List<string>();   // 被排除/跳过的路径，用于判定「空壳目录」
         var stack = new Stack<string>();
+        var count = 0;
         stack.Push(root);
 
         while (stack.Count > 0)
@@ -43,6 +44,7 @@ public static class TreeScanner
                     var info = new FileInfo(full);
                     result[rel] = new FileEntry(rel, info.Length, info.LastWriteTimeUtc, IsDir: false);
                 }
+                onScanned?.Invoke(++count);
             }
         }
 

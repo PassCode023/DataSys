@@ -71,4 +71,20 @@ public class TreeScannerTests : IDisposable
         Assert.Throws<DirectoryNotFoundException>(
             () => TreeScanner.Scan(Path.Combine(_root, "no-such-dir"), ExcludeMatcher.None));
     }
+
+    [Fact]
+    public void 扫描进度回调_逐条目上报计数_最终等于收录条目总数()
+    {
+        CreateFile("a.txt", "aaa");
+        CreateFile("sub/b.txt", "bb");
+        CreateFile("sub/deep/c.txt", "ccc");
+
+        var calls = new List<int>();
+        var tree = TreeScanner.Scan(_root, ExcludeMatcher.None, calls.Add);
+
+        Assert.Equal(5, tree.Count);                       // a + sub + sub/b + sub/deep + sub/deep/c
+        Assert.Equal(5, calls.Last());                     // 最终计数 = 收录条目总数
+        Assert.Equal(calls.Count, calls.Distinct().Count());   // 单调不重复
+        Assert.True(calls.SequenceEqual(calls.OrderBy(x => x)));   // 递增
+    }
 }

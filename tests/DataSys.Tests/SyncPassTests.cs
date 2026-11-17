@@ -4,6 +4,7 @@ using DataSys.Core.Exec;
 using DataSys.Core.Model;
 using DataSys.Core.Scan;
 using DataSys.Core.State;
+using Exec = DataSys.Core.Exec;
 
 namespace DataSys.Tests;
 
@@ -38,6 +39,32 @@ public class SyncPassTests : IDisposable
 
     private SyncPassResult Pass(SyncMode mode)
         => SyncPass.Run(mode, _local, _remote, _store, ExcludeMatcher.None);
+
+    [Fact]
+    public void 扫描阶段上报已扫描条目数_结果携带扫描总数()
+    {
+        File.WriteAllText(L("a.txt"), "a");
+        Directory.CreateDirectory(L("sub"));
+        File.WriteAllText(L("sub/b.txt"), "b");
+        File.WriteAllText(R("c.txt"), "c");
+
+        var events = new List<Exec.SyncPassProgress>();
+        var result = SyncPass.Run(SyncMode.Bidirectional, _local, _remote, _store, ExcludeMatcher.None,
+            new SyncPassOptions { Progress = new InlineCollector(events) });
+
+        // 本地 3 条目（a.txt + sub + sub/b.txt）+ 远程 1 条目（c.txt）
+        Assert.Equal(4, result.ScannedEntries);
+        var scanEvents = events.Where(e => e.Phase == Exec.SyncProgressPhase.Scan && e.ScannedItems >= 0).ToList();
+        Assert.NotEmpty(scanEvents);
+        Assert.Equal(4, scanEvents.Max(e => e.ScannedItems));   // 计数递增到扫描总数
+        Assert.Contains(events, e => e.Phase == Exec.SyncProgressPhase.Diff);   // 比对阶段照常上报
+    }
+
+    /// <summary>测试内联收集器（回调同步执行，无跨线程时序问题）。</summary>
+    private sealed class InlineCollector(List<Exec.SyncPassProgress> sink) : IProgress<Exec.SyncPassProgress>
+    {
+        public void Report(Exec.SyncPassProgress value) => sink.Add(value);
+    }
 
     [Fact]
     public void 双向首同步_两侧异构树互相落位_第二轮无动作()

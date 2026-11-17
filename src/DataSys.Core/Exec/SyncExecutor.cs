@@ -7,7 +7,7 @@ namespace DataSys.Core.Exec;
 /// <summary>单条动作执行失败信息。</summary>
 public sealed record FailedAction(ActionItem Action, string Reason);
 
-/// <summary>一次同步通道的执行结果。AffectedFiles=本轮成功写入/删除的对端绝对路径（供回声抑制）。</summary>
+/// <summary>一次同步通道的执行结果。AffectedFiles=本轮成功写入/删除的对端绝对路径（供回声抑制）；ScannedEntries=本轮两端扫描到的条目总数（-1=未知）。</summary>
 public sealed record SyncPassResult(
     int Copied,
     int Deleted,
@@ -15,7 +15,8 @@ public sealed record SyncPassResult(
     int Renamed,
     IReadOnlyList<FailedAction> Failures,
     IReadOnlyList<string> LogEntries,
-    IReadOnlyList<string>? AffectedFiles = null);
+    IReadOnlyList<string>? AffectedFiles = null,
+    int ScannedEntries = -1);
 
 /// <summary>
 /// 动作执行器：对真实文件系统执行复制/删除/冲突副本，并为成功动作更新基线。
