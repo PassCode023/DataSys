@@ -212,6 +212,80 @@ public sealed class LocalJourneyE2ETests : IDisposable
         Assert.Contains("请先填写", popup);
     }
 
+    [Fact]
+    public void 全流程_新增已禁用任务_立即同步提示禁用与编辑指引()
+    {
+        if (File.Exists(AppPaths.ConfigPath)) File.Delete(AppPaths.ConfigPath);
+
+        string rowState = "";
+        var (popups, _) = RunJourney((owner, popups) =>
+        {
+            var orchestrator = new SyncOrchestrator(AppPaths.ConfigPath, AppPaths.StateDir);
+            var main = Offscreen<MainForm>(() => new MainForm(orchestrator));
+            main.Show(owner);
+
+            var pump = new System.Windows.Forms.Timer { Interval = 120 };
+            var sw = Stopwatch.StartNew();
+            var stage = 0;
+            pump.Tick += (_, _) =>
+            {
+                try
+                {
+                    if (sw.Elapsed > TimeSpan.FromSeconds(25)) throw new TimeoutException("旅程超时");
+                    switch (stage)
+                    {
+                        case 0:
+                            stage = 1;
+                            FindDescendantButton(main, "新增")!.PerformClick();
+                            stage = 2;
+                            break;
+
+                        case 1:   // 填路径，但取消「启用任务」勾选
+                            var dialog = Application.OpenForms.OfType<TaskEditDialog>().LastOrDefault();
+                            if (dialog is null) return;
+                            SetDialogField(dialog, "_name", "禁用任务");
+                            SetDialogField(dialog, "_localPath", SrcRoot);
+                            SetDialogField(dialog, "_remotePath", DstRoot);
+                            SetDialogCheck(dialog, "_enabled", isChecked: false);
+                            ((System.Windows.Forms.Button)dialog.AcceptButton!).PerformClick();
+                            break;
+
+                        case 2:   // 行出现且状态列为已禁用；点立即同步应给出「禁用+编辑」指引
+                            var row = main.TaskList.Items.Cast<System.Windows.Forms.ListViewItem>()
+                                .FirstOrDefault(i => i.Text == "禁用任务");
+                            if (row is null) return;
+                            rowState = row.SubItems[4].Text;
+                            stage = 3;
+                            FindDescendantButton(main, "立即同步")!.PerformClick();
+                            break;
+
+                        case 3:   // 等弹窗被捕获
+                            if (popups.Count > 0)
+                            {
+                                pump.Stop();
+                                main.Close();
+                                owner.Close();
+                            }
+                            break;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    popups.Add($"提示：测试异常 {ex.Message}");
+                    pump.Stop();
+                    main.Close();
+                    owner.Close();
+                }
+            };
+            pump.Start();
+        });
+
+        Assert.Single(popups);
+        Assert.Contains("禁用状态", popups[0]);
+        Assert.Contains("编辑", popups[0]);
+        Assert.Equal("已禁用", rowState);
+    }
+
     // ---------- 离屏旅程驱动 ----------
 
     private static List<string> popupsOfLastRun = [];
@@ -288,6 +362,14 @@ public sealed class LocalJourneyE2ETests : IDisposable
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
         Assert.NotNull(field);
         ((System.Windows.Forms.TextBox)field!.GetValue(dialog)!).Text = value;
+    }
+
+    private static void SetDialogCheck(Form dialog, string fieldName, bool isChecked)
+    {
+        var field = typeof(TaskEditDialog).GetField(fieldName,
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        Assert.NotNull(field);
+        ((System.Windows.Forms.CheckBox)field!.GetValue(dialog)!).Checked = isChecked;
     }
 
     private static System.Windows.Forms.Button? FindDescendantButton(Control root, string text)

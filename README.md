@@ -39,7 +39,7 @@
 ```
 dotnet test                     # 118 项测试（含 D:\E:\ 真实盘 E2E，需双盘符机器）
 verify\verify.cmd               # UI 交付红线门禁：layout_overlap_count=0 + 每窗体（含最小尺寸）截图留档
-dotnet publish src\DataSys.App -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o publish
+dotnet publish src\DataSys.App -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
 ```
 
 结构：`src/DataSys.Core`（引擎：扫描/比对/执行/运行时/哈希/历史，无 UI 依赖）、`src/DataSys.App`（托盘+WinForms+布局门禁）、`tests/DataSys.Tests`。

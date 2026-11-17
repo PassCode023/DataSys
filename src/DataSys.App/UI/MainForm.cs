@@ -179,7 +179,7 @@ public sealed class MainForm : Form
             configs.Add(dialog.Config);
             return true;
         });
-        _orchestrator?.Reload();
+        ReloadOrWarn();
         RefreshRows();
         // 新任务自动勾选+选中：列表里立即可见「已选定」，「立即同步」无需再手动勾选
         foreach (ListViewItem item in _list.Items)
@@ -188,6 +188,21 @@ public sealed class MainForm : Form
             item.Checked = true;
             item.Selected = true;
             break;
+        }
+    }
+
+    /// <summary>配置变更后重载编排器。启动失败绝不能静默：任务行会照常显示（来自配置文件），
+    /// 用户会误以为任务在跑——必须当场弹窗报真因。</summary>
+    private void ReloadOrWarn()
+    {
+        try
+        {
+            _orchestrator?.Reload();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"任务已保存，但启动失败：{ex.Message}\n\n请点顶部「查看日志」查看详情。",
+                "启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
@@ -209,7 +224,7 @@ public sealed class MainForm : Form
             configs[idx] = edited;
             return true;
         });
-        _orchestrator?.Reload();
+        ReloadOrWarn();
         RefreshRows();
     }
 
@@ -228,7 +243,7 @@ public sealed class MainForm : Form
             configs.RemoveAt(idx);
             return true;
         });
-        _orchestrator?.Reload();
+        ReloadOrWarn();
         RefreshRows();
     }
 
@@ -241,11 +256,18 @@ public sealed class MainForm : Form
             return;
         }
         var name = SelectedTaskName();
-        Info(name is null
-            ? (_list.Items.Count == 0
+        if (name is null)
+        {
+            Info(_list.Items.Count == 0
                 ? "任务列表为空：请先点「新增」创建同步任务。"
-                : "请先在列表中勾选（或点选）一个任务，再立即同步。")
-            : $"任务「{name}」当前是禁用状态，请点「编辑」勾选「启用任务」后再同步。");
+                : "请先在列表中勾选（或点选）一个任务，再立即同步。");
+            return;
+        }
+        // 有任务行但编排器里没有 runner：要么确实禁用，要么启动失败（如部署缺原生库、状态库损坏）——必须区分，不能瞎猜
+        var config = LoadConfigs().FirstOrDefault(c => c.Name == name);
+        Info(config is not null && !config.Enabled
+            ? $"任务「{name}」当前是禁用状态，请点「编辑」勾选「启用任务」后再同步。"
+            : $"任务「{name}」已保存但未能启动，请点顶部「查看日志」查看失败原因。");
     }
 
     private void PauseResumeSelected()
@@ -257,9 +279,15 @@ public sealed class MainForm : Form
             return;
         }
         var name = SelectedTaskName();
-        Info(name is null
-            ? "请先在列表中勾选（或点选）一个任务。"
-            : $"任务「{name}」已禁用或未运行，无需暂停/恢复。");
+        if (name is null)
+        {
+            Info("请先在列表中勾选（或点选）一个任务。");
+            return;
+        }
+        var config = LoadConfigs().FirstOrDefault(c => c.Name == name);
+        Info(config is not null && !config.Enabled
+            ? $"任务「{name}」当前是禁用状态，无需暂停/恢复。"
+            : $"任务「{name}」已保存但未能启动，请点顶部「查看日志」查看失败原因。");
     }
 
     private void ShowLog()
