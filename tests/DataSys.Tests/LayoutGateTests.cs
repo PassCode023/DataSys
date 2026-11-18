@@ -4,6 +4,7 @@ using DataSys.App.UI;
 namespace DataSys.Tests;
 
 /// <summary>UI 交付红线门禁：布局重叠扫描器 + 全部窗体 layout_overlap_count=0 断言。WinForms 控件须 STA 线程。</summary>
+[Collection("ui-serial")]
 public class LayoutGateTests
 {
     internal static void StaRun(Action action)

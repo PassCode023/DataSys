@@ -82,10 +82,13 @@ public sealed class MainForm : Form
         Visible = false,
     };
     private IReadOnlyList<ConflictResult>? _boundConflicts;
+    private readonly HashSet<string> _checkedNames;   // 勾选的任务（跨启动记忆，详情面板跟随）
+    private bool _firstRestore = true;
 
     public MainForm(SyncOrchestrator? orchestrator = null)
     {
         _orchestrator = orchestrator;
+        _checkedNames = LoadCheckedNames();
 
         Text = $"DataSys 文件同步 v{AppInfo.DisplayVersion}";
         MinimumSize = new Size(760, 700);
@@ -174,7 +177,7 @@ public sealed class MainForm : Form
         _list.DoubleClick += (_, _) => EditSelected();
 
         _refreshTimer.Tick += (_, _) => { RefreshRows(); UpdateDetails(); UpdateTaskbar(); };
-        _list.ItemChecked += (_, _) => UpdateDetails();
+        _list.ItemChecked += (_, _) => { UpdateDetails(); SaveCheckedNames(); };
         _refreshTimer.Start();
         RefreshRows();
     }
@@ -364,14 +367,57 @@ public sealed class MainForm : Form
         bmp.Save(path, System.Drawing.Imaging.ImageFormat.Png);
     }
 
+    private static string UiStatePath => Path.Combine(AppPaths.Root, "ui-state.json");
+
+    private static HashSet<string> LoadCheckedNames()
+    {
+        try
+        {
+            if (!File.Exists(UiStatePath)) return [];
+            var doc = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string[]>>(
+                File.ReadAllText(UiStatePath));
+            return doc is not null && doc.TryGetValue("checked", out var names) ? [.. names] : [];
+        }
+        catch
+        {
+            return [];   // 状态读取失败按无勾选处理
+        }
+    }
+
+    private void SaveCheckedNames()
+    {
+        try
+        {
+            var names = _list.CheckedItems.Cast<ListViewItem>().Select(i => i.Text).ToArray();
+            Directory.CreateDirectory(AppPaths.Root);
+            File.WriteAllText(UiStatePath,
+                System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string[]> { ["checked"] = names }));
+        }
+        catch
+        {
+            // 状态保存尽力而为，不影响同步
+        }
+    }
+
     private void RefreshRows() => RefreshRows(LoadConfigs());
 
     internal void RefreshRows(IReadOnlyList<SyncTaskConfig> configs)
     {
         // 整表重建会丢掉用户状态：先记住勾选/选中的任务名，重建后按名恢复。
         // 勾选 = 详情面板跟随该任务，绝不能被每秒一次的定时刷新抹掉。
-        var checkedNames = _list.CheckedItems.Cast<ListViewItem>()
-            .Select(i => i.Text).ToHashSet(StringComparer.Ordinal);
+        // 跨启动记忆：配置列表非空时消费恢复机会（生产中 tasks.json 总先于窗口存在），
+        // 记忆的任务若已不在配置里则视为放弃恢复。
+        HashSet<string> checkedNames;
+        if (_firstRestore && _checkedNames.Count > 0 && configs.Count > 0)
+        {
+            checkedNames = _checkedNames;
+            _firstRestore = false;
+        }
+        else
+        {
+            checkedNames = _list.CheckedItems.Cast<ListViewItem>()
+                .Select(i => i.Text).ToHashSet(StringComparer.Ordinal);
+        }
         var selectedName = _list.SelectedItems.Count > 0 ? _list.SelectedItems[0].Text : null;
 
         _list.BeginUpdate();
@@ -400,7 +446,12 @@ public sealed class MainForm : Form
                 if (checkedNames.Contains(config.Name)) item.Checked = true;
                 if (config.Name == selectedName) item.Selected = true;
             }
-            _statusLabel.Text = $"{configs.Count(c => c.Enabled)}/{configs.Count} 个任务运行中";
+            _statusLabel.Text = BuildStatusText(
+                configs.Count,
+                configs.Count(c => c.Enabled),
+                configs.Count(c => _orchestrator?.Find(c.Name)?.Status.State == SyncTaskState.Syncing),
+                configs.Count(c => _orchestrator?.Find(c.Name)?.Status.State == SyncTaskState.Paused),
+                configs.Count(c => _orchestrator?.Find(c.Name)?.Status.State == SyncTaskState.Error));
             if (_list.SelectedItems.Count > 0)
             {
                 var runner = SelectedRunner();
@@ -526,6 +577,21 @@ public sealed class MainForm : Form
 
     private static string FormatTime(DateTime? utc)
         => utc is null ? "尚无" : utc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+
+    /// <summary>
+    /// 底部状态栏文案。「运行中」一词只用于正在同步的任务——空闲等待变化不得说成运行中
+    /// （实测反馈：底部"1/1 个任务运行中"与状态列"空闲"自相矛盾）。
+    /// </summary>
+    public static string BuildStatusText(int total, int enabled, int syncing, int paused, int errors)
+    {
+        var parts = new List<string>();
+        if (syncing > 0) parts.Add($"{syncing} 个同步中");
+        if (paused > 0) parts.Add($"{paused} 个已暂停");
+        if (errors > 0) parts.Add($"{errors} 个异常重试中");
+        if (parts.Count == 0 && enabled > 0) parts.Add("空闲，等待文件变化");
+        parts.Add($"已启用 {enabled}/{total}");
+        return string.Join("　", parts);
+    }
 
     /// <summary>把剩余秒数转成人类可读文案（不到 1 秒 / N 秒 / N 分钟）。</summary>
     public static string EtaSecondsToText(double seconds)

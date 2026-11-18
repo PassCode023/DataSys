@@ -5,6 +5,7 @@ using DataSys.Core.Runtime;
 namespace DataSys.Tests;
 
 /// <summary>任务运行时集成：真实 FileSystemWatcher + 防抖 + 轮询 + 重试队列。使用临时目录与小时间参数。</summary>
+[Collection("ui-serial")]
 public class SyncTaskRunnerTests : IDisposable
 {
     private readonly string _local = MkDir("l");

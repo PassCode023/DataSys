@@ -26,6 +26,7 @@ internal static class TestBootstrap
 /// 点「新增」→ 真实对话框里填路径 → 确定 → 任务行自动勾选 → 点「立即同步」不得弹「请先选中一个任务」
 /// → 文件真实从 D:\TestSrc 复制到 E:\TestDes。全程窗口定位屏幕外，不打扰前台；数据走 DATASYS_HOME 沙盒。
 /// </summary>
+[Collection("ui-serial")]
 public sealed class LocalJourneyE2ETests : IDisposable
 {
     private const string TaskName = "测试任务";

@@ -1,3 +1,4 @@
+using DataSys.App;
 using DataSys.App.UI;
 using DataSys.Core.Config;
 using DataSys.Core.Model;
@@ -6,18 +7,25 @@ namespace DataSys.Tests;
 
 /// <summary>
 /// 定时刷新整表重建任务列表，复选框勾选/行选中状态必须跨刷新保留
-/// （勾选=详情面板跟随该任务，被抹掉则实时进度面板失效——实测 v1.2.0 反馈缺陷）。
+/// （勾选=详情面板跟随任务，被抹掉则实时进度面板失效——实测 v1.2.0 反馈缺陷）。
 /// </summary>
+[Collection("ui-serial")]
 public class MainFormRefreshTests
 {
     private static SyncTaskConfig Config(string name)
         => new(name, SyncMode.Bidirectional, @"D:\DataSysDemo\Local", @"E:\DataSysDemo\Remote");
+
+    private static void ResetUiState()
+    {
+        try { File.Delete(Path.Combine(AppPaths.Root, "ui-state.json")); } catch { }
+    }
 
     [Fact]
     public void 刷新重建后_勾选与选中状态保留()
     {
         LayoutGateTests.StaRun(() =>
         {
+            ResetUiState();
             using var main = new MainForm();
             var configs = new List<SyncTaskConfig> { Config("任务A"), Config("任务B") };
 
@@ -42,6 +50,7 @@ public class MainFormRefreshTests
     {
         LayoutGateTests.StaRun(() =>
         {
+            ResetUiState();
             using var main = new MainForm();
             main.RefreshRows([Config("任务A"), Config("任务B")]);
             _ = main.TaskList.Handle;
@@ -52,6 +61,32 @@ public class MainFormRefreshTests
             Assert.False(main.TaskList.Items[0].Checked, "A 本未勾选，不受影响");
             Assert.False(main.TaskList.Items[1].Checked, "C 不应误继承 B 的勾选");
             Assert.Empty(main.TaskList.CheckedItems);   // B 的勾选随任务消失而清除
+        });
+    }
+
+    [Fact]
+    public void 勾选状态跨实例记忆_重启后详情面板直接在()
+    {
+        // 生产语义：tasks.json 先于窗口存在。实例 A 勾选任务 → （模拟重启）实例 B 首个刷新即恢复勾选
+        LayoutGateTests.StaRun(() =>
+        {
+            ResetUiState();
+            var configs = new List<SyncTaskConfig> { Config("任务A"), Config("任务B") };
+            TaskConfigStore.Save(AppPaths.ConfigPath, configs);   // 生产中配置文件总是先在
+
+            using (var first = new MainForm())
+            {
+                first.RefreshRows(configs);
+                _ = first.TaskList.Handle;                // 离屏无句柄时 ItemChecked 不触发，须先建句柄（生产窗体恒有）
+                first.TaskList.Items[1].Checked = true;   // ItemChecked → 写 ui-state
+            }
+
+            using (var second = new MainForm())   // 模拟重启后的新窗口
+            {
+                second.RefreshRows(configs);
+                Assert.True(second.TaskList.Items[1].Checked, "重启后勾选应从 ui-state 恢复");
+                Assert.False(second.TaskList.Items[0].Checked);
+            }
         });
     }
 }

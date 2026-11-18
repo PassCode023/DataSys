@@ -13,6 +13,7 @@ using Exec = DataSys.Core.Exec;
 namespace DataSys.Tests;
 
 /// <summary>同步进度事件流：执行器/通道逐动作上报，任务运行时聚合为可查询的实时快照。</summary>
+[Collection("ui-serial")]
 public class SyncProgressTests : IDisposable
 {
     private readonly string _l = Mk("l");
@@ -99,13 +100,27 @@ public class SyncProgressTests : IDisposable
     {
         var src = L("locked.txt");
         File.WriteAllText(src, "data");
+
+        // 先独占占用，再启动 runner——保证首轮必然撞上占用（顺序不可颠倒）
+        FileStream? lockStream = null;
+        for (var attempt = 0; lockStream is null; attempt++)
+        {
+            try
+            {
+                lockStream = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.None);
+            }
+            catch (IOException) when (attempt < 5)
+            {
+                Thread.Sleep(200);
+            }
+        }
+
         using var runner = new SyncTaskRunner(
             new SyncTaskConfig("t", SyncMode.ToRemote, _l, _r) { DebounceMs = 100, PollIntervalSec = 3600 },
             _db, retryDelays: [TimeSpan.FromMilliseconds(150), TimeSpan.FromMilliseconds(300)]);
         runner.Start();
 
-        // 独占占用源文件 → 首轮复制失败进实时失败清单
-        using (var lockStream = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.None))
+        using (lockStream)
         {
             Assert.True(WaitUntil(() => runner.Status.Live!.Failures.Any(f => f.Action.RelPath == "locked.txt")),
                 "失败清单应包含被占用文件");
@@ -212,5 +227,23 @@ public class SyncProgressTests : IDisposable
         Assert.Equal("不到 1 秒", MainForm.EtaSecondsToText(0.2));
         Assert.Equal("约 5 秒", MainForm.EtaSecondsToText(5));
         Assert.Equal("约 3 分钟", MainForm.EtaSecondsToText(185));
+    }
+
+    [Fact]
+    public void 底部状态栏_空闲不得说成运行中_各状态分段计数()
+    {
+        // 全部空闲：绝不出现"运行中"（实测反馈：与状态列"空闲"自相矛盾）
+        Assert.Equal("空闲，等待文件变化　已启用 1/1", MainForm.BuildStatusText(total: 1, enabled: 1, syncing: 0, paused: 0, errors: 0));
+        // 有任务正在同步
+        Assert.Equal("1 个同步中　已启用 2/2", MainForm.BuildStatusText(2, 2, syncing: 1, paused: 0, errors: 0));
+        // 暂停/异常各自分段
+        Assert.Contains("1 个已暂停", MainForm.BuildStatusText(3, 3, syncing: 0, paused: 1, errors: 0));
+        Assert.Contains("1 个异常重试中", MainForm.BuildStatusText(3, 3, syncing: 0, paused: 0, errors: 1));
+        // 混合状态
+        Assert.Contains("2 个同步中", MainForm.BuildStatusText(5, 4, syncing: 2, paused: 1, errors: 1));
+        // 空列表
+        Assert.Equal("已启用 0/0", MainForm.BuildStatusText(0, 0, 0, 0, 0));
+        // 已禁用多于启用
+        Assert.Contains("已启用 1/3", MainForm.BuildStatusText(3, 1, syncing: 0, paused: 0, errors: 0));
     }
 }
