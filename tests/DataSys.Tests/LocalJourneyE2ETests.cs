@@ -298,12 +298,13 @@ public sealed class LocalJourneyE2ETests : IDisposable
         File.WriteAllText(Path.Combine(DstRoot, "冲突样例.txt"), "remote-should-lose");
         File.SetLastWriteTimeUtc(Path.Combine(SrcRoot, "冲突样例.txt"), DateTime.UtcNow);
         File.SetLastWriteTimeUtc(Path.Combine(DstRoot, "冲突样例.txt"), DateTime.UtcNow.AddHours(-2));
+        SyncOrchestrator? orchestrator = null;
         try
         {
             var recentLog = "";
             var (popups, _) = RunJourney((owner, popups) =>
             {
-                var orchestrator = new SyncOrchestrator(AppPaths.ConfigPath, AppPaths.StateDir);
+                orchestrator = new SyncOrchestrator(AppPaths.ConfigPath, AppPaths.StateDir);
                 var main = Offscreen<MainForm>(() => new MainForm(orchestrator));
                 main.Show(owner);
 
@@ -366,6 +367,10 @@ public sealed class LocalJourneyE2ETests : IDisposable
             Assert.Contains(localContent, File.ReadAllText(Path.Combine(DstRoot, "冲突样例.txt")));   // 胜方落位
         }
         finally
+        {
+            // 泄漏的 runner 会持续扫描/哈希沙盒文件，与其他用例写文件相撞（IOException 抖动根因）
+            try { orchestrator?.Dispose(); } catch { }
+        }
         {
             foreach (var f in new[] { Path.Combine(SrcRoot, "冲突样例.txt"), Path.Combine(DstRoot, "冲突样例.txt") })
                 try { File.Delete(f); } catch { }

@@ -1,0 +1,159 @@
+using DataSys.Core.Exec;
+using DataSys.Core.Runtime;
+
+namespace DataSys.App.UI;
+
+/// <summary>
+/// 同步结果明细窗口：上半部任务结果一览（状态/复制/删除/改名/冲突/失败计数），
+/// 下半部失败明细（哪个文件、为什么失败、失败后的处理方式），每秒自动刷新。
+/// </summary>
+public sealed class SyncResultForm : Form
+{
+    private readonly SyncOrchestrator? _orchestrator;
+    private readonly DataGridView _taskGrid = new();
+    private readonly DataGridView _failGrid = new();
+    private readonly System.Windows.Forms.Timer _refreshTimer = new() { Interval = 1000 };
+    private string _taskSig = "";
+    private string _failSig = "";
+
+    public SyncResultForm(SyncOrchestrator? orchestrator = null)
+    {
+        _orchestrator = orchestrator;
+
+        Text = "同步结果明细";
+        MinimumSize = new Size(860, 480);
+        Size = new Size(960, 560);
+        StartPosition = FormStartPosition.CenterParent;
+        ShowInTaskbar = false;
+
+        InitGrid(_taskGrid, new[]
+        {
+            ("task", "任务", 110), ("state", "状态", 90), ("last", "最近同步", 130),
+            ("copied", "复制", 50), ("deleted", "删除", 50), ("renamed", "改名", 50),
+            ("conflicts", "冲突", 50), ("failed", "失败", 50),
+        });
+        InitGrid(_failGrid, new[]
+        {
+            ("task", "任务", 100), ("file", "失败文件", 200), ("reason", "失败原因", 260), ("handling", "处理方式", 200),
+        });
+
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2 };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 55));
+        layout.Controls.Add(_taskGrid, 0, 0);
+        layout.Controls.Add(_failGrid, 0, 1);
+        Controls.Add(layout);
+
+        _refreshTimer.Tick += (_, _) => RefreshAll();
+        _refreshTimer.Start();
+        RefreshAll();
+    }
+
+    private static void InitGrid(DataGridView grid, (string name, string title, int weight)[] columns)
+    {
+        grid.Dock = DockStyle.Fill;
+        grid.ReadOnly = true;
+        grid.AllowUserToAddRows = false;
+        grid.AllowUserToDeleteRows = false;
+        grid.AllowUserToResizeRows = false;
+        grid.RowHeadersVisible = false;
+        grid.MultiSelect = false;
+        grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+        grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+        grid.BorderStyle = BorderStyle.None;
+        foreach (var (name, title, weight) in columns)
+        {
+            grid.Columns.Add(name, title);
+            grid.Columns[^1].FillWeight = weight;
+        }
+    }
+
+    private void RefreshAll()
+    {
+        try
+        {
+            var tasks = _orchestrator?.Tasks ?? [];
+            var taskRows = new List<string[]>();
+            var failRows = new List<string[]>();
+            foreach (var runner in tasks)
+            {
+                var status = runner.Status;
+                var s = status.LastSummary;
+                taskRows.Add(
+                [
+                    runner.Name,
+                    StateText(status.State),
+                    status.LastPassAtUtc is null ? "—" : status.LastPassAtUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"),
+                    (s?.Copied ?? 0).ToString(),
+                    (s?.Deleted ?? 0).ToString(),
+                    (s?.Renamed ?? 0).ToString(),
+                    (s?.Conflicts ?? 0).ToString(),
+                    (s?.Failed ?? 0).ToString(),
+                ]);
+                var hint = status.Live?.NextRetryHint;
+                foreach (var f in status.Live?.Failures ?? [])
+                {
+                    failRows.Add(
+                    [
+                        runner.Name,
+                        f.Action.RelPath,
+                        f.Reason,
+                        string.IsNullOrEmpty(hint) ? "已加入自动重试队列" : hint,
+                    ]);
+                }
+            }
+
+            BindRows(_taskGrid, taskRows, ref _taskSig);
+            BindRows(_failGrid, failRows, ref _failSig);
+        }
+        catch
+        {
+            // 刷新失败不影响主流程，下个周期重试
+        }
+    }
+
+    private static void BindRows(DataGridView grid, List<string[]> rows, ref string signature)
+    {
+        var sig = string.Join("§", rows.Select(r => string.Join("|", r)));
+        if (sig == signature) return;
+        signature = sig;
+        grid.Rows.Clear();
+        foreach (var r in rows) grid.Rows.Add(r);
+    }
+
+    private static string StateText(SyncTaskState state) => state switch
+    {
+        SyncTaskState.Idle => "空闲",
+        SyncTaskState.Syncing => "同步中",
+        SyncTaskState.Paused => "已暂停",
+        SyncTaskState.Error => "错误（重试中）",
+        _ => state.ToString(),
+    };
+
+    /// <summary>网格访问器（测试断言行数据）。</summary>
+    internal DataGridView TaskGrid => _taskGrid;
+
+    internal DataGridView FailGrid => _failGrid;
+
+    /// <summary>整窗截图留档（交付前自检；离屏窗体同样有效）。</summary>
+    internal void CaptureScreenshot(string path)
+    {
+        using var bmp = new Bitmap(Width, Height);
+        DrawToBitmap(bmp, new Rectangle(0, 0, Width, Height));
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        bmp.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (e.CloseReason == CloseReason.UserClosing)
+        {
+            e.Cancel = true;
+            Hide();   // 明细窗口可反复打开，保留刷新状态
+            return;
+        }
+        _refreshTimer.Stop();
+        base.OnFormClosing(e);
+    }
+}

@@ -48,6 +48,7 @@ static class Program
         using var log = new LogForm();
         using var pick = new FolderPickDialog();
         using var year = new YearRangeDialog();
+        using var result = new SyncResultForm();
 
         (string Name, Form Form)[] forms =
         {
@@ -56,6 +57,7 @@ static class Program
             ("LogForm", log),
             ("FolderPickDialog", pick),
             ("YearRangeDialog", year),
+            ("SyncResultForm", result),
         };
 
         var report = new Dictionary<string, object>();

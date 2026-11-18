@@ -1,0 +1,96 @@
+using DataSys.App;
+using DataSys.App.UI;
+using DataSys.Core.Config;
+using DataSys.Core.Model;
+using DataSys.Core.Runtime;
+
+namespace DataSys.Tests;
+
+/// <summary>
+/// 同步结果明细窗口：真实失败数据（占用文件）下，任务结果网格与失败明细网格正确呈现
+/// （同步了多少/失败了多少/为什么失败/失败后的处理方式），并截图留档供交付前自检。
+/// </summary>
+[Collection("ui-serial")]
+public class SyncResultFormTests : IDisposable
+{
+    private readonly string _l = Mk("l");
+    private readonly string _r = Mk("r");
+    private readonly string _stateDir = Mk("state");
+    private readonly string _configPath = Path.Combine(Path.GetTempPath(), $"datasync-result-{Guid.NewGuid():N}.json");
+
+    private static string Mk(string tag)
+    {
+        var p = Path.Combine(Path.GetTempPath(), $"datasync-result-{tag}-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(p);
+        return p;
+    }
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_l, true); } catch { }
+        try { Directory.Delete(_r, true); } catch { }
+        try { Directory.Delete(_stateDir, true); } catch { }
+        try { File.Delete(_configPath); } catch { }
+    }
+
+    [Fact]
+    public void 结果明细_任务计数与失败明细正确_截图留档()
+    {
+        LayoutGateTests.StaRun(() =>
+        {
+            File.WriteAllText(Path.Combine(_l, "locked.txt"), "data");
+
+            // 先独占占用，再启动——首轮必然失败（确定性）
+            FileStream? lockStream = null;
+            for (var attempt = 0; lockStream is null; attempt++)
+            {
+                try
+                {
+                    lockStream = new FileStream(Path.Combine(_l, "locked.txt"),
+                        FileMode.Open, FileAccess.Read, FileShare.None);
+                }
+                catch (IOException) when (attempt < 5)
+                {
+                    Thread.Sleep(200);
+                }
+            }
+            using (lockStream)
+            {
+                TaskConfigStore.Save(_configPath,
+                    [new SyncTaskConfig("t", SyncMode.ToRemote, _l, _r) { PollIntervalSec = 3600 }]);
+                using var orchestrator = new SyncOrchestrator(_configPath, _stateDir);
+                orchestrator.StartAll();
+
+                using var owner = new Form { StartPosition = FormStartPosition.Manual, Location = new Point(-20000, -20000) };
+                owner.Show();
+                using var form = new SyncResultForm(orchestrator);
+                form.Show(owner);
+
+                Assert.True(WaitUntil(() => form.FailGrid.Rows.Count >= 1, "失败明细应出现被占用文件"));
+                Assert.True(WaitUntil(() => (form.TaskGrid.Rows[0].Cells["failed"].FormattedValue as string) == "1",
+                    "任务结果网格应计失败 1"));
+
+                // 状态列不再自相矛盾：失败清单存在时状态为空闲/同步中皆可，但失败计数必须为 1
+                Assert.Contains("1", (string)form.TaskGrid.Rows[0].Cells["failed"].FormattedValue);
+                var failText = string.Join("|", form.FailGrid.Rows[0].Cells.Cast<DataGridViewCell>()
+                    .Select(c => c.FormattedValue?.ToString()));
+                Assert.Contains("locked.txt", failText);
+                Assert.Contains("重试", failText);   // 处理方式可见
+
+                form.CaptureScreenshot(@"D:\CodingProject\DataSys\verify\screenshots\result-form.png");
+            }
+        });
+    }
+
+    private static bool WaitUntil(Func<bool> condition, string failMessage)
+    {
+        var deadline = Environment.TickCount64 + 12000;
+        while (Environment.TickCount64 < deadline)
+        {
+            if (condition()) return true;
+            Thread.Sleep(100);
+        }
+        Assert.Fail(failMessage);
+        return false;
+    }
+}

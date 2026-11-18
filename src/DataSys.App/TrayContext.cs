@@ -13,16 +13,18 @@ public sealed class TrayContext : ApplicationContext
     private readonly SyncOrchestrator _orchestrator;
     private readonly FileSyncLogger _log;
     private readonly NotifyIcon _tray;
-    private readonly Mutex _singleInstance;
+    private readonly SingleInstanceGate _gate;
     private readonly System.Windows.Forms.Timer _blinkTimer = new() { Interval = 500 };
     private MainForm? _mainForm;
+    private SyncResultForm? _resultForm;
     private bool _blinkFrame;
     private DateTime _lastBalloonUtc = DateTime.MinValue;
 
     public TrayContext()
     {
-        _singleInstance = new Mutex(initiallyOwned: true, @"Local\DataSyncSingleInstance", out var first);
-        if (!first)
+        // 单实例门：最多等旧实例退场 5 秒——退出清理需 2~3 秒，期间快速重启自动接管而非报「已运行」
+        _gate = new SingleInstanceGate(@"Local\DataSyncSingleInstance");
+        if (!_gate.TryAcquire(TimeSpan.FromSeconds(5)))
         {
             MessageBox.Show("DataSys 已在运行（托盘图标）。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
             Environment.Exit(0);
@@ -57,6 +59,7 @@ public sealed class TrayContext : ApplicationContext
         menu.Items.Add("全部立即同步", null, (_, _) => { foreach (var t in _orchestrator.Tasks) t.TriggerNow(); });
         menu.Items.Add("全部暂停", null, (_, _) => { foreach (var t in _orchestrator.Tasks) t.Pause(); });
         menu.Items.Add("全部恢复", null, (_, _) => { foreach (var t in _orchestrator.Tasks) t.Resume(); });
+        menu.Items.Add("同步结果明细", null, (_, _) => ShowResultForm());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add($"关于（v{AppInfo.DisplayVersion}）", null, (_, _) =>
             MessageBox.Show($"DataSys 文件同步 v{AppInfo.DisplayVersion}\n三模式实时同步：双向 / 本地同步（远→本） / 远程同步（本→远）",
@@ -127,6 +130,14 @@ public sealed class TrayContext : ApplicationContext
         _mainForm.Activate();
     }
 
+    private void ShowResultForm()
+    {
+        _resultForm ??= new SyncResultForm(_orchestrator);
+        _resultForm.Show();
+        _resultForm.WindowState = FormWindowState.Normal;
+        _resultForm.Activate();
+    }
+
     private void RefreshTray()
     {
         var tasks = _orchestrator.Tasks;
@@ -175,7 +186,7 @@ public sealed class TrayContext : ApplicationContext
         _tray.Visible = false;
         _mainForm?.Close();
         _orchestrator.Dispose();
-        _singleInstance.ReleaseMutex();
+        _gate.Dispose();   // 先于进程退出释放单实例门：新实例可立即接管，无需等 2~3 秒
         Environment.Exit(0);
     }
 }

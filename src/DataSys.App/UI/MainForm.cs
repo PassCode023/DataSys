@@ -19,6 +19,7 @@ public sealed class MainForm : Form
     private readonly Button _btnSyncNow = new() { Text = "立即同步", AutoSize = true };
     private readonly Button _btnPauseResume = new() { Text = "暂停", AutoSize = true };
     private readonly Button _btnLog = new() { Text = "查看日志", AutoSize = true };
+    private readonly Button _btnResults = new() { Text = "结果明细", AutoSize = true };
     private readonly CheckBox _autostart = new()
     {
         Text = "开机自启",
@@ -116,7 +117,7 @@ public sealed class MainForm : Form
             WrapContents = false,
             Padding = new Padding(8),
         };
-        toolbar.Controls.AddRange([_btnAdd, _btnEdit, _btnDelete, _btnSyncNow, _btnPauseResume, _btnLog, _autostart]);
+        toolbar.Controls.AddRange([_btnAdd, _btnEdit, _btnDelete, _btnSyncNow, _btnPauseResume, _btnResults, _btnLog, _autostart]);
 
         // 任务列表（复选框勾选 = 选定任务，详情面板跟随勾选项）
         _list.Dock = DockStyle.Fill;
@@ -161,6 +162,7 @@ public sealed class MainForm : Form
         _btnSyncNow.Click += (_, _) => SyncNowSelected();
         _btnPauseResume.Click += (_, _) => PauseResumeSelected();
         _btnLog.Click += (_, _) => ShowLog();
+        _btnResults.Click += (_, _) => ShowResults();
         _autostart.Click += (_, _) =>
         {
             try
@@ -322,6 +324,16 @@ public sealed class MainForm : Form
     private void ShowLog()
     {
         new LogForm().Show(this);
+    }
+
+    private void ShowResults()
+    {
+        if (_orchestrator is null)
+        {
+            Info("当前没有运行中的同步任务数据。");
+            return;
+        }
+        new SyncResultForm(_orchestrator).Show(this);
     }
 
     // ---------- 数据 ----------

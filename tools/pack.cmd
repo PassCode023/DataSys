@@ -19,6 +19,9 @@ if "%VER%"=="" (
     exit /b 1
 )
 
+echo [pack] stopping any running instance (exe would be locked otherwise) ...
+taskkill /F /IM DataSys.App.exe >nul 2>&1
+
 echo [pack] publishing v%VER% ...
 "%DOTNET_EXE%" publish src\DataSys.App -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
 if errorlevel 1 (
