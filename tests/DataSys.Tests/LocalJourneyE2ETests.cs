@@ -329,12 +329,16 @@ public sealed class LocalJourneyE2ETests : IDisposable
                                 SetDialogField(dialog, "_remotePath", DstRoot);
                                 ((System.Windows.Forms.Button)dialog.AcceptButton!).PerformClick();
                                 break;
-                            case 2:   // 等冲突块出现在详情面板的实时日志里
+                            case 2:   // 等冲突出现在冲突表里
                                 var runner = orchestrator.Find(TaskName);
                                 if (runner is null) return;
-                                var text = string.Join("\n", runner.Status.Live?.RecentLog ?? []);
-                                if (!text.Contains("冲突 冲突样例.txt")) return;
-                                recentLog = text;
+                                var grid = main.ConflictGrid;
+                                if (!grid.Visible || grid.Rows.Count == 0) return;
+
+                                recentLog = string.Join("§", grid.Rows.Cast<DataGridViewRow>()
+                                    .Select(r => string.Join("|", r.Cells.Cast<DataGridViewCell>()
+                                        .Select(c => c.FormattedValue?.ToString()))));
+                                main.CaptureScreenshot(@"D:\CodingProject\DataSys\verify\screenshots\journey-conflict-grid.png");
                                 pump.Stop();
                                 main.Close();
                                 owner.Close();
@@ -353,11 +357,11 @@ public sealed class LocalJourneyE2ETests : IDisposable
             });
 
             Assert.Empty(popups);
-            Assert.Contains("冲突 冲突样例.txt", recentLog);
-            Assert.Contains("\n    原因：上次同步后两端各自修改过", recentLog);
-            Assert.Contains("\n    胜方：本地（修改时间", recentLog);
-            Assert.Contains("\n    副本：远程侧旧版另存为 冲突样例.conflict-", recentLog);
-            Assert.Contains("\n    结果：胜方内容已复制到远程，两端现已一致", recentLog);
+            Assert.Contains("冲突样例.txt", recentLog);
+            Assert.Contains("两端各自修改过", recentLog);
+            Assert.Contains("本地胜", recentLog);
+            Assert.Contains("conflict-", recentLog);
+            Assert.Contains("两端一致", recentLog);
             Assert.Contains(localContent, File.ReadAllText(Path.Combine(DstRoot, "冲突样例.txt")));   // 胜方落位
         }
         finally

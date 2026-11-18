@@ -16,7 +16,18 @@ public sealed record SyncPassResult(
     IReadOnlyList<FailedAction> Failures,
     IReadOnlyList<string> LogEntries,
     IReadOnlyList<string>? AffectedFiles = null,
-    int ScannedEntries = -1);
+    int ScannedEntries = -1,
+    IReadOnlyList<ConflictResult> ConflictDetails = null!);
+
+/// <summary>一条冲突裁决的结构化结果（供 UI 冲突表展示）。</summary>
+public sealed record ConflictResult(
+    string RelPath,
+    string Reason,          // 两端各自修改过 / 两端各自新建
+    string WinnerSide,      // 本地 / 远程
+    DateTime WinnerTimeUtc,
+    string LoserSide,       // 本地 / 远程
+    string? ConflictCopy,   // 败方副本文件名（null=无旧版）
+    bool Synced);           // 胜方是否已落位对端
 
 /// <summary>
 /// 动作执行器：对真实文件系统执行复制/删除/冲突副本，并为成功动作更新基线。
@@ -33,7 +44,9 @@ public static class SyncExecutor
         string localRoot, string remoteRoot, IStateStore store, SyncPassOptions? options = null)
     {
         options ??= new SyncPassOptions();
-        int copied = 0, deleted = 0, conflicts = 0, renamed = 0;
+        int copied = 0, deleted = 0, renamed = 0;
+        var conflictResults = new List<ConflictResult>();
+        var conflicts = new List<ConflictResult>();
         var failures = new List<FailedAction>();
         var log = new List<string>();
         var affected = new List<string>();   // 本轮成功写入/删除的对端路径（回声抑制用）
@@ -81,11 +94,21 @@ public static class SyncExecutor
                         affected.Add(FullPath(localRoot, action.RelPath));
                         break;
                     case ActionKind.ConflictLocalWins:
-                        conflicts += ResolveConflict(localRoot, remoteRoot, "本地", "远程", action, store, log, options) ? 1 : 0;
-                        break;
+                        {
+                            var c = ResolveConflict(localRoot, remoteRoot, "本地", "远程", action, store, log, options);
+                            conflictResults.Add(c);
+                            if (c.ConflictCopy is not null)
+                                affected.Add(FullPath(remoteRoot, c.ConflictCopy));   // 副本创建事件同样纳入回声抑制
+                            break;
+                        }
                     case ActionKind.ConflictRemoteWins:
-                        conflicts += ResolveConflict(remoteRoot, localRoot, "远程", "本地", action, store, log, options) ? 1 : 0;
-                        break;
+                        {
+                            var c = ResolveConflict(remoteRoot, localRoot, "远程", "本地", action, store, log, options);
+                            conflictResults.Add(c);
+                            if (c.ConflictCopy is not null)
+                                affected.Add(FullPath(localRoot, c.ConflictCopy));
+                            break;
+                        }
                     case ActionKind.RenameRemote:
                         Rename(remoteRoot, action, store, log);
                         renamed++;
@@ -98,6 +121,7 @@ public static class SyncExecutor
                         break;
                     case ActionKind.MarkSynced:
                         store.Upsert([action.Source!]);   // 仅补记基线，无文件操作
+                        log.Add($"已一致 {action.RelPath}（补记基线）");   // 必须留日志行：Execute 末尾取 log[^1] 上报
                         break;
                 }
                 done++;
@@ -137,7 +161,11 @@ public static class SyncExecutor
         }
 
         ReportEnd();   // 末事件带通道结束时刻，供 UI 计算耗时/速度
-        return new SyncPassResult(copied, deleted, conflicts, renamed, failures, log, affected);
+        return new SyncPassResult(copied, deleted, conflictResults.Count, renamed, failures, log, affected)
+        {
+            ScannedEntries = -1,
+            ConflictDetails = conflictResults,
+        };
     }
 
     // ---------- 重命名 ----------
@@ -242,26 +270,24 @@ public static class SyncExecutor
 
     /// <summary>
     /// 冲突裁决落盘：败方旧版改名存为冲突副本，胜方内容复制过去，两端恢复一致；
-    /// 日志写明胜出方/冲突理由/副本名。返回是否产生了冲突副本。
+    /// 日志只留一行摘要，结构化详情进 ConflictResult（UI 冲突表展示）。
     /// </summary>
-    private static bool ResolveConflict(string winnerRoot, string loserRoot, string winnerSide, string loserSide,
+    private static ConflictResult ResolveConflict(string winnerRoot, string loserRoot, string winnerSide, string loserSide,
         ActionItem action, IStateStore store, List<string> log, SyncPassOptions options)
     {
         var rel = action.RelPath;
         var loserPath = FullPath(loserRoot, rel);
-        var madeCopy = false;
         string? conflictName = null;
-        var winnerTime = action.Source!.MtimeUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+        var winnerTimeUtc = action.Source!.MtimeUtc;
         var loserHadFile = File.Exists(loserPath);   // 移动前取样：旧版是否存在决定「修改过/新建」措辞
+        var reason = loserHadFile ? "两端各自修改过" : "两端各自新建";
 
         if (loserHadFile)
         {
-            var loserTime = File.GetLastWriteTimeUtc(loserPath).ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
             options.History?.Archive(loserRoot, rel);         // 败方旧版进历史库
             var conflictPath = ConflictPath(loserPath);
             File.Move(loserPath, conflictPath);
             conflictName = Path.GetFileName(conflictPath);
-            madeCopy = true;
         }
         else if (Directory.Exists(loserPath))
         {
@@ -274,16 +300,11 @@ public static class SyncExecutor
             : action with { Kind = ActionKind.CopyToLocal };
         Copy(winnerRoot, loserRoot, copyAction, store, log, options);
 
-        // 结构化分块：文件名当标题，原因/胜方/副本/结果逐行标注，用户一眼可读
-        log.Add(
-            $"冲突 {rel}" +
-            $"\n    原因：上次同步后两端各自{(loserHadFile ? "修改过" : "新建")}（按修改时间新者胜，非\"已存在\"）" +
-            $"\n    胜方：{winnerSide}（修改时间 {winnerTime}）" +
-            (madeCopy
-                ? $"\n    副本：{loserSide}侧旧版另存为 {conflictName}"
-                : $"\n    副本：{loserSide}侧无旧版，无需另存") +
-            $"\n    结果：胜方内容已复制到{loserSide}，两端现已一致");
-        return madeCopy;
+        // 日志只留一行摘要；表格化详情由 UI 冲突表呈现
+        log.Add(conflictName is null
+            ? $"冲突 {rel}：{reason}，{winnerSide}胜出"
+            : $"冲突 {rel}：{reason}，{winnerSide}胜出，{loserSide}旧版另存为 {conflictName}");
+        return new ConflictResult(rel, reason, winnerSide, winnerTimeUtc, loserSide, conflictName, Synced: true);
     }
 
     private static string ConflictPath(string path)

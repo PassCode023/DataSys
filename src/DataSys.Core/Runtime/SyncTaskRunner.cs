@@ -183,9 +183,10 @@ public sealed class SyncTaskRunner : IDisposable
 
     private void RunOnePass()
     {
-        // 通道开始快照：状态与阶段原子置位（Syncing + Scan 同帧发布）
+        // 通道开始快照：状态与阶段原子置位（Syncing + Scan 同帧发布）；日志/失败清单按「最近一轮」语义清空
         lock (_liveGate)
         {
+            _liveLog.Clear();
             _liveFailures.Clear();
             _status = _status with { State = SyncTaskState.Syncing };
             _live = _live with
@@ -352,7 +353,8 @@ public sealed class SyncTaskRunner : IDisposable
                 }
                 owner._live = new LiveProgress(Exec.SyncProgressPhase.Execute,
                     e.Total, e.Done, e.Current, owner._liveLog.ToArray(), owner._liveFailures.ToArray(),
-                    owner._nextRetryHint, Math.Max(0, e.BytesDone), e.PassStartedUtc, e.PassEndedUtc);
+                    owner._nextRetryHint, Math.Max(0, e.BytesDone), e.PassStartedUtc, e.PassEndedUtc,
+                    LastConflicts: owner._live.LastConflicts);
             }
         }
     }
@@ -369,7 +371,9 @@ public sealed class SyncTaskRunner : IDisposable
                 _live.Total, _live.Done, null, _liveLog.ToArray(), _liveFailures.ToArray(), _nextRetryHint,
                 _live.BytesDone, _live.PassStartedUtc, DateTime.UtcNow,
                 ScannedItems: -1,
-                LastScanItems: result.ScannedEntries >= 0 ? result.ScannedEntries : _live.LastScanItems);
+                LastScanItems: result.ScannedEntries >= 0 ? result.ScannedEntries : _live.LastScanItems,
+                LastConflicts: result.ConflictDetails,
+                LastLog: result.LogEntries.ToArray());
             _status = new SyncTaskStatus(endState,
                 summary?.CompletedAtUtc ?? _status.LastPassAtUtc,
                 summary ?? _status.LastSummary,

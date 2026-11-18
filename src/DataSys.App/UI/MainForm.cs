@@ -66,16 +66,44 @@ public sealed class MainForm : Form
         ForeColor = Color.Firebrick,
         Height = 70,
     };
+    private readonly DataGridView _conflictGrid = new()
+    {
+        Dock = DockStyle.Fill,
+        Height = 96,
+        ReadOnly = true,
+        AllowUserToAddRows = false,
+        AllowUserToDeleteRows = false,
+        AllowUserToResizeRows = false,
+        RowHeadersVisible = false,
+        MultiSelect = false,
+        SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+        AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+        BorderStyle = BorderStyle.None,
+        Visible = false,
+    };
+    private IReadOnlyList<ConflictResult>? _boundConflicts;
 
     public MainForm(SyncOrchestrator? orchestrator = null)
     {
         _orchestrator = orchestrator;
 
         Text = $"DataSys 文件同步 v{AppInfo.DisplayVersion}";
-        MinimumSize = new Size(760, 640);
-        Size = new Size(960, 780);
+        MinimumSize = new Size(760, 700);
+        Size = new Size(960, 840);
         StartPosition = FormStartPosition.CenterScreen;
         Icon = TrayIcons.WindowIcon();   // 与 exe 图标同源（淡蓝双向箭头）
+
+        // 冲突表列：文件 | 原因 | 胜方 | 旧版副本 | 结果
+        _conflictGrid.Columns.Add("file", "文件");
+        _conflictGrid.Columns.Add("reason", "原因");
+        _conflictGrid.Columns.Add("winner", "胜方");
+        _conflictGrid.Columns.Add("copy", "旧版副本");
+        _conflictGrid.Columns.Add("result", "结果");
+        _conflictGrid.Columns["file"]!.FillWeight = 24;
+        _conflictGrid.Columns["reason"]!.FillWeight = 14;
+        _conflictGrid.Columns["winner"]!.FillWeight = 18;
+        _conflictGrid.Columns["copy"]!.FillWeight = 32;
+        _conflictGrid.Columns["result"]!.FillWeight = 12;
 
         // 顶部工具条
         var toolbar = new FlowLayoutPanel
@@ -108,18 +136,16 @@ public sealed class MainForm : Form
         status.Items.Add(_statusLabel);
 
         // 实时进度详情面板（Dock Bottom，选中任务即显示；行序：标题→进度条→当前项→最近操作→失败）
+        // 实时进度详情面板（Dock Bottom，选中任务即显示；行序：标题→进度条→当前项→冲突表→最近操作→失败）
         var detailPanel = new TableLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, ColumnCount = 1 };
         detailPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        detailPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        detailPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        detailPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        detailPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        detailPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        detailPanel.Controls.Add(_detailHeader);
-        detailPanel.Controls.Add(_detailBar);
-        detailPanel.Controls.Add(_detailCurrent);
-        detailPanel.Controls.Add(_detailLog);
-        detailPanel.Controls.Add(_detailFailures);
+        for (var i = 0; i < 6; i++) detailPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        detailPanel.Controls.Add(_detailHeader, 0, 0);
+        detailPanel.Controls.Add(_detailBar, 0, 1);
+        detailPanel.Controls.Add(_detailCurrent, 0, 2);
+        detailPanel.Controls.Add(_conflictGrid, 0, 3);
+        detailPanel.Controls.Add(_detailLog, 0, 4);
+        detailPanel.Controls.Add(_detailFailures, 0, 5);
 
         Controls.Add(_list);
         Controls.Add(detailPanel);
@@ -326,6 +352,18 @@ public sealed class MainForm : Form
     /// <summary>任务列表控件（测试访问勾选/选中状态）。</summary>
     internal ListView TaskList => _list;
 
+    /// <summary>冲突表网格（测试访问行数据与可见性）。</summary>
+    internal DataGridView ConflictGrid => _conflictGrid;
+
+    /// <summary>整窗截图留档（交付前自检；离屏窗体同样有效）。</summary>
+    internal void CaptureScreenshot(string path)
+    {
+        using var bmp = new Bitmap(Width, Height);
+        DrawToBitmap(bmp, new Rectangle(0, 0, Width, Height));
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        bmp.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+    }
+
     private void RefreshRows() => RefreshRows(LoadConfigs());
 
     internal void RefreshRows(IReadOnlyList<SyncTaskConfig> configs)
@@ -447,13 +485,34 @@ public sealed class MainForm : Form
             _detailBar.Visible = false;
         }
 
-        var logText = string.Join(Environment.NewLine, live.RecentLog);
+        // 完成后展示上一轮完整动作清单（每轮整份替换，天然无重复）；进行中用滚动日志
+        var logText = string.Join(Environment.NewLine,
+            live.LastLog is { Count: > 0 } ? live.LastLog : live.RecentLog);
         if (_detailLog.Text != logText)
         {
             _detailLog.Text = logText;
             _detailLog.SelectionStart = _detailLog.TextLength;
             _detailLog.ScrollToCaret();
         }
+
+        // 冲突表：上一轮有冲突才显示；引用不变不重绑（避免每秒闪烁）
+        var conflicts = live.LastConflicts ?? [];
+        _conflictGrid.Visible = conflicts.Count > 0;
+        if (conflicts.Count > 0 && !ReferenceEquals(_boundConflicts, conflicts))
+        {
+            _boundConflicts = conflicts;
+            _conflictGrid.Rows.Clear();
+            foreach (var c in conflicts)
+            {
+                _conflictGrid.Rows.Add(
+                    c.RelPath,
+                    c.Reason,
+                    $"{c.WinnerSide}胜（{c.WinnerTimeUtc.ToLocalTime():yyyy-MM-dd HH:mm}）",
+                    c.ConflictCopy is null ? "无" : $"{c.LoserSide}→{c.ConflictCopy}",
+                    c.Synced ? "两端一致" : "未完成");
+            }
+        }
+        if (conflicts.Count == 0) _boundConflicts = null;
 
         var failLines = live.Failures.Select(f => $"{f.Action.RelPath} — {f.Reason}").ToList();
         if (failLines.Count > 0)

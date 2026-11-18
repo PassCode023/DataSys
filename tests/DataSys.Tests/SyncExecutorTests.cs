@@ -202,7 +202,18 @@ public partial class SyncExecutorTests : IDisposable
     // ---------- 冲突日志明确化：胜出方/理由/副本去向/两端一致 ----------
 
     [Fact]
-    public void 冲突日志_本地胜出_结构化分块写明原因胜方副本结果()
+    public void MarkSynced_作为首个动作_不产生空日志异常()
+    {
+        // 回归：MarkSynced 不写日志，若它是首个动作，Execute 末尾 log[^1] 会对空列表抛索引异常并无限重试
+        var result = Execute(new ActionItem(ActionKind.MarkSynced, "a.txt", Entry("a.txt")));
+
+        Assert.Empty(result.Failures);
+        Assert.Contains("已一致 a.txt", result.LogEntries.Last());
+        Assert.True(_store.LoadBaseline().ContainsKey("a.txt"));
+    }
+
+    [Fact]
+    public void 冲突裁决_产出结构化记录_日志仅一行摘要()
     {
         var winner = new DateTime(2026, 11, 17, 10, 0, 0, DateTimeKind.Utc);
         var loser = new DateTime(2026, 11, 16, 9, 0, 0, DateTimeKind.Utc);
@@ -214,13 +225,20 @@ public partial class SyncExecutorTests : IDisposable
         var result = Execute(new ActionItem(ActionKind.ConflictLocalWins, "doc.txt", Entry("doc.txt", 9, winner)));
 
         Assert.Equal(1, result.Conflicts);
-        var block = result.LogEntries.Last();   // 复制动作自身一条 + 冲突块一条
-        Assert.StartsWith("冲突 doc.txt", block);                       // 块标题=文件名
-        Assert.Contains("\n    原因：上次同步后两端各自修改过", block);  // 冲突理由：两端都改过，而非"已存在"
-        Assert.Contains("\n    胜方：本地（修改时间", block);            // 谁胜出+依据
-        Assert.Contains("\n    副本：远程侧旧版另存为 doc.conflict-", block);   // 败方旧版去向
-        Assert.Contains("\n    结果：胜方内容已复制到远程，两端现已一致", block);
-        Assert.DoesNotContain("胜方内容已复制到远程，两端现已一致：", block);   // 不再是长句连排
+        var c = Assert.Single(result.ConflictDetails);
+        Assert.Equal("doc.txt", c.RelPath);
+        Assert.Equal("两端各自修改过", c.Reason);
+        Assert.Equal("本地", c.WinnerSide);
+        Assert.Equal(winner, c.WinnerTimeUtc);
+        Assert.Equal("远程", c.LoserSide);
+        Assert.NotNull(c.ConflictCopy);
+        Assert.StartsWith("doc.conflict-", c.ConflictCopy);
+        Assert.True(c.Synced);
+
+        var line = result.LogEntries.Last();   // 日志里只留一行摘要，详情进冲突表
+        Assert.StartsWith("冲突 doc.txt：", line);
+        Assert.Contains("本地胜出", line);
+        Assert.Contains("doc.conflict-", line);
         Assert.Equal("local-new", File.ReadAllText(RemotePath("doc.txt")));   // 胜方内容已落位远程
         Assert.Contains("remote-old", Directory.GetFiles(_remoteRoot, "*", SearchOption.TopDirectoryOnly)
             .Select(File.ReadAllText));                                       // 败方旧版存为副本
@@ -237,10 +255,15 @@ public partial class SyncExecutorTests : IDisposable
 
         var result = Execute(new ActionItem(ActionKind.ConflictRemoteWins, "doc.txt", Entry("doc.txt", 10, winner)));
 
-        var block = result.LogEntries.Last();
-        Assert.StartsWith("冲突 doc.txt", block);
-        Assert.Contains("\n    胜方：远程（修改时间", block);
-        Assert.Contains("\n    副本：本地侧旧版另存为 doc.conflict-", block);
+        var c = Assert.Single(result.ConflictDetails);
+        Assert.Equal("远程", c.WinnerSide);
+        Assert.Equal("本地", c.LoserSide);
+        Assert.NotNull(c.ConflictCopy);
+        Assert.StartsWith("doc.conflict-", c.ConflictCopy);
+
+        var line = result.LogEntries.Last();
+        Assert.StartsWith("冲突 doc.txt：", line);
+        Assert.Contains("远程胜出", line);
         Assert.Equal("remote-new", File.ReadAllText(LocalPath("doc.txt")));
     }
 }
