@@ -126,6 +126,7 @@ public sealed class MainForm : Form
         _list.HideSelection = true;
         _list.MultiSelect = false;
         _list.CheckBoxes = true;
+        _list.SmallImageList = CreateStateImageList();
         _list.Columns.AddRange([
             new ColumnHeader { Text = "任务名", Width = 120 },
             new ColumnHeader { Text = "模式", Width = 130 },
@@ -347,6 +348,57 @@ public sealed class MainForm : Form
         TaskConfigStore.Save(AppPaths.ConfigPath, configs);
     }
 
+    /// <summary>状态图标：运行中=绿色箭头，暂停=黄色双竖条，已停止=红色圆圈，异常=红圈叹号（与状态文字同行互补）。</summary>
+    internal static string StateIconKey(SyncTaskConfig config, SyncTaskState state)
+    {
+        if (!config.Enabled) return "stopped";
+        return state switch
+        {
+            SyncTaskState.Paused => "paused",
+            SyncTaskState.Error => "error",
+            _ => "run",   // 等待文件变化 / 同步中都属于运行中
+        };
+    }
+
+    private static ImageList CreateStateImageList()
+    {
+        var list = new ImageList { ImageSize = new Size(16, 16), ColorDepth = ColorDepth.Depth32Bit };
+        list.Images.Add("run", DrawIcon(g =>
+        {
+            using var b = new SolidBrush(Color.FromArgb(0x2E, 0xA0, 0x43));   // 绿色箭头（运行中）
+            g.FillPolygon(b, [new Point(4, 3), new Point(13, 8), new Point(4, 13)]);
+        }));
+        list.Images.Add("paused", DrawIcon(g =>
+        {
+            using var b = new SolidBrush(Color.Khaki);
+            g.FillRectangle(b, 4, 3, 3, 10);
+            g.FillRectangle(b, 9, 3, 3, 10);
+        }));
+        list.Images.Add("stopped", DrawIcon(g =>
+        {
+            using var b = new SolidBrush(Color.Firebrick);
+            g.FillEllipse(b, 2, 2, 12, 12);                                   // 红色圆圈（已停止）
+        }));
+        list.Images.Add("error", DrawIcon(g =>
+        {
+            using var b = new SolidBrush(Color.Firebrick);
+            g.FillEllipse(b, 2, 2, 12, 12);
+            using var w = new SolidBrush(Color.White);
+            g.FillRectangle(w, 7, 4, 2, 5);
+            g.FillEllipse(w, 7, 10, 2, 2);                                    // 红圈白叹号（异常重试中）
+        }));
+        return list;
+    }
+
+    private static Bitmap DrawIcon(Action<Graphics> draw)
+    {
+        var bmp = new Bitmap(16, 16);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        draw(g);
+        return bmp;
+    }
+
     private static string ModeName(SyncMode mode) => mode switch
     {
         SyncMode.Bidirectional => "双向同步",
@@ -373,10 +425,24 @@ public sealed class MainForm : Form
     /// <summary>整窗截图留档（交付前自检；离屏窗体同样有效）。</summary>
     internal void CaptureScreenshot(string path)
     {
+        var wasVisible = Visible;
+        var originalLocation = Location;
+        if (!wasVisible)
+        {
+            StartPosition = FormStartPosition.Manual;
+            Location = new Point(-20000, -20000);
+            Visible = true;                    // 离屏显示一帧：子控件完成实际布局与绘制，不打扰桌面
+            Application.DoEvents();
+        }
         using var bmp = new Bitmap(Width, Height);
         DrawToBitmap(bmp, new Rectangle(0, 0, Width, Height));
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         bmp.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+        if (!wasVisible)
+        {
+            Visible = false;
+            Location = originalLocation;
+        }
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
     }
 
     private static string UiStatePath => Path.Combine(AppPaths.Root, "ui-state.json");
@@ -440,7 +506,10 @@ public sealed class MainForm : Form
             {
                 var runner = _orchestrator?.Find(config.Name);
                 var status = runner?.Status;
-                var item = new ListViewItem(config.Name);
+                var item = new ListViewItem(config.Name)
+                {
+                    ImageKey = StateIconKey(config, status?.State ?? SyncTaskState.Idle),
+                };
                 item.SubItems.Add(ModeName(config.Mode));
                 item.SubItems.Add(config.LocalPath);
                 item.SubItems.Add(config.RemotePath);

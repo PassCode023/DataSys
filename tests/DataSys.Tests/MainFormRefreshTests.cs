@@ -1,6 +1,7 @@
 using DataSys.App;
 using DataSys.App.UI;
 using DataSys.Core.Config;
+using DataSys.Core.Runtime;
 using DataSys.Core.Model;
 
 namespace DataSys.Tests;
@@ -18,6 +19,38 @@ public class MainFormRefreshTests
     private static void ResetUiState()
     {
         try { File.Delete(Path.Combine(AppPaths.Root, "ui-state.json")); } catch { }
+    }
+
+    [Fact]
+    public void 状态图标映射_运行绿箭_暂停黄条_停止红圈_异常叹号()
+    {
+        var enabled = Config("任务A");
+        var disabled = new SyncTaskConfig("任务B", SyncMode.Bidirectional, @"D:\A", @"E:\B") { Enabled = false };
+
+        Assert.Equal("run", MainForm.StateIconKey(enabled, SyncTaskState.Idle));
+        Assert.Equal("run", MainForm.StateIconKey(enabled, SyncTaskState.Syncing));
+        Assert.Equal("paused", MainForm.StateIconKey(enabled, SyncTaskState.Paused));
+        Assert.Equal("error", MainForm.StateIconKey(enabled, SyncTaskState.Error));
+        Assert.Equal("stopped", MainForm.StateIconKey(disabled, SyncTaskState.Idle));
+        Assert.Equal("stopped", MainForm.StateIconKey(disabled, SyncTaskState.Error));
+    }
+
+    [Fact]
+    public void 行首图标_随任务状态与启用变化()
+    {
+        LayoutGateTests.StaRun(() =>
+        {
+            ResetUiState();
+            using var main = new MainForm();
+            var disabled = new SyncTaskConfig("任务B", SyncMode.Bidirectional, @"D:\A", @"E:\B") { Enabled = false };
+            main.RefreshRows([Config("任务A"), disabled]);
+
+            Assert.Equal("run", main.TaskList.Items[0].ImageKey);      // 启用任务=绿色箭头
+            Assert.Equal("stopped", main.TaskList.Items[1].ImageKey);  // 禁用任务=红色圆圈
+
+            // 自截图留档：真实图标渲染（交付前人工复核，不依赖桌面解锁状态）
+            main.CaptureScreenshot(@"D:\CodingProject\DataSys\verify\screenshots\v139-state-icons.png");
+        });
     }
 
     [Fact]
