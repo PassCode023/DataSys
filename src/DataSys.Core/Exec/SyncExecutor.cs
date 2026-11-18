@@ -251,11 +251,12 @@ public static class SyncExecutor
         var loserPath = FullPath(loserRoot, rel);
         var madeCopy = false;
         string? conflictName = null;
-        var winnerTime = action.Source!.MtimeUtc.ToLocalTime().ToString("MM-dd HH:mm:ss");
+        var winnerTime = action.Source!.MtimeUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+        var loserHadFile = File.Exists(loserPath);   // 移动前取样：旧版是否存在决定「修改过/新建」措辞
 
-        if (File.Exists(loserPath))
+        if (loserHadFile)
         {
-            var loserTime = File.GetLastWriteTimeUtc(loserPath).ToLocalTime().ToString("MM-dd HH:mm:ss");
+            var loserTime = File.GetLastWriteTimeUtc(loserPath).ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
             options.History?.Archive(loserRoot, rel);         // 败方旧版进历史库
             var conflictPath = ConflictPath(loserPath);
             File.Move(loserPath, conflictPath);
@@ -273,11 +274,15 @@ public static class SyncExecutor
             : action with { Kind = ActionKind.CopyToLocal };
         Copy(winnerRoot, loserRoot, copyAction, store, log, options);
 
-        log.Add(madeCopy
-            ? $"冲突 {rel}：上次同步后两端各自修改过，按修改时间新者胜——{winnerSide}胜出（{winnerTime}）；" +
-              $"{loserSide}侧旧版已另存为 {conflictName}；胜方内容已复制到{loserSide}，两端现已一致"
-            : $"冲突 {rel}：上次同步后两端各自新建，按修改时间新者胜——{winnerSide}胜出（{winnerTime}）；" +
-              $"{loserSide}侧无旧版可另存；胜方内容已复制到{loserSide}，两端现已一致");
+        // 结构化分块：文件名当标题，原因/胜方/副本/结果逐行标注，用户一眼可读
+        log.Add(
+            $"冲突 {rel}" +
+            $"\n    原因：上次同步后两端各自{(loserHadFile ? "修改过" : "新建")}（按修改时间新者胜，非\"已存在\"）" +
+            $"\n    胜方：{winnerSide}（修改时间 {winnerTime}）" +
+            (madeCopy
+                ? $"\n    副本：{loserSide}侧旧版另存为 {conflictName}"
+                : $"\n    副本：{loserSide}侧无旧版，无需另存") +
+            $"\n    结果：胜方内容已复制到{loserSide}，两端现已一致");
         return madeCopy;
     }
 

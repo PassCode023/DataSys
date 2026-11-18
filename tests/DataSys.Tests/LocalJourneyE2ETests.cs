@@ -286,6 +286,90 @@ public sealed class LocalJourneyE2ETests : IDisposable
         Assert.Equal("已禁用", rowState);
     }
 
+    [Fact]
+    public void 全流程_两端同名文件内容不同_详情面板出现结构化冲突块()
+    {
+        if (File.Exists(AppPaths.ConfigPath)) File.Delete(AppPaths.ConfigPath);
+
+        // 预置两端同名不同内容 → 新增任务首轮即触发冲突；本地后写=更新 → 本地胜出
+        var localContent = "local-" + DateTime.Now.ToString("yyyyMMddHHmmss");
+        File.WriteAllText(Path.Combine(SrcRoot, "冲突样例.txt"), localContent);
+        File.WriteAllText(Path.Combine(DstRoot, "冲突样例.txt"), "remote-should-lose");
+        File.SetLastWriteTimeUtc(Path.Combine(SrcRoot, "冲突样例.txt"), DateTime.UtcNow);
+        File.SetLastWriteTimeUtc(Path.Combine(DstRoot, "冲突样例.txt"), DateTime.UtcNow.AddHours(-2));
+        try
+        {
+            var recentLog = "";
+            var (popups, _) = RunJourney((owner, popups) =>
+            {
+                var orchestrator = new SyncOrchestrator(AppPaths.ConfigPath, AppPaths.StateDir);
+                var main = Offscreen<MainForm>(() => new MainForm(orchestrator));
+                main.Show(owner);
+
+                var pump = new System.Windows.Forms.Timer { Interval = 120 };
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var stage = 0;
+                pump.Tick += (_, _) =>
+                {
+                    try
+                    {
+                        if (sw.Elapsed > TimeSpan.FromSeconds(25)) throw new TimeoutException("旅程超时");
+                        switch (stage)
+                        {
+                            case 0:
+                                stage = 1;
+                                FindDescendantButton(main, "新增")!.PerformClick();
+                                stage = 2;
+                                break;
+                            case 1:
+                                var dialog = Application.OpenForms.OfType<TaskEditDialog>().LastOrDefault();
+                                if (dialog is null) return;
+                                SetDialogField(dialog, "_name", TaskName);
+                                SetDialogField(dialog, "_localPath", SrcRoot);
+                                SetDialogField(dialog, "_remotePath", DstRoot);
+                                ((System.Windows.Forms.Button)dialog.AcceptButton!).PerformClick();
+                                break;
+                            case 2:   // 等冲突块出现在详情面板的实时日志里
+                                var runner = orchestrator.Find(TaskName);
+                                if (runner is null) return;
+                                var text = string.Join("\n", runner.Status.Live?.RecentLog ?? []);
+                                if (!text.Contains("冲突 冲突样例.txt")) return;
+                                recentLog = text;
+                                pump.Stop();
+                                main.Close();
+                                owner.Close();
+                                break;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        recentLog = "异常：" + ex.Message;
+                        pump.Stop();
+                        main.Close();
+                        owner.Close();
+                    }
+                };
+                pump.Start();
+            });
+
+            Assert.Empty(popups);
+            Assert.Contains("冲突 冲突样例.txt", recentLog);
+            Assert.Contains("\n    原因：上次同步后两端各自修改过", recentLog);
+            Assert.Contains("\n    胜方：本地（修改时间", recentLog);
+            Assert.Contains("\n    副本：远程侧旧版另存为 冲突样例.conflict-", recentLog);
+            Assert.Contains("\n    结果：胜方内容已复制到远程，两端现已一致", recentLog);
+            Assert.Contains(localContent, File.ReadAllText(Path.Combine(DstRoot, "冲突样例.txt")));   // 胜方落位
+        }
+        finally
+        {
+            foreach (var f in new[] { Path.Combine(SrcRoot, "冲突样例.txt"), Path.Combine(DstRoot, "冲突样例.txt") })
+                try { File.Delete(f); } catch { }
+            foreach (var d in new[] { SrcRoot, DstRoot })
+                foreach (var f in Directory.GetFiles(d, "*.conflict-*"))
+                    try { File.Delete(f); } catch { }
+        }
+    }
+
     // ---------- 离屏旅程驱动 ----------
 
     private static List<string> popupsOfLastRun = [];

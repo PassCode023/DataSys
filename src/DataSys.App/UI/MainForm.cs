@@ -353,7 +353,7 @@ public sealed class MainForm : Form
                     : "已禁用");
                 item.SubItems.Add(status?.LastPassAtUtc is null
                     ? "—"
-                    : status.LastPassAtUtc.Value.ToLocalTime().ToString("MM-dd HH:mm:ss"));
+                    : status.LastPassAtUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"));
                 if (status?.State is SyncTaskState.Error)
                     item.ForeColor = Color.Firebrick;
                 if (!config.Enabled)
@@ -380,14 +380,6 @@ public sealed class MainForm : Form
 
     // ---------- 实时进度详情面板 ----------
 
-    private static string PhaseText(SyncProgressPhase phase) => phase switch
-    {
-        SyncProgressPhase.Scan => "扫描中",
-        SyncProgressPhase.Diff => "比对中",
-        SyncProgressPhase.Execute => "同步执行中",
-        _ => "空闲",
-    };
-
     private void UpdateDetails()
     {
         var runner = SelectedRunner();
@@ -404,9 +396,10 @@ public sealed class MainForm : Form
 
         if (live.Phase == SyncProgressPhase.Execute && live.Total > 0)
         {
+            // 状态列已显示「同步中」，头部只呈现进度本身，不重复状态词
             var rest = Math.Max(0, live.Total - live.Done);
             var speed = BuildSpeedText(live);
-            _detailHeader.Text = $"阶段：同步执行中　已完成 {live.Done}/{live.Total}（剩余 {rest}）{speed}{RemainingEtaText(live)}";
+            _detailHeader.Text = $"已完成 {live.Done}/{live.Total}（剩余 {rest}）{speed}{RemainingEtaText(live)}";
             _detailCurrent.Text = live.CurrentItem is null ? "" : $"正在处理：{live.CurrentItem}";
             _detailBar.Visible = true;
             _detailBar.Maximum = live.Total;
@@ -414,23 +407,26 @@ public sealed class MainForm : Form
         }
         else if (status.State == SyncTaskState.Syncing)
         {
-            var head = $"阶段：{PhaseText(live.Phase)}";
-            if (live.Phase == SyncProgressPhase.Scan && live.ScannedItems >= 0)
+            var head = live.Phase switch
             {
-                head += $"　已扫描 {live.ScannedItems:N0} 项";
+                SyncProgressPhase.Scan => $"扫描中：已扫描 {Math.Max(0, live.ScannedItems):N0} 项",
+                SyncProgressPhase.Diff => "比对差异中…",
+                _ => "执行变更中…",
+            };
+            if (live.Phase == SyncProgressPhase.Scan)
+            {
                 var rate = ScanItemsPerSecond(live);
                 if (rate is not null) head += $"（{rate.Value:N0} 项/秒）";
                 var eta = EstimateScanRemainingSeconds(live);
                 if (eta is not null) head += $"，预计剩余{EtaSecondsToText(eta.Value)}";
             }
-            head += $"　最近同步：{FormatTime(status.LastPassAtUtc)}";
             _detailHeader.Text = head;
             _detailCurrent.Text = "";
             _detailBar.Visible = false;
         }
         else if (live.Total > 0)
         {
-            // 空闲但保留最近一轮的完整进度信息（不折叠成一行摘要）
+            // 空闲但保留最近一轮的完整进度信息（不折叠成一行摘要）；状态词由列表列呈现，头部不重复
             var elapsedText = live.PassStartedUtc is not null && live.PassEndedUtc is not null
                 ? $"，用时 {(live.PassEndedUtc.Value - live.PassStartedUtc.Value).TotalSeconds:F1} 秒"
                 : "";
@@ -445,8 +441,8 @@ public sealed class MainForm : Form
         {
             var summary = status.LastSummary;
             _detailHeader.Text = summary is null
-                ? "空闲　最近同步：尚无"
-                : $"空闲　最近同步：{FormatTime(status.LastPassAtUtc)}　（复制 {summary.Copied}，删除 {summary.Deleted}，改名 {summary.Renamed}，冲突 {summary.Conflicts}，失败 {summary.Failed}）";
+                ? "尚无同步记录"
+                : $"最近同步：{FormatTime(status.LastPassAtUtc)}　（复制 {summary.Copied}，删除 {summary.Deleted}，改名 {summary.Renamed}，冲突 {summary.Conflicts}，失败 {summary.Failed}）";
             _detailCurrent.Text = "";
             _detailBar.Visible = false;
         }
@@ -470,7 +466,7 @@ public sealed class MainForm : Form
     }
 
     private static string FormatTime(DateTime? utc)
-        => utc is null ? "尚无" : utc.Value.ToLocalTime().ToString("MM-dd HH:mm:ss");
+        => utc is null ? "尚无" : utc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
 
     /// <summary>把剩余秒数转成人类可读文案（不到 1 秒 / N 秒 / N 分钟）。</summary>
     public static string EtaSecondsToText(double seconds)

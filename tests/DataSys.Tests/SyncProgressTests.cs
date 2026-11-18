@@ -109,7 +109,7 @@ public class SyncProgressTests : IDisposable
         {
             Assert.True(WaitUntil(() => runner.Status.Live!.Failures.Any(f => f.Action.RelPath == "locked.txt")),
                 "失败清单应包含被占用文件");
-            Assert.Contains("重试", runner.Status.Live!.NextRetryHint);
+            Assert.True(WaitUntil(() => runner.Status.Live!.NextRetryHint.Contains("重试")), "应出现重试提示");
         }   // 解锁
 
         // 重试自动补拷成功 → 失败清单清零
