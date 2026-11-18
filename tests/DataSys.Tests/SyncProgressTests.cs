@@ -232,17 +232,17 @@ public class SyncProgressTests : IDisposable
     [Fact]
     public void 底部状态栏_空闲不得说成运行中_各状态分段计数()
     {
-        // 全部空闲：绝不出现"运行中"（实测反馈：与状态列"空闲"自相矛盾）
-        Assert.Equal("空闲，等待文件变化　已启用 1/1", MainForm.BuildStatusText(total: 1, enabled: 1, syncing: 0, paused: 0, errors: 0));
-        // 有任务正在同步
-        Assert.Equal("1 个同步中　已启用 2/2", MainForm.BuildStatusText(2, 2, syncing: 1, paused: 0, errors: 0));
+        // 全部空闲：措辞与状态列完全一致（等待文件变化），绝不出现"运行中"
+        Assert.Equal("1 个等待文件变化　已启用 1/1", MainForm.BuildStatusText(total: 1, enabled: 1, syncing: 0, paused: 0, errors: 0));
+        // 有任务正在同步：其余任务的状态也分段呈现
+        Assert.Equal("1 个同步中　1 个等待文件变化　已启用 2/2", MainForm.BuildStatusText(2, 2, syncing: 1, paused: 0, errors: 0));
         // 暂停/异常各自分段
         Assert.Contains("1 个已暂停", MainForm.BuildStatusText(3, 3, syncing: 0, paused: 1, errors: 0));
         Assert.Contains("1 个异常重试中", MainForm.BuildStatusText(3, 3, syncing: 0, paused: 0, errors: 1));
         // 混合状态
         Assert.Contains("2 个同步中", MainForm.BuildStatusText(5, 4, syncing: 2, paused: 1, errors: 1));
         // 空列表
-        Assert.Equal("已启用 0/0", MainForm.BuildStatusText(0, 0, 0, 0, 0));
+        Assert.Equal("尚无启用中的任务　已启用 0/0", MainForm.BuildStatusText(0, 0, 0, 0, 0));
         // 已禁用多于启用
         Assert.Contains("已启用 1/3", MainForm.BuildStatusText(3, 1, syncing: 0, paused: 0, errors: 0));
     }

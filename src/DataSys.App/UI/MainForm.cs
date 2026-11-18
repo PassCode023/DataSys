@@ -357,7 +357,7 @@ public sealed class MainForm : Form
 
     private static string StateName(SyncTaskState state) => state switch
     {
-        SyncTaskState.Idle => "空闲",
+        SyncTaskState.Idle => "等待文件变化",
         SyncTaskState.Syncing => "同步中",
         SyncTaskState.Paused => "已暂停",
         SyncTaskState.Error => "错误（重试中）",
@@ -591,16 +591,19 @@ public sealed class MainForm : Form
         => utc is null ? "尚无" : utc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
 
     /// <summary>
-    /// 底部状态栏文案。「运行中」一词只用于正在同步的任务——空闲等待变化不得说成运行中
-    /// （实测反馈：底部"1/1 个任务运行中"与状态列"空闲"自相矛盾）。
+    /// 底部状态栏文案。措辞与任务列表的状态列完全一致（Idle=等待文件变化），
+    /// 「运行中/同步中」只用于正在执行同步的任务——同一状态不得出现两种说法
+    /// （实测反馈：状态列"空闲"与底部"等待文件变化"被用户理解为两种状态在交替）。
     /// </summary>
     public static string BuildStatusText(int total, int enabled, int syncing, int paused, int errors)
     {
+        var idle = Math.Max(0, enabled - syncing - paused - errors);
         var parts = new List<string>();
         if (syncing > 0) parts.Add($"{syncing} 个同步中");
         if (paused > 0) parts.Add($"{paused} 个已暂停");
         if (errors > 0) parts.Add($"{errors} 个异常重试中");
-        if (parts.Count == 0 && enabled > 0) parts.Add("空闲，等待文件变化");
+        if (idle > 0) parts.Add($"{idle} 个等待文件变化");
+        if (syncing + paused + errors == 0 && enabled == 0) parts.Add("尚无启用中的任务");
         parts.Add($"已启用 {enabled}/{total}");
         return string.Join("　", parts);
     }

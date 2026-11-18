@@ -124,7 +124,7 @@ public sealed class SyncResultForm : Form
 
     private static string StateText(SyncTaskState state) => state switch
     {
-        SyncTaskState.Idle => "空闲",
+        SyncTaskState.Idle => "等待文件变化",
         SyncTaskState.Syncing => "同步中",
         SyncTaskState.Paused => "已暂停",
         SyncTaskState.Error => "错误（重试中）",
