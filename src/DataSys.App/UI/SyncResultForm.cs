@@ -27,6 +27,8 @@ public sealed class SyncResultForm : Form
         Size = new Size(960, 640);
         StartPosition = FormStartPosition.CenterParent;
         ShowInTaskbar = false;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleDimensions = new SizeF(96F, 96F);   // 96 DPI 设计基准（v1.6.0 高 DPI 适配）
 
         InitGrid(_taskGrid, new[]
         {

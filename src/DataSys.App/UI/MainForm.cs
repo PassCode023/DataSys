@@ -97,6 +97,8 @@ public sealed class MainForm : Form
         MinimumSize = new Size(760, 700);
         Size = new Size(960, 840);
         StartPosition = FormStartPosition.CenterScreen;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleDimensions = new SizeF(96F, 96F);   // 96 DPI 设计基准：高 DPI 按比例缩放，详情面板固定行高不再截字（v1.6.0）
         Icon = TrayIcons.WindowIcon();   // 与 exe 图标同源（淡蓝双向箭头）
 
         // 冲突表列：文件 | 情况 | 保留版本 | 被替换的旧版 | 当前状态
@@ -409,6 +411,46 @@ public sealed class MainForm : Form
         return bmp;
     }
 
+    // ---------- 状态呈现（纯函数，测试锁定） ----------
+
+    /// <summary>待重试行的橙色：绿箭/红圈之外的第三种状态——上轮有失败动作、已进入自动重试节奏。</summary>
+    internal static readonly Color RetryOrange = Color.FromArgb(0xC0, 0x6A, 0x00);
+
+    /// <summary>状态列文本。空闲但上轮有失败动作 → 追加「（N 项待重试）」：
+    /// 失败只存在于红色清单框时，任务行仍显示绿箭+等待，用户一瞥之下会误以为一切正常（v1.6.0 评估）。
+    /// 计数优先取轮摘要（精确、无 60 条上限截断），无摘要时退回实时清单。</summary>
+    internal static string StatusCellText(SyncTaskConfig config, SyncTaskStatus? status)
+    {
+        if (!config.Enabled) return "已禁用";
+        var state = status?.State ?? SyncTaskState.Idle;
+        if (state == SyncTaskState.Idle)
+        {
+            var pending = PendingRetryCount(status);
+            if (pending > 0)
+                return $"{StateName(state)}（{pending} 项待重试）";
+        }
+        return StateName(state);
+    }
+
+    /// <summary>待重试动作数：轮摘要的 Failed 为准（精确），无摘要时用实时失败清单。</summary>
+    private static int PendingRetryCount(SyncTaskStatus? status)
+    {
+        var fromSummary = status?.LastSummary?.Failed ?? 0;
+        return fromSummary > 0 ? fromSummary : status?.Live?.Failures.Count ?? 0;
+    }
+
+    /// <summary>行前景色：禁用=灰、错误=红、空闲有失败待重试=橙；null=默认色。</summary>
+    internal static Color? RowColor(SyncTaskConfig config, SyncTaskStatus? status)
+    {
+        if (!config.Enabled) return Color.Gray;
+        return status?.State switch
+        {
+            SyncTaskState.Error => Color.Firebrick,
+            SyncTaskState.Idle when PendingRetryCount(status) > 0 => RetryOrange,
+            _ => null,
+        };
+    }
+
     private static string ModeName(SyncMode mode) => mode switch
     {
         SyncMode.Bidirectional => "双向同步",
@@ -431,6 +473,11 @@ public sealed class MainForm : Form
 
     /// <summary>冲突表网格（测试访问行数据与可见性）。</summary>
     internal DataGridView ConflictGrid => _conflictGrid;
+
+    /// <summary>日志框/失败框可见性（测试断言空块折叠）。</summary>
+    internal bool DetailLogVisible => _detailLog.Visible;
+
+    internal bool DetailFailuresVisible => _detailFailures.Visible;
 
     /// <summary>详情面板头部文本（测试断言占位符/摘要切换）。</summary>
     internal string DetailHeaderText => _detailHeader.Text;
@@ -526,16 +573,12 @@ public sealed class MainForm : Form
                 item.SubItems.Add(ModeName(config.Mode));
                 item.SubItems.Add(config.LocalPath);
                 item.SubItems.Add(config.RemotePath);
-                item.SubItems.Add(config.Enabled
-                    ? StateName(status?.State ?? SyncTaskState.Idle)
-                    : "已禁用");
+                item.SubItems.Add(StatusCellText(config, status));
                 item.SubItems.Add(status?.LastPassAtUtc is null
                     ? "—"
                     : status.LastPassAtUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"));
-                if (status?.State is SyncTaskState.Error)
-                    item.ForeColor = Color.Firebrick;
-                if (!config.Enabled)
-                    item.ForeColor = Color.Gray;
+                if (RowColor(config, status) is { } rowColor)
+                    item.ForeColor = rowColor;
                 _list.Items.Add(item);
                 if (checkedNames.Contains(config.Name)) item.Checked = true;
                 if (config.Name == selectedName) item.Selected = true;
@@ -573,6 +616,8 @@ public sealed class MainForm : Form
             _detailHeader.Text = "勾选上方任务查看实时进度";
             _detailCurrent.Text = "";
             _detailBar.Visible = false;
+            _detailLog.Visible = false;      // 空块折叠：不占面板高度（对齐冲突表做法）
+            _detailFailures.Visible = false;
             return;
         }
 
@@ -637,9 +682,11 @@ public sealed class MainForm : Form
             _detailBar.Visible = false;
         }
 
-        // 完成后展示上一轮完整动作清单（每轮整份替换，天然无重复）；进行中用滚动日志
+        // 完成后展示上一轮完整动作清单（每轮整份替换，天然无重复）；进行中用滚动日志。
+        // 空块折叠：无内容时隐藏（AutoSize 行随之塌缩，把高度让给任务列表）
         var logText = string.Join(Environment.NewLine,
             live.LastLog is { Count: > 0 } ? live.LastLog : live.RecentLog);
+        _detailLog.Visible = logText.Length > 0;
         if (_detailLog.Text != logText)
         {
             _detailLog.Text = logText;
@@ -672,6 +719,7 @@ public sealed class MainForm : Form
             failLines.Insert(0, "以下动作暂未完成，已自动重试（5秒→15秒→45秒→5分钟封顶）：" + live.NextRetryHint);
         }
         var failText = string.Join(Environment.NewLine, failLines);
+        _detailFailures.Visible = failLines.Count > 0;   // 空块折叠
         if (_detailFailures.Text != failText)
             _detailFailures.Text = failText;
     }

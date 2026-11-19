@@ -47,6 +47,8 @@ public sealed class YearRangeDialog : Form
         MinimumSize = new Size(460, 300);
         ClientSize = new Size(460, 300);
         StartPosition = FormStartPosition.CenterParent;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleDimensions = new SizeF(96F, 96F);   // 96 DPI 设计基准（v1.6.0 高 DPI 适配）
 
         _format.Items.AddRange(
         [

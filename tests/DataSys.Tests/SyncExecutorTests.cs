@@ -252,6 +252,45 @@ public partial class SyncExecutorTests : IDisposable
         Assert.True(_store.LoadBaseline().ContainsKey("a.txt"));
     }
 
+    // ---------- v1.6.0：日志去术语（用户可见日志不得出现引擎术语/英文枚举） ----------
+
+    [Fact]
+    public void 失败日志_中文动作与方向_不含英文枚举()
+    {
+        // 旧实现：失败 [CopyToRemote] ghost.txt：... —— 英文枚举直接暴露在用户日志框
+        var result = Execute(new ActionItem(ActionKind.CopyToRemote, "ghost.txt", Entry("ghost.txt")));
+
+        var line = Assert.Single(result.LogEntries, l => l.Contains("ghost.txt"));
+        Assert.Contains("复制", line);
+        Assert.Contains("本地→远程", line);
+        Assert.DoesNotContain("CopyToRemote", line);
+        Assert.StartsWith("失败", line);
+    }
+
+    [Fact]
+    public void 删除失败日志_同样去枚举()
+    {
+        // 只读目录里制造删除失败较繁琐，直接用不存在的删除目标验证成功路径措辞之外，
+        // 用被占用文件验证失败措辞：独占本地文件 → 删除失败
+        var src = LocalPath("locked-del.txt");
+        File.WriteAllText(src, "x");
+        using var lockStream = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.None);
+
+        var result = Execute(new ActionItem(ActionKind.DeleteLocal, "locked-del.txt"));
+
+        var line = Assert.Single(result.LogEntries, l => l.Contains("失败"));
+        Assert.Contains("删除", line);
+        Assert.DoesNotContain("DeleteLocal", line);
+    }
+
+    [Fact]
+    public void 一致日志_不含基线术语()
+    {
+        var result = Execute(new ActionItem(ActionKind.MarkSynced, "a.txt", Entry("a.txt")));
+
+        Assert.DoesNotContain("基线", result.LogEntries.Last());
+    }
+
     [Fact]
     public void 动作记录_复制成功_含时间方向大小()
     {

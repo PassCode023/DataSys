@@ -21,6 +21,8 @@ public sealed class LogForm : Form
         MinimumSize = new Size(640, 360);
         Size = new Size(860, 520);
         StartPosition = FormStartPosition.CenterParent;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleDimensions = new SizeF(96F, 96F);   // 96 DPI 设计基准（v1.6.0 高 DPI 适配）
 
         var toolbar = new FlowLayoutPanel
         {

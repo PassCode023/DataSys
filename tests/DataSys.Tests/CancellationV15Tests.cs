@@ -106,4 +106,46 @@ public class CancellationV15Tests : IDisposable
         Assert.False(File.Exists(R("two.txt")), "取消后第二个动作不得执行");
         Assert.Empty(Directory.GetFiles(_remote, "*datasync-tmp*", SearchOption.AllDirectories));
     }
+
+    // ---------- v1.6.0 契约：基线批量提交后语义不变 ----------
+    // 基线从逐动作提交改为缓冲批量落库（首轮百万文件 = 百万次事务的根治），
+    // 本测试在重构前后都必须成立：取消发生在第 600 个动作完成后 → 基线恰好是这 600 个，
+    // 未开始的动作一条不记（「只为成功动作更新基线」在批量粒度下依旧精确）。
+
+    /// <summary>第 done 个动作完成时触发取消（模拟 Stop 落在大批量通道中段）。</summary>
+    private sealed class CancelAtDone(int targetDone, CancellationTokenSource cts) : IProgress<SyncPassProgress>
+    {
+        public void Report(SyncPassProgress value)
+        {
+            if (value.Phase == SyncProgressPhase.Execute && value.Done >= targetDone)
+                cts.Cancel();
+        }
+    }
+
+    [Fact]
+    public void 大批量执行中途取消_基线恰好等于已完成动作()
+    {
+        const int total = 700, cancelAt = 600;
+        var actions = new List<ActionItem>();
+        for (var i = 0; i < total; i++)
+        {
+            File.WriteAllText(L($"f{i:000}.txt"), i.ToString());
+            actions.Add(new ActionItem(ActionKind.CopyToRemote, $"f{i:000}.txt", Entry($"f{i:000}.txt")));
+        }
+        using var cts = new CancellationTokenSource();
+
+        Assert.Throws<OperationCanceledException>(() =>
+            SyncExecutor.Execute(actions, _local, _remote, _store,
+                new SyncPassOptions { Cancel = cts.Token, Progress = new CancelAtDone(cancelAt, cts) }));
+
+        var baseline = _store.LoadBaseline();
+        Assert.Equal(cancelAt, baseline.Count);
+        for (var i = 0; i < cancelAt; i++)
+            Assert.True(baseline.ContainsKey($"f{i:000}.txt"), $"已完成的第 {i} 个动作基线必须落库");
+        for (var i = cancelAt; i < total; i++)
+        {
+            Assert.False(baseline.ContainsKey($"f{i:000}.txt"), $"未开始的第 {i} 个动作不得进基线");
+            Assert.False(File.Exists(R($"f{i:000}.txt")), $"未开始的第 {i} 个动作不得落盘");
+        }
+    }
 }

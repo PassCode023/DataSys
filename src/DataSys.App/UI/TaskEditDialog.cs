@@ -59,6 +59,7 @@ public sealed class TaskEditDialog : Form
         StartPosition = FormStartPosition.CenterParent;
         ClientSize = new Size(620, 690);
         AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleDimensions = new SizeF(96F, 96F);   // 96 DPI 设计基准（v1.6.0 高 DPI 适配）
 
         _mode.Items.AddRange(
         [

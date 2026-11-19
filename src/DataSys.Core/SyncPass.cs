@@ -43,28 +43,50 @@ public static class SyncPass
         options ??= new SyncPassOptions();
         var progress = options.Progress;
 
-        // 扫描计数：每 500 条目上报一次进度（含正在扫描的目录），结束时补报最终值
+        // 进度上报串行锁：双端并行扫描/并行哈希时多个线程同时上报，任意 IProgress 实现都必须能安全接收
+        var progressGate = new object();
+        void ReportProgress(Exec.SyncPassProgress e)
+        {
+            lock (progressGate)
+            {
+                progress?.Report(e);
+            }
+        }
+
+        // 扫描计数：每 500 条目上报一次进度（含正在扫描的目录），结束时补报最终值。
+        // 双端并行扫描共享计数器 → Interlocked；currentDir 双端交替写，仅为展示口径，不作同步。
         var scanned = 0;
         var currentDir = localRoot;
 
         void OnEntry(int _)
         {
-            scanned++;
-            if (scanned % 500 == 0)
-                progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan,
-                    ScannedItems: scanned, Current: currentDir));
+            var n = Interlocked.Increment(ref scanned);
+            if (n % 500 == 0)
+                ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan,
+                    ScannedItems: n, Current: currentDir));
         }
         void OnDirectory(string dir) => currentDir = dir;
 
-        progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: 0, Current: currentDir));
-        var local = TreeScanner.Scan(localRoot, filter, OnEntry, OnDirectory, options.Cancel);
-        var remote = TreeScanner.Scan(remoteRoot, filter, OnEntry, OnDirectory, options.Cancel);
+        ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: 0, Current: currentDir));
+        // 双端并行扫描：扫描墙钟 ≈ 较慢一端（顺序扫描是 120 万级通道耗时的最大单项）
+        var scanLocal = Task.Run(() => TreeScanner.Scan(localRoot, filter, OnEntry, OnDirectory, options.Cancel));
+        var scanRemote = Task.Run(() => TreeScanner.Scan(remoteRoot, filter, OnEntry, OnDirectory, options.Cancel));
+        try
+        {
+            Task.WaitAll(scanLocal, scanRemote);
+        }
+        catch (AggregateException ex)
+        {
+            throw ex.InnerExceptions[0];   // 还原原始异常（DirectoryNotFoundException/OCE 供上层语义化处理）
+        }
+        var local = scanLocal.Result;
+        var remote = scanRemote.Result;
         scanned = local.Count + remote.Count;
-        progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: scanned, Current: currentDir));
+        ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: scanned, Current: currentDir));
         var baseline = store.LoadBaseline();
 
         options.Cancel.ThrowIfCancellationRequested();   // 阶段边界检查点
-        progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff));
+        ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff));
 
         // 按需哈希：size 相同而 mtime 变了 → 哈希裁决内容是否真变（大目录下此阶段耗时最长，逐文件上报进度）
         var hashed = 0;
@@ -72,7 +94,7 @@ public static class SyncPass
         {
             options.Cancel.ThrowIfCancellationRequested();   // 哈希阶段逐文件检查点（大文件哈希前先可取消）
             hashed++;
-            progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff,
+            ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff,
                 ScannedItems: hashed, Current: path));
         }
         ResolveHashes(baseline, local, remote, localRoot, remoteRoot, OnHashed);
@@ -95,8 +117,17 @@ public static class SyncPass
         Dictionary<string, FileEntry> local, Dictionary<string, FileEntry> remote,
         string localRoot, string remoteRoot, Action<string>? onHashed)
     {
-        ResolveSide(baseline, local, localRoot, onHashed);
-        ResolveSide(baseline, remote, remoteRoot, onHashed);
+        // 两侧并行：哈希裁决按文件全量读取（网络盘 IO 延迟主导），墙钟 ≈ 较慢一侧而非两侧之和
+        var tLocal = Task.Run(() => ResolveSide(baseline, local, localRoot, onHashed));
+        var tRemote = Task.Run(() => ResolveSide(baseline, remote, remoteRoot, onHashed));
+        try
+        {
+            Task.WaitAll(tLocal, tRemote);
+        }
+        catch (AggregateException ex)
+        {
+            throw ex.InnerExceptions[0];
+        }
     }
 
     private static void ResolveSide(Dictionary<string, FileEntry> baseline,

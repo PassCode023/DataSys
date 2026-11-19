@@ -1,6 +1,7 @@
 using DataSys.App;
 using DataSys.App.UI;
 using DataSys.Core.Config;
+using DataSys.Core.Exec;
 using DataSys.Core.Runtime;
 using DataSys.Core.Model;
 
@@ -19,6 +20,18 @@ public class MainFormRefreshTests
     private static void ResetUiState()
     {
         try { File.Delete(Path.Combine(AppPaths.Root, "ui-state.json")); } catch { }
+    }
+
+    /// <summary>轮询等待条件成立，超时返回 false（与 SyncTaskRunnerTests 同口径）。</summary>
+    private static bool WaitUntil(Func<bool> condition, int timeoutMs = 15000)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        while (Environment.TickCount64 < deadline)
+        {
+            if (condition()) return true;
+            Thread.Sleep(50);
+        }
+        return condition();
     }
 
     [Fact]
@@ -121,6 +134,153 @@ public class MainFormRefreshTests
                 Assert.False(second.TaskList.Items[0].Checked);
             }
         });
+    }
+
+    // ---------- v1.6.0：失败标记上行到任务列表 ----------
+
+    private static readonly SyncPassSummary SummaryWithFailures =
+        new(DateTime.UtcNow, Copied: 0, Deleted: 0, Conflicts: 0, Renamed: 0, Failed: 3, LogEntries: []);
+
+    private static SyncTaskStatus StatusWith(SyncTaskState state, SyncPassSummary? summary, LiveProgress? live)
+        => new(state, DateTime.UtcNow, summary, live);
+
+    private static LiveProgress LiveWithFailures(int count)
+        => new(SyncProgressPhase.Idle, 0, 0, null, [],
+            Enumerable.Range(0, count).Select(i =>
+                new FailedAction(new ActionItem(ActionKind.CopyToRemote, $"f{i}.txt", null), "被占用")).ToList());
+
+    [Fact]
+    public void 空闲但上轮有失败_状态列追加待重试_行橙色()
+    {
+        var config = Config("任务A");
+        var status = StatusWith(SyncTaskState.Idle, SummaryWithFailures, LiveWithFailures(1));
+
+        Assert.Equal("等待文件变化（3 项待重试）", MainForm.StatusCellText(config, status));
+        Assert.Equal(MainForm.RetryOrange, MainForm.RowColor(config, status));   // 一眼可见：绿箭行不再掩盖失败
+    }
+
+    [Fact]
+    public void 失败计数优先取轮摘要_无摘要时退回实时清单()
+    {
+        var config = Config("任务A");
+        var summaryOnly = StatusWith(SyncTaskState.Idle, SummaryWithFailures, LiveProgress.Empty);
+        Assert.Equal("等待文件变化（3 项待重试）", MainForm.StatusCellText(config, summaryOnly));
+
+        var liveOnly = StatusWith(SyncTaskState.Idle, null, LiveWithFailures(2));
+        Assert.Equal("等待文件变化（2 项待重试）", MainForm.StatusCellText(config, liveOnly));
+    }
+
+    [Fact]
+    public void 正常空闲_同步中_错误_禁用_语义均不变()
+    {
+        var config = Config("任务A");
+        Assert.Equal("等待文件变化", MainForm.StatusCellText(config, StatusWith(SyncTaskState.Idle, null, LiveProgress.Empty)));
+        Assert.Null(MainForm.RowColor(config, StatusWith(SyncTaskState.Idle, null, LiveProgress.Empty)));
+
+        Assert.Equal("同步中", MainForm.StatusCellText(config, StatusWith(SyncTaskState.Syncing, null, LiveProgress.Empty)));
+        Assert.Null(MainForm.RowColor(config, StatusWith(SyncTaskState.Syncing, null, LiveProgress.Empty)));
+
+        Assert.Equal("错误（重试中）", MainForm.StatusCellText(config, StatusWith(SyncTaskState.Error, null, null)));
+        Assert.Equal(Color.Firebrick, MainForm.RowColor(config, StatusWith(SyncTaskState.Error, null, null)));
+
+        var disabled = new SyncTaskConfig("任务B", SyncMode.Bidirectional, @"D:\A", @"E:\B") { Enabled = false };
+        Assert.Equal("已禁用", MainForm.StatusCellText(disabled, null));
+        Assert.Equal(Color.Gray, MainForm.RowColor(disabled, null));
+    }
+
+    // ---------- v1.6.0：详情面板空块折叠 ----------
+
+    /// <summary>把窗体真实离屏显示：Control.Visible 的 getter 含父链（父不可见则恒 false），
+    /// 断言子控件可见性必须让窗体实际显示；AutoSize 行塌缩也只有在真实布局下才发生。</summary>
+    private static void ShowOffscreen(MainForm main)
+    {
+        main.ShowInTaskbar = false;   // 不打扰任务栏
+        main.StartPosition = FormStartPosition.Manual;
+        main.Location = new Point(-20000, -20000);
+        main.Visible = true;
+        Application.DoEvents();
+    }
+
+    [Fact]
+    public void 无任务数据_日志与失败空块隐藏_不再空占面板高度()
+    {
+        // 旧实现两个只读文本框恒可见：空置时也各占 ~70-90px，最小窗高下任务列表被挤压
+        LayoutGateTests.StaRun(() =>
+        {
+            ResetUiState();
+            using var main = new MainForm();
+            ShowOffscreen(main);
+            main.RefreshRows([]);
+            main.UpdateDetails();
+
+            Assert.False(main.DetailLogVisible, "无内容时日志框应隐藏");
+            Assert.False(main.DetailFailuresVisible, "无内容时失败框应隐藏");
+        });
+    }
+
+    [Fact]
+    public void 有失败动作时失败框可见_处理完成后隐藏()
+    {
+        var local = Path.Combine(Path.GetTempPath(), $"datasync-ui-{Guid.NewGuid():N}-l");
+        var remote = Path.Combine(Path.GetTempPath(), $"datasync-ui-{Guid.NewGuid():N}-r");
+        var stateDir = Path.Combine(Path.GetTempPath(), $"datasync-ui-{Guid.NewGuid():N}-state");
+        Directory.CreateDirectory(local);
+        Directory.CreateDirectory(remote);
+        Directory.CreateDirectory(stateDir);
+        try
+        {
+            LayoutGateTests.StaRun(() =>
+            {
+                ResetUiState();
+                File.WriteAllText(Path.Combine(local, "locked.txt"), "x");
+                var configs = new List<SyncTaskConfig>
+                {
+                    new("任务A", SyncMode.ToRemote, local, remote) { DebounceMs = 100, PollIntervalSec = 1 },
+                };
+                var configPath = Path.Combine(stateDir, "tasks.json");
+                TaskConfigStore.Save(configPath, configs);
+                using var orch = new SyncOrchestrator(configPath, Path.Combine(stateDir, "db"));
+                // 先加锁再启动：首轮通道才会撞上被占用文件（启动后再锁则文件已同步成功，后续轮无动作）
+                var lockStream = new FileStream(Path.Combine(local, "locked.txt"), FileMode.Open,
+                    FileAccess.Read, FileShare.None);
+                orch.StartAll();
+                try
+                {
+                    using var main = new MainForm(orch);
+                    ShowOffscreen(main);
+                    main.RefreshRows(configs);
+                    main.TaskList.Items[0].Checked = true;
+
+                    Assert.True(WaitUntil(
+                        () => orch.Find("任务A")?.Status.Live is { Failures.Count: > 0 }, timeoutMs: 15000),
+                        "被占用文件应进失败清单");
+                    main.UpdateDetails();
+
+                    Assert.True(main.DetailFailuresVisible, "有失败动作时失败框必须可见");
+                    Assert.True(main.DetailLogVisible, "有动作日志时日志框必须可见");
+
+                    lockStream.Dispose();   // 解锁 → 重试节奏（5 秒）内补拷成功 → 失败清零
+
+                    Assert.True(WaitUntil(
+                        () => File.Exists(Path.Combine(remote, "locked.txt")) &&
+                              orch.Find("任务A")?.Status.Live is { Failures.Count: 0 }, timeoutMs: 15000),
+                        "解锁后重试应成功、失败清零");
+                    main.UpdateDetails();
+                    Assert.False(main.DetailFailuresVisible, "失败清零后失败框应隐藏");
+                }
+                finally
+                {
+                    orch.Dispose();
+                    lockStream.Dispose();
+                }
+            });
+        }
+        finally
+        {
+            try { Directory.Delete(local, true); } catch { }
+            try { Directory.Delete(remote, true); } catch { }
+            try { Directory.Delete(stateDir, true); } catch { }
+        }
     }
 
     // ---------- v1.5.0 P0-4：按钮跟随点选行、勾选仅驱动详情面板 ----------
