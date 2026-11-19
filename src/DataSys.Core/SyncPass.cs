@@ -24,6 +24,9 @@ public sealed record SyncPassOptions
 
     /// <summary>限速器实例（Execute 内部创建，跨文件共享配额）。</summary>
     public Exec.BandwidthPacer? Pacer { get; init; }
+
+    /// <summary>取消令牌：任务停止/重载时中止进行中的通道（扫描/比对/执行逐段检查点）。</summary>
+    public CancellationToken Cancel { get; init; }
 }
 
 /// <summary>
@@ -54,18 +57,20 @@ public static class SyncPass
         void OnDirectory(string dir) => currentDir = dir;
 
         progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: 0, Current: currentDir));
-        var local = TreeScanner.Scan(localRoot, filter, OnEntry, OnDirectory);
-        var remote = TreeScanner.Scan(remoteRoot, filter, OnEntry, OnDirectory);
+        var local = TreeScanner.Scan(localRoot, filter, OnEntry, OnDirectory, options.Cancel);
+        var remote = TreeScanner.Scan(remoteRoot, filter, OnEntry, OnDirectory, options.Cancel);
         scanned = local.Count + remote.Count;
         progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: scanned, Current: currentDir));
         var baseline = store.LoadBaseline();
 
+        options.Cancel.ThrowIfCancellationRequested();   // 阶段边界检查点
         progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff));
 
         // 按需哈希：size 相同而 mtime 变了 → 哈希裁决内容是否真变（大目录下此阶段耗时最长，逐文件上报进度）
         var hashed = 0;
         void OnHashed(string path)
         {
+            options.Cancel.ThrowIfCancellationRequested();   // 哈希阶段逐文件检查点（大文件哈希前先可取消）
             hashed++;
             progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff,
                 ScannedItems: hashed, Current: path));

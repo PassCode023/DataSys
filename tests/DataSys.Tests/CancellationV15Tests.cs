@@ -1,0 +1,109 @@
+using DataSys.Core;
+using DataSys.Core.Exec;
+using DataSys.Core.Model;
+using DataSys.Core.Scan;
+using DataSys.Core.State;
+
+namespace DataSys.Tests;
+
+/// <summary>
+/// v1.5.0 取消机制：CancellationToken 贯穿 扫描→比对→执行 三阶段。
+/// 背景：停止/编辑任务（Orchestrator.Reload → Dispose → Stop）时旧通道无法中止，
+/// 新任务通道与旧通道并发操作同一目录树（v1.5.0 评估 P0-1）。取消沿通道语义收尾：
+/// 已完成的动作保持落位与基线一致，未开始的动作不再执行，不算失败不进重试。
+/// </summary>
+public class CancellationV15Tests : IDisposable
+{
+    private readonly string _local = TempDir("local");
+    private readonly string _remote = TempDir("remote");
+    private readonly string _db = TempFile("state.db");
+    private readonly SqliteStateStore _store;
+
+    public CancellationV15Tests()
+    {
+        Directory.CreateDirectory(_local);
+        Directory.CreateDirectory(_remote);
+        _store = new SqliteStateStore(_db);
+    }
+
+    public void Dispose()
+    {
+        _store.Dispose();
+        try { Directory.Delete(_local, true); } catch { }
+        try { Directory.Delete(_remote, true); } catch { }
+        try { File.Delete(_db); } catch { }
+    }
+
+    private static string TempDir(string tag) => Path.Combine(Path.GetTempPath(), $"datasync-cancel-{tag}-{Guid.NewGuid():N}");
+    private static string TempFile(string name) => Path.Combine(Path.GetTempPath(), $"datasync-cancel-{Guid.NewGuid():N}-{name}");
+
+    private string L(string rel) => Path.Combine(_local, rel.Replace('/', Path.DirectorySeparatorChar));
+    private string R(string rel) => Path.Combine(_remote, rel.Replace('/', Path.DirectorySeparatorChar));
+
+    private static FileEntry Entry(string rel, long size = 1, bool isDir = false)
+        => new(rel, size, new DateTime(2026, 11, 10, 8, 0, 0, DateTimeKind.Utc), isDir);
+
+    // ---------- 扫描阶段 ----------
+
+    [Fact]
+    public void 扫描中途取消_抛OperationCanceled_不再扫完全树()
+    {
+        for (var i = 0; i < 200; i++)
+            File.WriteAllText(Path.Combine(_local, $"f{i:000}.txt"), "x");
+        using var cts = new CancellationTokenSource();
+        var scanned = 0;
+
+        Assert.Throws<OperationCanceledException>(() =>
+            TreeScanner.Scan(_local, ExcludeMatcher.None,
+                onScanned: _ => { if (++scanned == 5) cts.Cancel(); },
+                cancel: cts.Token));
+
+        Assert.True(scanned < 200, $"取消后应尽快中止扫描，实际已扫 {scanned}/200");
+    }
+
+    // ---------- 通道整体 ----------
+
+    [Fact]
+    public void 通道取消令牌_扫描阶段即中止_抛OperationCanceled()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();   // 预先取消：通道应在扫描入口即中止
+        File.WriteAllText(L("a.txt"), "a");
+
+        Assert.Throws<OperationCanceledException>(() =>
+            SyncPass.Run(SyncMode.Bidirectional, _local, _remote, _store, ExcludeMatcher.None,
+                new SyncPassOptions { Cancel = cts.Token }));
+
+        Assert.False(File.Exists(R("a.txt")), "被取消的通道不得执行任何复制");
+    }
+
+    // ---------- 执行阶段 ----------
+
+    /// <summary>第一个动作上报进度时取消令牌（模拟 Stop 落在两个动作之间）。</summary>
+    private sealed class CancelOnFirstProgress(CancellationTokenSource cts) : IProgress<SyncPassProgress>
+    {
+        public void Report(SyncPassProgress value) => cts.Cancel();
+    }
+
+    [Fact]
+    public void 执行中途取消_已完成动作保持落位_后续动作不再执行_无临时文件残留()
+    {
+        File.WriteAllText(L("one.txt"), "1");
+        File.WriteAllText(L("two.txt"), "2");
+        var actions = new[]
+        {
+            new ActionItem(ActionKind.CopyToRemote, "one.txt", Entry("one.txt")),
+            new ActionItem(ActionKind.CopyToRemote, "two.txt", Entry("two.txt")),
+        };
+        using var cts = new CancellationTokenSource();
+
+        Assert.Throws<OperationCanceledException>(() =>
+            SyncExecutor.Execute(actions, _local, _remote, _store,
+                new SyncPassOptions { Cancel = cts.Token, Progress = new CancelOnFirstProgress(cts) }));
+
+        Assert.True(File.Exists(R("one.txt")), "已开始的第一个动作应完成落位（基线同步更新）");
+        Assert.True(_store.LoadBaseline().ContainsKey("one.txt"), "已成功动作的基线照常更新");
+        Assert.False(File.Exists(R("two.txt")), "取消后第二个动作不得执行");
+        Assert.Empty(Directory.GetFiles(_remote, "*datasync-tmp*", SearchOption.AllDirectories));
+    }
+}

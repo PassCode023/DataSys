@@ -21,6 +21,7 @@ public sealed class SyncTaskRunner : IDisposable
     private readonly History.HistoryStore _history;
     private readonly ISyncLogger _log;
     private readonly TimeSpan[] _retryDelays;
+    private readonly Func<SyncPassOptions, SyncPassResult> _passRunner;
 
     private readonly object _gate = new();
     private bool _passRequested;
@@ -29,6 +30,7 @@ public sealed class SyncTaskRunner : IDisposable
     private bool _running;
     private bool _paused;
     private int _retryIndex;
+    private CancellationTokenSource? _passCts;   // 进行中通道的取消源（_gate 内读写）：Stop/Dispose 先取消再等待
 
     private Thread? _loop;
     private FileSystemWatcher? _localWatcher;
@@ -39,13 +41,17 @@ public sealed class SyncTaskRunner : IDisposable
     private Timer? _watcherRebuildTimer;
 
     public SyncTaskRunner(SyncTaskConfig config, string stateDbPath,
-        ISyncLogger? logger = null, TimeSpan[]? retryDelays = null)
+        ISyncLogger? logger = null, TimeSpan[]? retryDelays = null,
+        Func<SyncPassOptions, SyncPassResult>? passOverride = null)
     {
         _config = config;
         _store = new SqliteStateStore(stateDbPath);
         _filter = new ExcludeMatcher(config.ExcludePatterns);
         _log = logger ?? new NullLogger();
         _retryDelays = retryDelays ?? DefaultRetryDelays;
+        // 通道入口接缝：默认走真实 SyncPass.Run；测试注入以模拟长通道、验证取消语义
+        _passRunner = passOverride ?? (options => SyncPass.Run(
+            _config.Mode, _config.LocalPath, _config.RemotePath, _store, _filter, options));
         // 历史版本库与状态库同根（%APPDATA%\DataSys\state\history\任务名\…），测试亦随沙盒目录隔离
         _history = new History.HistoryStore(
             Path.Combine(Path.GetDirectoryName(Path.GetFullPath(stateDbPath))!, "history"),
@@ -110,6 +116,7 @@ public sealed class SyncTaskRunner : IDisposable
         {
             if (!_running) return;
             _running = false;
+            _passCts?.Cancel();   // 先取消进行中的通道：Join 才能快速返回，避免旧通道与新任务通道并发操作同一目录树
             Pulse();
             loop = _loop;
         }
@@ -175,7 +182,8 @@ public sealed class SyncTaskRunner : IDisposable
             {
                 while (_running && !_passRequested && !_pollDue && !_retryDue)
                     Monitor.Wait(_gate, 500);
-                run = (_passRequested || _pollDue || _retryDue) && _running && !_paused;
+                if (!_running) return;   // 已停止：线程退出（原先此处会空转烧 CPU 直到进程退出）
+                run = (_passRequested || _pollDue || _retryDue) && !_paused;
                 _passRequested = _pollDue = _retryDue = false;
             }
             if (!run) continue;
@@ -203,16 +211,22 @@ public sealed class SyncTaskRunner : IDisposable
             };
         }
         _affectedFiles = [];   // 新通道开始：清空上一轮回声集合（新写入的路径由 FinishLive 记录）
-        var result = new SyncPassResult(0, 0, 0, 0, [], [], []);
+        var result = new SyncPassResult(0, 0, 0, 0, [], [], []) { ConflictDetails = [], Actions = [] };
+        CancellationTokenSource cts;
+        lock (_gate)
+        {
+            cts = new CancellationTokenSource();
+            _passCts = cts;   // Stop/Dispose 经此取消通道（_gate 内读写）
+        }
         try
         {
-            result = SyncPass.Run(_config.Mode, _config.LocalPath, _config.RemotePath, _store, _filter,
-                new SyncPassOptions
-                {
-                    VerifyAfterCopy = _config.VerifyAfterCopy,
-                    History = _config.EnableHistory ? _history : null,
-                    Progress = new PassProgressReporter(this),
-                });
+            result = _passRunner(new SyncPassOptions
+            {
+                VerifyAfterCopy = _config.VerifyAfterCopy,
+                History = _config.EnableHistory ? _history : null,
+                Progress = new PassProgressReporter(this),
+                Cancel = cts.Token,
+            });
             var summary = SyncPassSummary.From(DateTime.UtcNow, result);
             CompletePass(SyncTaskState.Idle, summary, result);
             PassCompleted?.Invoke(this, new PassCompletedEventArgs(summary));
@@ -229,6 +243,13 @@ public sealed class SyncTaskRunner : IDisposable
                 _nextRetryHint = "";
             }
         }
+        catch (OperationCanceledException)
+        {
+            // 通道被取消（Stop/Reload → Dispose）：静默收尾——不算失败、不置错误、不进重试；
+            // 已完成动作的基线已在执行中落库，语义保持一致
+            _log.Info($"任务 {_config.Name}：通道已取消（任务停止/重载）");
+            CompletePass(SyncTaskState.Idle, null, result);
+        }
         catch (DirectoryNotFoundException ex)
         {
             // 根目录不可达（断网/盘符掉线）：置 Error，退避重试等待恢复
@@ -243,7 +264,31 @@ public sealed class SyncTaskRunner : IDisposable
             CompletePass(SyncTaskState.Error, null, result);
             ArmRetry();
         }
+        finally
+        {
+            lock (_gate)
+            {
+                if (ReferenceEquals(_passCts, cts)) _passCts = null;
+            }
+            cts.Dispose();
+        }
         FinishLive(result);   // 本轮收尾：记录受影响路径抑制回声（live/状态已在 CompletePass 原子发布）
+        ResetPollPhase();     // 轮询相位重置：下一轮对账从通道结束起等满一个完整间隔
+    }
+
+    /// <summary>
+    /// 轮询相位重置。没有它，通道耗时超过轮询间隔时 _pollDue 恒为真，
+    /// 下一轮紧贴着开跑 → 大目录任务 100% 占空比持续扫描（网络盘常驻高负载）。
+    /// 先重置计时器（之后至少等满一个间隔），再丢弃通道运行期间已置位的旗标。
+    /// </summary>
+    private void ResetPollPhase()
+    {
+        var interval = TimeSpan.FromSeconds(Math.Max(1, _config.PollIntervalSec));
+        _pollTimer?.Change(interval, interval);
+        lock (_gate)
+        {
+            _pollDue = false;
+        }
     }
 
     // ---------- 监听 ----------
@@ -373,12 +418,13 @@ public sealed class SyncTaskRunner : IDisposable
         lock (_liveGate)
         {
             // 累计统计与文件动作历史跨轮累积——空轮询/下一轮不得抹掉上一轮结果（用户实测：明细刚出就被清空）
+            // ConflictDetails/Actions 允许为 null（记录默认值）：异常/取消路径携带的空结果不得在此 NRE 崩掉通道线程
             _totals = _totals with
             {
                 Copied = _totals.Copied + result.Copied,
                 Deleted = _totals.Deleted + result.Deleted,
                 Renamed = _totals.Renamed + result.Renamed,
-                Conflicts = _totals.Conflicts + result.ConflictDetails.Count,
+                Conflicts = _totals.Conflicts + (result.ConflictDetails?.Count ?? 0),
                 Failed = _totals.Failed + result.Failures.Count,
             };
             if (result.Actions is { Count: > 0 })

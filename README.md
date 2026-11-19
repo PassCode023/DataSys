@@ -1,4 +1,4 @@
-# DataSys — Windows 文件实时同步系统（v1.1.0）
+# DataSys — Windows 文件实时同步系统（v1.5.0）
 
 针对已映射好盘符/路径的网络盘或网络共享，提供三种实时同步模式的 Windows 托盘常驻程序（Win10+，.NET 10 self-contained 单文件发布，目标机免装运行时）。
 
@@ -37,7 +37,7 @@
 ## 开发
 
 ```
-dotnet test                     # 118 项测试（含 D:\E:\ 真实盘 E2E，需双盘符机器）
+dotnet test                     # 183 项测试（含 D:\E:\ 真实盘 E2E，需双盘符机器）
 verify\verify.cmd               # UI 交付红线门禁：layout_overlap_count=0 + 每窗体（含最小尺寸）截图留档
 tools\pack.cmd   （一键打包：发布单文件 exe + 输出带版本号的 publish\DataSys.App-<版本>.zip，版本号自动读自 csproj；
                     等价手打命令：dotnet publish src\DataSys.App -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish）

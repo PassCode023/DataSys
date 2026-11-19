@@ -122,4 +122,85 @@ public class MainFormRefreshTests
             }
         });
     }
+
+    // ---------- v1.5.0 P0-4：按钮跟随点选行、勾选仅驱动详情面板 ----------
+
+    [Fact]
+    public void 按钮操作目标优先点选行_勾选不得抢占()
+    {
+        // 旧实现勾选优先于点选：勾了任务A后点选高亮任务B再点「删除」，删的是A——误删陷阱
+        LayoutGateTests.StaRun(() =>
+        {
+            ResetUiState();
+            using var main = new MainForm();
+            main.RefreshRows([Config("任务A"), Config("任务B")]);
+            var list = main.TaskList;
+            _ = list.Handle;
+            list.Items[0].Checked = true;    // 勾选 A（详情面板跟随它）
+            list.Items[1].Selected = true;   // 点选 B（高亮行）
+
+            Assert.Equal("任务B", main.SelectedTaskName());
+        });
+    }
+
+    [Fact]
+    public void 无点选时按钮目标回退到勾选任务()
+    {
+        LayoutGateTests.StaRun(() =>
+        {
+            ResetUiState();
+            using var main = new MainForm();
+            main.RefreshRows([Config("任务A"), Config("任务B")]);
+            _ = main.TaskList.Handle;
+            main.TaskList.Items[1].Checked = true;   // 只勾选，未点选
+
+            Assert.Equal("任务B", main.SelectedTaskName());
+        });
+    }
+
+    [Fact]
+    public void 详情面板跟随勾选任务_头部标注任务名()
+    {
+        // 勾选多项时详情只跟随列表第一个勾选项——头部必须写明跟随的是谁，不能让用户猜
+        var local = Path.Combine(Path.GetTempPath(), $"datasync-ui-{Guid.NewGuid():N}-l");
+        var remote = Path.Combine(Path.GetTempPath(), $"datasync-ui-{Guid.NewGuid():N}-r");
+        var stateDir = Path.Combine(Path.GetTempPath(), $"datasync-ui-{Guid.NewGuid():N}-state");
+        Directory.CreateDirectory(local);
+        Directory.CreateDirectory(remote);
+        Directory.CreateDirectory(stateDir);
+        try
+        {
+            LayoutGateTests.StaRun(() =>
+            {
+                ResetUiState();
+                var configs = new List<SyncTaskConfig>
+                {
+                    new("任务A", SyncMode.Bidirectional, local, remote),
+                    new("任务B", SyncMode.Bidirectional, local, remote),
+                };
+                var configPath = Path.Combine(stateDir, "tasks.json");
+                TaskConfigStore.Save(configPath, configs);
+                using var orch = new SyncOrchestrator(configPath, Path.Combine(stateDir, "db"));
+                orch.StartAll();
+                try
+                {
+                    using var main = new MainForm(orch);
+                    main.RefreshRows(configs);
+                    _ = main.TaskList.Handle;
+                    main.TaskList.Items[0].Checked = true;   // ItemChecked → 详情面板跟随
+                    main.UpdateDetails();
+
+                    Assert.StartsWith("「任务A」", main.DetailHeaderText);
+                    Assert.Contains("「任务A」", main.DetailHeaderText);
+                }
+                finally { orch.Dispose(); }
+            });
+        }
+        finally
+        {
+            try { Directory.Delete(local, true); } catch { }
+            try { Directory.Delete(remote, true); } catch { }
+            try { Directory.Delete(stateDir, true); } catch { }
+        }
+    }
 }

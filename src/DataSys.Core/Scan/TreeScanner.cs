@@ -11,7 +11,8 @@ namespace DataSys.Core.Scan;
 public static class TreeScanner
 {
     public static Dictionary<string, FileEntry> Scan(string root, ExcludeMatcher filter,
-        Action<int>? onScanned = null, Action<string>? onDirectory = null)
+        Action<int>? onScanned = null, Action<string>? onDirectory = null,
+        CancellationToken cancel = default)
     {
         if (!Directory.Exists(root))
             throw new DirectoryNotFoundException($"目录不存在或暂不可达：{root}");
@@ -28,6 +29,7 @@ public static class TreeScanner
             onDirectory?.Invoke(dir);
             foreach (var full in Directory.EnumerateFileSystemEntries(dir))
             {
+                cancel.ThrowIfCancellationRequested();   // 大树扫描可中断（任务停止/重载时不再空转）
                 var rel = Path.GetRelativePath(root, full).Replace('\\', '/');
                 var attr = File.GetAttributes(full);
                 if (filter.IsExcluded(rel) || attr.HasFlag(FileAttributes.ReparsePoint))

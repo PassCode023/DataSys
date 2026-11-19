@@ -72,6 +72,7 @@ public static class SyncDiffer
     /// 在 renamedSide 上推断 rename 对（一对一贪心，按路径序保证确定性），
     /// 成立条件：旧路径在基线且已消失、新路径不在基线、size+mtime 吻合（双方哈希齐则需相等）、
     /// 对端旧路径未改动、对端新路径空闲。命中则产出对端移动动作并消耗两个路径。
+    /// 候选按 size 分桶检索：整目录改名（数万文件）时不得按 D×C 逐一遍历（会假死）。
     /// </summary>
     private static void DetectRenames(IReadOnlyDictionary<string, FileEntry> baseline,
         IReadOnlyDictionary<string, FileEntry> renamedSide, IReadOnlyDictionary<string, FileEntry> otherSide,
@@ -86,15 +87,34 @@ public static class SyncDiffer
             .OrderBy(e => e.RelPath, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
+        // 按 size 建桶（保持路径序）：匹配检索从 O(C) 降到 O(桶大小)，总体近线性
+        var createdBysize = new Dictionary<long, List<FileEntry>>();
+        foreach (var entry in createdEntries)
+        {
+            if (!createdBysize.TryGetValue(entry.Size, out var bucket))
+                createdBysize[entry.Size] = bucket = [];
+            bucket.Add(entry);
+        }
+
         foreach (var oldPath in deletedPaths)
         {
             var oldEntry = baseline[oldPath];
-            var match = createdEntries.FirstOrDefault(q =>
-                !consumed.Contains(q.RelPath)
-                && IsRenameMatch(oldEntry, q)
-                && otherSide.TryGetValue(oldPath, out var otherOld)
-                && IsSame(otherOld, oldEntry)
-                && !otherSide.ContainsKey(q.RelPath));
+            if (!createdBysize.TryGetValue(oldEntry.Size, out var candidates))
+                continue;
+
+            FileEntry? match = null;
+            foreach (var q in candidates)
+            {
+                if (consumed.Contains(q.RelPath) || !IsRenameMatch(oldEntry, q))
+                    continue;
+                if (!otherSide.TryGetValue(oldPath, out var otherOld) || !IsSame(otherOld, oldEntry))
+                    break;   // 对端旧路径被动过/缺失：该旧路径无任何配对可能（条件与候选无关）
+                if (!otherSide.ContainsKey(q.RelPath))
+                {
+                    match = q;
+                    break;
+                }
+            }
             if (match is null)
                 continue;
 

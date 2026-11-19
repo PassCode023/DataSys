@@ -121,7 +121,7 @@ public sealed class MainForm : Form
         };
         toolbar.Controls.AddRange([_btnAdd, _btnEdit, _btnDelete, _btnSyncNow, _btnPauseResume, _btnResults, _btnLog, _autostart]);
 
-        // 任务列表（复选框勾选 = 选定任务，详情面板跟随勾选项）
+        // 任务列表（复选框勾选 = 详情面板跟随该任务；按钮操作跟随点选行，v1.5.0）
         _list.Dock = DockStyle.Fill;
         _list.View = View.Details;
         _list.FullRowSelect = true;
@@ -187,21 +187,24 @@ public sealed class MainForm : Form
         RefreshRows();
     }
 
-    private SyncTaskRunner? SelectedRunner()
+    /// <summary>按钮操作目标（编辑/删除/立即同步/暂停）：优先点选行（高亮），无点选时回退到勾选项。
+    /// v1.5.0 修正：旧实现勾选优先于点选——勾了任务A后点选高亮任务B再点「删除」，删的是A（误删陷阱）。
+    /// 勾选只驱动详情面板跟随，不参与按钮目标选择。</summary>
+    internal string? SelectedTaskName()
     {
-        // 优先勾选项，其次点击选中项
-        if (_list.CheckedItems.Count > 0)
-            return _orchestrator?.Find(_list.CheckedItems[0].Text);
-        if (_list.SelectedItems.Count > 0)
-            return _orchestrator?.Find(_list.SelectedItems[0].Text);
+        if (_list.SelectedItems.Count > 0) return _list.SelectedItems[0].Text;
+        if (_list.CheckedItems.Count > 0) return _list.CheckedItems[0].Text;
         return null;
     }
 
-    private string? SelectedTaskName()
+    private SyncTaskRunner? SelectedRunner()
+        => SelectedTaskName() is { } name ? _orchestrator?.Find(name) : null;
+
+    /// <summary>详情面板跟随目标：优先勾选项（勾选语义），无勾选时回退到点选行。</summary>
+    private SyncTaskRunner? TrackedRunner()
     {
-        if (_list.CheckedItems.Count > 0) return _list.CheckedItems[0].Text;
-        if (_list.SelectedItems.Count > 0) return _list.SelectedItems[0].Text;
-        return null;
+        if (_list.CheckedItems.Count > 0) return _orchestrator?.Find(_list.CheckedItems[0].Text);
+        return SelectedRunner();
     }
 
     private void AddTask()
@@ -299,7 +302,7 @@ public sealed class MainForm : Form
         {
             Info(_list.Items.Count == 0
                 ? "任务列表为空：请先点「新增」创建同步任务。"
-                : "请先在列表中勾选（或点选）一个任务，再立即同步。");
+                : "请先在列表中点选（或勾选）一个任务，再立即同步。");
             return;
         }
         // 有任务行但编排器里没有 runner：要么确实禁用，要么启动失败（如部署缺原生库、状态库损坏）——必须区分，不能瞎猜
@@ -320,7 +323,7 @@ public sealed class MainForm : Form
         var name = SelectedTaskName();
         if (name is null)
         {
-            Info("请先在列表中勾选（或点选）一个任务。");
+            Info("请先在列表中点选（或勾选）一个任务。");
             return;
         }
         var config = LoadConfigs().FirstOrDefault(c => c.Name == name);
@@ -560,9 +563,11 @@ public sealed class MainForm : Form
 
     // ---------- 实时进度详情面板 ----------
 
-    private void UpdateDetails()
+    /// <summary>详情面板刷新（每秒定时 + 勾选切换）。头部一律标注跟随的任务名：
+    /// 勾选多项时面板只跟随列表第一个勾选项，必须写明是谁，不能让用户猜。</summary>
+    internal void UpdateDetails()
     {
-        var runner = SelectedRunner();
+        var runner = TrackedRunner();
         if (runner is null)
         {
             _detailHeader.Text = "勾选上方任务查看实时进度";
@@ -580,7 +585,7 @@ public sealed class MainForm : Form
             var rest = Math.Max(0, live.Total - live.Done);
             var speed = BuildSpeedText(live);
             var dirSpeed = BuildDirectionSpeedText(live);
-            _detailHeader.Text = $"已完成 {live.Done}/{live.Total}（剩余 {rest}）{speed}{dirSpeed}{RemainingEtaText(live)}";
+            _detailHeader.Text = $"「{runner.Name}」已完成 {live.Done}/{live.Total}（剩余 {rest}）{speed}{dirSpeed}{RemainingEtaText(live)}";
             _detailCurrent.Text = live.CurrentItem is null ? "" : $"正在处理：{live.CurrentItem}";
             _detailBar.Visible = true;
             _detailBar.Maximum = live.Total;
@@ -605,7 +610,7 @@ public sealed class MainForm : Form
             }
             if (live.Phase == SyncProgressPhase.Diff && !string.IsNullOrEmpty(live.CurrentItem))
                 _detailCurrent.Text = $"正在校验：{Tail(live.CurrentItem, 60)}";
-            _detailHeader.Text = head;
+            _detailHeader.Text = $"「{runner.Name}」{head}";
             if (live.Phase != SyncProgressPhase.Scan) _detailCurrent.Text = live.Phase == SyncProgressPhase.Diff ? _detailCurrent.Text : "";
             _detailBar.Visible = false;
         }
@@ -615,7 +620,7 @@ public sealed class MainForm : Form
             var elapsedText = live.PassStartedUtc is not null && live.PassEndedUtc is not null
                 ? $"，用时 {(live.PassEndedUtc.Value - live.PassStartedUtc.Value).TotalSeconds:F1} 秒"
                 : "";
-            _detailHeader.Text = $"上轮同步：完成 {live.Done}/{live.Total}{elapsedText}，共 {FormatBytes(live.BytesDone)}　" +
+            _detailHeader.Text = $"「{runner.Name}」上轮同步：完成 {live.Done}/{live.Total}{elapsedText}，共 {FormatBytes(live.BytesDone)}　" +
                                  $"最近同步：{FormatTime(status.LastPassAtUtc)}";
             _detailCurrent.Text = "";
             _detailBar.Visible = true;
@@ -625,9 +630,9 @@ public sealed class MainForm : Form
         else
         {
             var summary = status.LastSummary;
-            _detailHeader.Text = summary is null
+            _detailHeader.Text = $"「{runner.Name}」" + (summary is null
                 ? "尚无同步记录"
-                : $"最近同步：{FormatTime(status.LastPassAtUtc)}　（复制 {summary.Copied}，删除 {summary.Deleted}，改名 {summary.Renamed}，冲突 {summary.Conflicts}，失败 {summary.Failed}）";
+                : $"最近同步：{FormatTime(status.LastPassAtUtc)}　（复制 {summary.Copied}，删除 {summary.Deleted}，改名 {summary.Renamed}，冲突 {summary.Conflicts}，失败 {summary.Failed}）");
             _detailCurrent.Text = "";
             _detailBar.Visible = false;
         }

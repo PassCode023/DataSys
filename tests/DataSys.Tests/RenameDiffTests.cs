@@ -159,4 +159,38 @@ public class RenameDiffTests
 
         Assert.Equal(ActionKind.MarkSynced, Assert.Single(actions).Kind);
     }
+
+    // ---------- v1.5.0 P0-2b：rename 配对规模化 ----------
+
+    [Fact]
+    public void 大批量重命名_近线性时间完成_配对正确()
+    {
+        // 旧实现 deletedPaths × createdEntries 逐一 FirstOrDefault 为 O(D×C)：
+        // 10 万文件批量改名（整目录重命名）≈ 数十亿次元数据比较，通道假死（v1.5.0 评估 P0-2b）。
+        // 构造最坏配对顺序：旧路径按名字升序处理时，其配对的新路径位于新建列表末尾。
+        const int n = 100_000;
+        var baseline = new Dictionary<string, FileEntry>(StringComparer.OrdinalIgnoreCase);
+        var local = new Dictionary<string, FileEntry>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < n; i++)
+        {
+            // 旧路径升序 z00000..z99999 对应 size 99999..0；其配对 a{size} 在新建列表（升序）中逐个靠后
+            var oldPath = $"old/z{n - 1 - i:00000}.txt";
+            var newPath = $"new/a{i:00000}.txt";
+            baseline[oldPath] = F(oldPath, i, T0);
+            local[newPath] = F(newPath, i, T0);
+        }
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var actions = SyncDiffer.Diff(SyncMode.Bidirectional, baseline, local, baseline);
+        sw.Stop();
+
+        var renames = actions.Where(a => a.Kind == ActionKind.RenameRemote).ToList();
+        Assert.Equal(n, renames.Count);
+        // 配对按 size 一一对应（O(N) 校验，不得在断言里引入二次复杂度）
+        var byOld = renames.ToDictionary(a => a.RelPath, a => a.ToPath!);
+        for (var i = 0; i < n; i++)
+            Assert.Equal($"new/a{i:00000}.txt", byOld[$"old/z{n - 1 - i:00000}.txt"]);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10),
+            $"10 万改名应近线性完成，实际 {sw.Elapsed.TotalSeconds:F1}s");
+    }
 }

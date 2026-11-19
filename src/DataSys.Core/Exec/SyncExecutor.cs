@@ -88,12 +88,21 @@ public static class SyncExecutor
             => progress?.Report(new SyncPassProgress(SyncProgressPhase.Execute, total, done, null,
                 null, null, bytesDone, startedUtc, DateTime.UtcNow));   // LogLine 不带：成功事件已报过，避免双重记账
 
-        // 复制/冲突/重命名动作按原顺序执行；删除动作统一排后（目录删除再排最后、由深到浅）
-        var deletes = actions.Where(a => a.Kind is ActionKind.DeleteLocal or ActionKind.DeleteRemote).ToList();
-        var nonDeletes = actions.Where(a => !deletes.Contains(a)).ToList();
+        // 复制/冲突/重命名动作按原顺序执行；删除动作统一排后（目录删除再排最后、由深到浅）。
+        // 单次线性分流——不得用 List.Contains 逐条筛（O(N×D)，整树删除会卡死）
+        var deletes = new List<ActionItem>();
+        var nonDeletes = new List<ActionItem>(actions.Count);
+        foreach (var action in actions)
+        {
+            if (action.Kind is ActionKind.DeleteLocal or ActionKind.DeleteRemote)
+                deletes.Add(action);
+            else
+                nonDeletes.Add(action);
+        }
 
         foreach (var action in nonDeletes)
         {
+            options.Cancel.ThrowIfCancellationRequested();   // 动作边界检查点：取消后已完成动作保持落位，未开始的不执行
             Report(current: $"[{SideName(action.Kind)}] {action.RelPath}");
             try
             {
@@ -161,6 +170,10 @@ public static class SyncExecutor
                 done++;
                 Report(logLine: log[^1]);
             }
+            catch (OperationCanceledException)
+            {
+                throw;   // 取消不是失败：向上传播给通道收尾，不进失败清单/重试
+            }
             catch (Exception ex)
             {
                 var failed = new FailedAction(action, ex.Message);
@@ -176,6 +189,7 @@ public static class SyncExecutor
                      .OrderBy(a => TargetIsDir(localRoot, remoteRoot, a) ? 1 : 0)
                      .ThenByDescending(a => a.RelPath.Count(c => c == '/')))
         {
+            options.Cancel.ThrowIfCancellationRequested();
             Report(current: $"[{SideName(action.Kind)}] {action.RelPath}");
             try
             {
@@ -186,6 +200,10 @@ public static class SyncExecutor
                 records.Add(new SyncActionRecord(DateTime.UtcNow, "删除", SideName(action.Kind), action.RelPath, 0, true, null, Summary: SideName(action.Kind) == "本地→远程" ? "删除了远程的文件" : "删除了本地的文件"));
                 affected.Add(FullPath(
                     action.Kind == ActionKind.DeleteLocal ? localRoot : remoteRoot, action.RelPath));
+            }
+            catch (OperationCanceledException)
+            {
+                throw;   // 取消不是失败：向上传播给通道收尾，不进失败清单/重试
             }
             catch (Exception ex)
             {

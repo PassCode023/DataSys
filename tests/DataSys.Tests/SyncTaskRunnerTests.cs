@@ -1,4 +1,5 @@
 using DataSys.Core.Config;
+using DataSys.Core.Exec;
 using DataSys.Core.Model;
 using DataSys.Core.Runtime;
 
@@ -166,5 +167,93 @@ public class SyncTaskRunnerTests : IDisposable
         Thread.Sleep(1000);
 
         Assert.False(File.Exists(R("after-stop.txt")));
+    }
+
+    // ---------- v1.5.0 P0-1：停止取消进行中的通道 ----------
+
+    [Fact]
+    public void 停止时进行中的通道被取消_Stop快速返回_不置错误()
+    {
+        // passOverride 模拟一条长通道（120 万级首轮）：阻塞在取消令牌上，直到 Stop 触发取消才返回。
+        // 未取消时该通道会阻塞 30s —— Stop 的 Join(10s) 必然超时，本测试以耗时区分新旧行为。
+        using var runner = new SyncTaskRunner(Config(SyncMode.Bidirectional, _local, _remote), DbPath(),
+            passOverride: options =>
+            {
+                options.Cancel.WaitHandle.WaitOne(30_000);
+                throw new OperationCanceledException(options.Cancel);
+            });
+        runner.Start();
+        Assert.True(WaitUntil(() => runner.Status.State == SyncTaskState.Syncing), "通道应已开始");
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        runner.Stop();
+        sw.Stop();
+
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(8),
+            $"Stop 应取消进行中的通道快速返回，实际耗时 {sw.Elapsed.TotalSeconds:F1}s");
+        Assert.Equal(SyncTaskState.Idle, runner.Status.State);
+        Assert.True(WaitUntil(() => runner.Status.State == SyncTaskState.Idle));
+    }
+
+    [Fact]
+    public void 停止后通道循环线程退出_不再空转()
+    {
+        // PassLoop 原先在 _running=false 后会无限空转（每秒重入锁直到进程退出），每个停止过的任务烧一个核
+        System.Threading.Thread? loopThread = null;
+        var seen = new ManualResetEventSlim(false);
+        using var runner = new SyncTaskRunner(Config(SyncMode.Bidirectional, _local, _remote), DbPath(),
+            passOverride: _ =>
+            {
+                loopThread = Thread.CurrentThread;
+                seen.Set();
+                return new SyncPassResult(0, 0, 0, 0, [], []);
+            });
+        runner.Start();
+        Assert.True(seen.Wait(10_000), "通道应已开始");
+
+        runner.Stop();
+
+        Assert.True(WaitUntil(() => loopThread is not null && !loopThread.IsAlive, timeoutMs: 5000),
+            "停止后通道循环线程应退出，而非空转直到进程退出");
+    }
+
+    // ---------- v1.5.0 P0-3：轮询相位重置 ----------
+
+    [Fact]
+    public void 长通道结束后_下一轮轮询至少空出一个完整间隔()
+    {
+        // 占空比缺陷：轮询计时器周期性置位 _pollDue，通道耗时超过轮询间隔时旗标在通道结束时恒为真
+        // → 下一轮紧贴着开跑 → 120 万级任务 100% 时间在扫描，网络盘持续高负载（v1.5.0 评估 P0-3）
+        var passStarts = new List<DateTime>();
+        var passEnds = new List<DateTime>();
+        var gate = new object();
+        var firstPassDone = new ManualResetEventSlim(false);
+        using var runner = new SyncTaskRunner(
+            Config(SyncMode.Bidirectional, _local, _remote, pollIntervalSec: 1), DbPath(),
+            passOverride: _ =>
+            {
+                lock (gate) passStarts.Add(DateTime.UtcNow);
+                if (passStarts.Count == 1)
+                {
+                    Thread.Sleep(2500);   // 模拟长通道：首轮耗时超过 1s 轮询间隔
+                    lock (gate) passEnds.Add(DateTime.UtcNow);
+                    firstPassDone.Set();
+                }
+                return new SyncPassResult(0, 0, 0, 0, [], []);
+            });
+        runner.Start();
+        Assert.True(firstPassDone.Wait(20_000), "首轮长通道应完成");
+
+        Assert.True(WaitUntil(() => { lock (gate) return passStarts.Count >= 2; }, timeoutMs: 10_000),
+            "轮询最终应触发第二轮");
+
+        DateTime gapStart, nextStart;
+        lock (gate)
+        {
+            gapStart = passEnds[0];
+            nextStart = passStarts[1];
+        }
+        Assert.True(nextStart - gapStart >= TimeSpan.FromMilliseconds(800),
+            $"长通道结束后应至少空出一个轮询间隔（≥0.8s），实际间隔 {(nextStart - gapStart).TotalMilliseconds:F0}ms");
     }
 }

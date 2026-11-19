@@ -199,6 +199,46 @@ public partial class SyncExecutorTests : IDisposable
         Assert.False(Directory.Exists(RemotePath("sub")));
     }
 
+    [Fact]
+    public void 删除动作统一排后_交错输入时复制仍先执行()
+    {
+        // 锁定删除分流的行为语义：分流实现改为 O(N) 时不得改变执行顺序
+        File.WriteAllText(LocalPath("keep.txt"), "k");
+        File.WriteAllText(RemotePath("gone1.txt"), "1");
+        File.WriteAllText(RemotePath("gone2.txt"), "2");
+
+        var result = Execute(
+            new ActionItem(ActionKind.DeleteRemote, "gone1.txt"),
+            new ActionItem(ActionKind.CopyToRemote, "keep.txt", Entry("keep.txt")),
+            new ActionItem(ActionKind.DeleteRemote, "gone2.txt"));
+
+        var logText = string.Join("|", result.LogEntries);
+        Assert.True(
+            logText.IndexOf("复制 本地→远程 keep.txt", StringComparison.Ordinal)
+            < logText.IndexOf("删除 本地→远程 gone1.txt", StringComparison.Ordinal),
+            $"交错输入时复制应先于删除执行，实际日志顺序：{logText}");
+        Assert.Equal(1, result.Copied);
+        Assert.Equal(2, result.Deleted);
+    }
+
+    [Fact]
+    public void 大批量删除动作_线性时间完成()
+    {
+        // 旧实现 nonDeletes = actions.Where(a => !deletes.Contains(a)) 为 O(N×D)：
+        // 5 万条删除 ≈ 25 亿次记录比较，整树删除直接卡死（v1.5.0 评估 P0-2a）
+        var actions = Enumerable.Range(0, 50_000)
+            .Select(i => new ActionItem(ActionKind.DeleteLocal, $"dir{i}/f.txt"))
+            .ToArray();
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var result = Execute(actions);
+        sw.Stop();
+
+        Assert.Equal(50_000, result.Deleted);   // 目标不存在按幂等成功计
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10),
+            $"5 万条删除应线性时间完成，实际 {sw.Elapsed.TotalSeconds:F1}s");
+    }
+
     // ---------- 冲突日志明确化：胜出方/理由/副本去向/两端一致 ----------
 
     [Fact]
