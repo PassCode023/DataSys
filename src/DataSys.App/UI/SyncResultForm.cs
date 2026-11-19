@@ -115,13 +115,18 @@ public sealed class SyncResultForm : Form
                 }
                 foreach (var a in status.Live?.LastActions ?? [])
                 {
+                    // 结果列写明实际效果，而不是含糊的"成功"：同步了=已同步；冲突=已解决两端一致；没成功=失败
+                    var resultText = !a.Success ? "失败"
+                        : a.Kind == "冲突" ? "已解决，两端一致"
+                        : a.Kind == "删除" ? "已删除"
+                        : "已同步";
                     fileRows.Add(
                     [
                         a.TimeUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"),
                         a.RelPath,
-                        $"{a.Kind} {a.Direction}".Trim(),
+                        string.IsNullOrEmpty(a.Summary) ? a.Kind : a.Summary,
                         a.Bytes > 0 ? a.Bytes.ToString("N0") + " B" : "—",
-                        a.Success ? "成功" : "失败",
+                        resultText,
                     ]);
                 }
             }
@@ -156,6 +161,8 @@ public sealed class SyncResultForm : Form
 
     /// <summary>网格访问器（测试断言行数据）。</summary>
     internal DataGridView TaskGrid => _taskGrid;
+
+    internal DataGridView FileGrid => _fileGrid;
 
     internal DataGridView FailGrid => _failGrid;
 

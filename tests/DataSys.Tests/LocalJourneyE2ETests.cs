@@ -362,10 +362,10 @@ public sealed class LocalJourneyE2ETests : IDisposable
             Assert.Empty(popups);
             Assert.Contains("冲突样例.txt", recentLog);
             Assert.Contains("两端各自修改过", recentLog);
-            Assert.Contains("本地胜", recentLog);
+            Assert.Contains("保留本地的版本", recentLog);    // 保留版本列
             Assert.Contains("conflict-", recentLog);
-            Assert.Contains("两端一致", recentLog);
-            Assert.Contains(localContent, File.ReadAllText(Path.Combine(DstRoot, "冲突样例.txt")));   // 胜方落位
+            Assert.Contains("两端已一致", recentLog);
+            Assert.Contains(localContent, File.ReadAllText(Path.Combine(DstRoot, "冲突样例.txt")));   // 保留版本落位
         }
         finally
         {

@@ -97,11 +97,11 @@ public sealed class MainForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         Icon = TrayIcons.WindowIcon();   // 与 exe 图标同源（淡蓝双向箭头）
 
-        // 冲突表列：文件 | 原因 | 胜方 | 旧版副本 | 结果
+        // 冲突表列：文件 | 情况 | 保留版本 | 被替换的旧版 | 当前状态
         _conflictGrid.Columns.Add("file", "文件");
         _conflictGrid.Columns.Add("reason", "原因");
-        _conflictGrid.Columns.Add("winner", "胜方");
-        _conflictGrid.Columns.Add("copy", "旧版副本");
+        _conflictGrid.Columns.Add("winner", "保留版本");
+        _conflictGrid.Columns.Add("copy", "被替换的旧版");
         _conflictGrid.Columns.Add("result", "结果");
         _conflictGrid.Columns["file"]!.FillWeight = 24;
         _conflictGrid.Columns["reason"]!.FillWeight = 14;
@@ -644,9 +644,9 @@ public sealed class MainForm : Form
                 _conflictGrid.Rows.Add(
                     c.RelPath,
                     c.Reason,
-                    $"{c.WinnerSide}胜（{c.WinnerTimeUtc.ToLocalTime():yyyy-MM-dd HH:mm}）",
-                    c.ConflictCopy is null ? "无" : $"{c.LoserSide}→{c.ConflictCopy}",
-                    c.Synced ? "两端一致" : "未完成");
+                    $"保留{c.WinnerSide}的版本（{c.WinnerTimeUtc.ToLocalTime():yyyy-MM-dd HH:mm} 修改）",
+                    c.ConflictCopy is null ? "无旧版" : $"{c.LoserSide}的旧版已另存为 {c.ConflictCopy}",
+                    c.Synced ? "两端已一致" : "还在处理");
             }
         }
         if (conflicts.Count == 0) _boundConflicts = null;

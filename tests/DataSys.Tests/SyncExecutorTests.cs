@@ -267,7 +267,7 @@ public partial class SyncExecutorTests : IDisposable
 
         var line = result.LogEntries.Last();   // 日志里只留一行摘要，详情进冲突表
         Assert.StartsWith("冲突 doc.txt：", line);
-        Assert.Contains("本地胜出", line);
+        Assert.Contains("已保留本地的版本", line);
         Assert.Contains("doc.conflict-", line);
         Assert.Equal("local-new", File.ReadAllText(RemotePath("doc.txt")));   // 胜方内容已落位远程
         Assert.Contains("remote-old", Directory.GetFiles(_remoteRoot, "*", SearchOption.TopDirectoryOnly)
@@ -293,7 +293,7 @@ public partial class SyncExecutorTests : IDisposable
 
         var line = result.LogEntries.Last();
         Assert.StartsWith("冲突 doc.txt：", line);
-        Assert.Contains("远程胜出", line);
+        Assert.Contains("已保留远程的版本", line);
         Assert.Equal("remote-new", File.ReadAllText(LocalPath("doc.txt")));
     }
 }

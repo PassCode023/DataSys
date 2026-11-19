@@ -78,6 +78,13 @@ public class SyncResultFormTests : IDisposable
                 Assert.Contains("locked.txt", failText);
                 Assert.Contains("重试", failText);   // 处理方式可见
 
+                // 最近同步文件表：失败的动作也要出现（动作=直白描述，结果=失败）
+                Assert.True(form.FileGrid.Rows.Count >= 1, "最近同步文件表应有记录");
+                var fileText = string.Join("|", form.FileGrid.Rows[0].Cells.Cast<DataGridViewCell>()
+                    .Select(c => c.FormattedValue?.ToString()));
+                Assert.Contains("复制（本地→远程，未完成）", fileText);   // 动作列写明尝试与结果
+                Assert.Contains("失败", fileText);
+
                 form.CaptureScreenshot(@"D:\CodingProject\DataSys\verify\screenshots\result-form.png");
             }
         });
