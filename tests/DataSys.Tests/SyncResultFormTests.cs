@@ -67,11 +67,12 @@ public class SyncResultFormTests : IDisposable
                 form.Show(owner);
 
                 Assert.True(WaitUntil(() => form.FailGrid.Rows.Count >= 1, "失败明细应出现被占用文件"));
-                Assert.True(WaitUntil(() => (form.TaskGrid.Rows[0].Cells["failed"].FormattedValue as string) == "1",
-                    "任务结果网格应计失败 1"));
+                Assert.True(WaitUntil(() =>
+                    int.TryParse(form.TaskGrid.Rows[0].Cells["failed"].FormattedValue?.ToString(), out var n) && n >= 1,
+                    "任务结果网格累计失败应 ≥1"));   // 重试轮会继续累加，只断言下限
 
-                // 状态列不再自相矛盾：失败清单存在时状态为空闲/同步中皆可，但失败计数必须为 1
-                Assert.Contains("1", (string)form.TaskGrid.Rows[0].Cells["failed"].FormattedValue);
+                var failedCount = int.Parse(form.TaskGrid.Rows[0].Cells["failed"].FormattedValue!.ToString()!);
+                Assert.True(failedCount >= 1, "累计失败计数应 ≥1");
                 var failText = string.Join("|", form.FailGrid.Rows[0].Cells.Cast<DataGridViewCell>()
                     .Select(c => c.FormattedValue?.ToString()));
                 Assert.Contains("locked.txt", failText);

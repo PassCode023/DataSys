@@ -30,6 +30,12 @@ public sealed record SyncActionRecord(
     bool Success,
     string? Detail);    // 补充信息：冲突副本名 / 失败原因 / 重命名去向
 
+/// <summary>本次运行以来的累计统计（跨轮累积，不被空轮询清零）。</summary>
+public sealed record CumulativeStats(long Copied, long Deleted, long Renamed, long Conflicts, long Failed)
+{
+    public static CumulativeStats Empty { get; } = new(0, 0, 0, 0, 0);
+}
+
 /// <summary>一条冲突裁决的结构化结果（供 UI 冲突表展示）。</summary>
 public sealed record ConflictResult(
     string RelPath,

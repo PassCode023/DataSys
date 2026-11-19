@@ -63,6 +63,8 @@ public sealed class SyncTaskRunner : IDisposable
     private readonly List<string> _liveLog = [];
     private readonly List<Exec.FailedAction> _liveFailures = [];
     private string _nextRetryHint = "";
+    private readonly List<SyncActionRecord> _actionHistory = [];   // 文件动作历史（新在前，上限 300）
+    private Exec.CumulativeStats _totals = Exec.CumulativeStats.Empty;
     private string[] _affectedFiles = [];   // 上一轮成功写入/删除的对端路径：其 watcher 事件按回声忽略（Interlocked 原子替换）
 
     /// <summary>状态快照（组合实时进度）。状态与阶段在同一锁内发布/读取，UI 永远拿到一致的 (状态, 阶段) 组合，
@@ -354,7 +356,8 @@ public sealed class SyncTaskRunner : IDisposable
                 owner._live = new LiveProgress(Exec.SyncProgressPhase.Execute,
                     e.Total, e.Done, e.Current, owner._liveLog.ToArray(), owner._liveFailures.ToArray(),
                     owner._nextRetryHint, Math.Max(0, e.BytesDone), e.PassStartedUtc, e.PassEndedUtc,
-                    LastConflicts: owner._live.LastConflicts);
+                    LastConflicts: owner._live.LastConflicts,
+                    Totals: owner._totals);
             }
         }
     }
@@ -367,6 +370,21 @@ public sealed class SyncTaskRunner : IDisposable
     {
         lock (_liveGate)
         {
+            // 累计统计与文件动作历史跨轮累积——空轮询/下一轮不得抹掉上一轮结果（用户实测：明细刚出就被清空）
+            _totals = _totals with
+            {
+                Copied = _totals.Copied + result.Copied,
+                Deleted = _totals.Deleted + result.Deleted,
+                Renamed = _totals.Renamed + result.Renamed,
+                Conflicts = _totals.Conflicts + result.ConflictDetails.Count,
+                Failed = _totals.Failed + result.Failures.Count,
+            };
+            if (result.Actions is { Count: > 0 })
+                _actionHistory.InsertRange(0, result.Actions);   // 最新在前
+            if (_actionHistory.Count > 300)
+                _actionHistory.RemoveRange(300, _actionHistory.Count - 300);
+            var historySnapshot = _actionHistory.ToArray();
+
             _live = new LiveProgress(Exec.SyncProgressPhase.Idle,
                 _live.Total, _live.Done, null, _liveLog.ToArray(), _liveFailures.ToArray(), _nextRetryHint,
                 _live.BytesDone, _live.PassStartedUtc, DateTime.UtcNow,
@@ -374,7 +392,8 @@ public sealed class SyncTaskRunner : IDisposable
                 LastScanItems: result.ScannedEntries >= 0 ? result.ScannedEntries : _live.LastScanItems,
                 LastConflicts: result.ConflictDetails,
                 LastLog: result.LogEntries.ToArray(),
-                LastActions: result.Actions);
+                LastActions: historySnapshot,
+                Totals: _totals);
             _status = new SyncTaskStatus(endState,
                 summary?.CompletedAtUtc ?? _status.LastPassAtUtc,
                 summary ?? _status.LastSummary,

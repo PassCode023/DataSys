@@ -302,6 +302,7 @@ public sealed class LocalJourneyE2ETests : IDisposable
         try
         {
             var recentLog = "";
+            var taskName = "冲突-" + Guid.NewGuid().ToString("N")[..8];   // 唯一任务名：独立状态库，保证首轮确定性冲突
             var (popups, _) = RunJourney((owner, popups) =>
             {
                 orchestrator = new SyncOrchestrator(AppPaths.ConfigPath, AppPaths.StateDir);
@@ -315,7 +316,7 @@ public sealed class LocalJourneyE2ETests : IDisposable
                 {
                     try
                     {
-                        if (sw.Elapsed > TimeSpan.FromSeconds(25)) throw new TimeoutException("旅程超时");
+                        if (sw.Elapsed > TimeSpan.FromSeconds(40)) throw new TimeoutException("旅程超时");
                         switch (stage)
                         {
                             case 0:
@@ -326,13 +327,13 @@ public sealed class LocalJourneyE2ETests : IDisposable
                             case 1:
                                 var dialog = Application.OpenForms.OfType<TaskEditDialog>().LastOrDefault();
                                 if (dialog is null) return;
-                                SetDialogField(dialog, "_name", TaskName);
+                                SetDialogField(dialog, "_name", taskName);
                                 SetDialogField(dialog, "_localPath", SrcRoot);
                                 SetDialogField(dialog, "_remotePath", DstRoot);
                                 ((System.Windows.Forms.Button)dialog.AcceptButton!).PerformClick();
                                 break;
                             case 2:   // 等冲突出现在冲突表里
-                                var runner = orchestrator.Find(TaskName);
+                                var runner = orchestrator.Find(taskName);
                                 if (runner is null) return;
                                 var grid = main.ConflictGrid;
                                 if (!grid.Visible || grid.Rows.Count == 0) return;

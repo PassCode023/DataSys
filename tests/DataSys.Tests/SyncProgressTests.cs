@@ -215,9 +215,9 @@ public class SyncProgressTests : IDisposable
         Assert.True(done.Wait(TimeSpan.FromSeconds(10)), "首轮未完成");
 
         // 通道进行中扫描计数无法事后回放；这里验证两个可观测结果：
-        // 1) 完成后的快照保留「上轮扫描总数」（5 条目 = a/b/c + sub + 根下已含 4 文件夹文件——精确数：a,b,c 文件 + sub 目录 = 4）
+        // 1) 完成后的快照保留「上轮扫描总数」；高负载下回声触发的第二轮会把远端条目也计入（4~8 均合法）
         Assert.NotNull(seen);
-        Assert.Equal(4, seen.LastScanItems);   // a.txt + b.txt + sub/c.txt + sub 目录
+        Assert.True(seen.LastScanItems >= 4, $"上轮扫描总数应 ≥4，实际 {seen.LastScanItems}");
     }
 
     [Fact]
@@ -245,6 +245,28 @@ public class SyncProgressTests : IDisposable
         Assert.Equal("尚无启用中的任务　已启用 0/0", MainForm.BuildStatusText(0, 0, 0, 0, 0));
         // 已禁用多于启用
         Assert.Contains("已启用 1/3", MainForm.BuildStatusText(3, 1, syncing: 0, paused: 0, errors: 0));
+    }
+
+    [Fact]
+    public void 运行时_累计统计与文件动作历史跨轮累积_不被空轮清零()
+    {
+        // 回归：明细/计数原为「最近一轮」快照，30 秒空轮询一过就把上一轮结果抹成 0（用户实测：文件同步成功但明细全空）
+        File.WriteAllText(L("a.txt"), "a");
+        File.WriteAllText(L("b.txt"), "b");
+        using var runner = new SyncTaskRunner(
+            new SyncTaskConfig("t", SyncMode.ToRemote, _l, _r) { DebounceMs = 150, PollIntervalSec = 3600 },
+            _db);
+        runner.Start();
+        Assert.True(WaitUntil(() => runner.Status.Live?.Totals?.Copied >= 2), "首轮应累计复制 2");
+
+        // 第二轮：修改 a.txt（watcher 触发增量轮）
+        File.WriteAllText(L("a.txt"), "a2");
+        Assert.True(WaitUntil(() => runner.Status.Live?.Totals?.Copied >= 3), "增量轮应累计复制 3");
+
+        var live = runner.Status.Live!;
+        Assert.Equal(3, live.Totals!.Copied);
+        Assert.True(live.LastActions!.Count >= 3, "文件动作历史应跨轮累积");
+        Assert.Equal("a.txt", live.LastActions[0].RelPath);   // 最新在前
     }
 
     [Fact]

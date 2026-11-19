@@ -31,8 +31,8 @@ public sealed class SyncResultForm : Form
         InitGrid(_taskGrid, new[]
         {
             ("task", "任务", 110), ("state", "状态", 90), ("last", "最近同步", 130),
-            ("copied", "复制", 50), ("deleted", "删除", 50), ("renamed", "改名", 50),
-            ("conflicts", "冲突", 50), ("failed", "失败", 50),
+            ("copied", "累计复制", 60), ("deleted", "累计删除", 60), ("renamed", "累计改名", 60),
+            ("conflicts", "累计冲突", 60), ("failed", "累计失败", 60),
         });
         InitGrid(_fileGrid, new[]
         {
@@ -90,16 +90,17 @@ public sealed class SyncResultForm : Form
             {
                 var status = runner.Status;
                 var s = status.LastSummary;
+                var totals = status.Live?.Totals;
                 taskRows.Add(
                 [
                     runner.Name,
                     StateText(status.State),
                     status.LastPassAtUtc is null ? "—" : status.LastPassAtUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"),
-                    (s?.Copied ?? 0).ToString(),
-                    (s?.Deleted ?? 0).ToString(),
-                    (s?.Renamed ?? 0).ToString(),
-                    (s?.Conflicts ?? 0).ToString(),
-                    (s?.Failed ?? 0).ToString(),
+                    (totals?.Copied ?? 0).ToString(),
+                    (totals?.Deleted ?? 0).ToString(),
+                    (totals?.Renamed ?? 0).ToString(),
+                    (totals?.Conflicts ?? 0).ToString(),
+                    (totals?.Failed ?? 0).ToString(),
                 ]);
                 var hint = status.Live?.NextRetryHint;
                 foreach (var f in status.Live?.Failures ?? [])
