@@ -230,6 +230,33 @@ public class SyncProgressTests : IDisposable
     }
 
     [Fact]
+    public void 运行时_冲突后的空轮不得清空冲突表()
+    {
+        // 回归：冲突发生后的例行空轮（无任何动作）曾把冲突表清空（用户实测：执行完就消失）
+        File.WriteAllText(L("c.txt"), "local-version");
+        File.WriteAllText(R("c.txt"), "remote-version");
+        File.SetLastWriteTimeUtc(L("c.txt"), DateTime.UtcNow);            // 本地更新 → 本地胜出
+        File.SetLastWriteTimeUtc(R("c.txt"), DateTime.UtcNow.AddHours(-2));
+        using var runner = new SyncTaskRunner(
+            new SyncTaskConfig("t", SyncMode.Bidirectional, _l, _r) { DebounceMs = 150, PollIntervalSec = 3600 },
+            _db);
+        runner.Start();
+
+        // 首轮：冲突发生（两端各自新建同名不同内容）
+        Assert.True(WaitUntil(() => runner.Status.Live?.LastConflicts?.Count >= 1), "首轮应记录冲突");
+        var first = runner.Status.Live!.LastConflicts![0];
+        Assert.Equal("c.txt", first.RelPath);
+        Assert.Equal("本地", first.WinnerSide);
+
+        // 随后的空轮（无任何变化）不得清空冲突表
+        Thread.Sleep(1500);   // 覆盖 debounce + 回声触发至少一轮
+        var live = runner.Status.Live!;
+        Assert.True(live.LastConflicts is { Count: >= 1 }, "空轮不得清空冲突表");
+        Assert.Equal("c.txt", live.LastConflicts![0].RelPath);
+        Assert.Equal("本地", live.LastConflicts![0].WinnerSide);
+    }
+
+    [Fact]
     public void 底部状态栏_空闲不得说成运行中_各状态分段计数()
     {
         // 全部空闲：措辞与状态列完全一致（等待文件变化），绝不出现"运行中"

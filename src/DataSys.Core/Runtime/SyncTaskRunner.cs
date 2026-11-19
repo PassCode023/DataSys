@@ -384,13 +384,17 @@ public sealed class SyncTaskRunner : IDisposable
             if (_actionHistory.Count > 300)
                 _actionHistory.RemoveRange(300, _actionHistory.Count - 300);
             var historySnapshot = _actionHistory.ToArray();
+            // 冲突表保留「最近一次有冲突的明细」：空轮询/无冲突轮不得清空上一轮的冲突展示（用户实测：执行完就消失）
+            var conflictsToShow = result.ConflictDetails is { Count: > 0 }
+                ? result.ConflictDetails
+                : _live.LastConflicts;
 
             _live = new LiveProgress(Exec.SyncProgressPhase.Idle,
                 _live.Total, _live.Done, null, _liveLog.ToArray(), _liveFailures.ToArray(), _nextRetryHint,
                 _live.BytesDone, _live.PassStartedUtc, DateTime.UtcNow,
                 ScannedItems: -1,
                 LastScanItems: result.ScannedEntries >= 0 ? result.ScannedEntries : _live.LastScanItems,
-                LastConflicts: result.ConflictDetails,
+                LastConflicts: conflictsToShow,
                 LastLog: result.LogEntries.ToArray(),
                 LastActions: historySnapshot,
                 Totals: _totals);
