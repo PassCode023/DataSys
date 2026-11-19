@@ -357,7 +357,9 @@ public sealed class SyncTaskRunner : IDisposable
                     e.Total, e.Done, e.Current, owner._liveLog.ToArray(), owner._liveFailures.ToArray(),
                     owner._nextRetryHint, Math.Max(0, e.BytesDone), e.PassStartedUtc, e.PassEndedUtc,
                     LastConflicts: owner._live.LastConflicts,
-                    Totals: owner._totals);
+                    Totals: owner._totals,
+                    BytesUp: owner._live.BytesUp,
+                    BytesDown: owner._live.BytesDown);
             }
         }
     }
@@ -397,7 +399,9 @@ public sealed class SyncTaskRunner : IDisposable
                 LastConflicts: conflictsToShow,
                 LastLog: result.LogEntries.ToArray(),
                 LastActions: historySnapshot,
-                Totals: _totals);
+                Totals: _totals,
+                BytesUp: result.UpBytes,
+                BytesDown: result.DownBytes);
             _status = new SyncTaskStatus(endState,
                 summary?.CompletedAtUtc ?? _status.LastPassAtUtc,
                 summary ?? _status.LastSummary,

@@ -228,6 +228,7 @@ public partial class SyncExecutorTests : IDisposable
         Assert.Equal(5, a.Bytes);
         Assert.True(a.Success);
         Assert.Null(a.Detail);
+        Assert.Equal("复制到远程", a.Summary);   // 用户可读描述
     }
 
     [Fact]

@@ -19,7 +19,9 @@ public sealed record LiveProgress(
     IReadOnlyList<Exec.ConflictResult>? LastConflicts = null,
     IReadOnlyList<string>? LastLog = null,
     IReadOnlyList<Exec.SyncActionRecord>? LastActions = null,
-    Exec.CumulativeStats? Totals = null)
+    Exec.CumulativeStats? Totals = null,
+    long BytesUp = 0,
+    long BytesDown = 0)
 {
     public static LiveProgress Empty { get; } = new(SyncProgressPhase.Idle, 0, 0, null, [], []);
 }

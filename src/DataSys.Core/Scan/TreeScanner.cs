@@ -10,7 +10,8 @@ namespace DataSys.Core.Scan;
 /// </summary>
 public static class TreeScanner
 {
-    public static Dictionary<string, FileEntry> Scan(string root, ExcludeMatcher filter, Action<int>? onScanned = null)
+    public static Dictionary<string, FileEntry> Scan(string root, ExcludeMatcher filter,
+        Action<int>? onScanned = null, Action<string>? onDirectory = null)
     {
         if (!Directory.Exists(root))
             throw new DirectoryNotFoundException($"目录不存在或暂不可达：{root}");
@@ -24,6 +25,7 @@ public static class TreeScanner
         while (stack.Count > 0)
         {
             var dir = stack.Pop();
+            onDirectory?.Invoke(dir);
             foreach (var full in Directory.EnumerateFileSystemEntries(dir))
             {
                 var rel = Path.GetRelativePath(root, full).Replace('\\', '/');

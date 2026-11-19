@@ -83,6 +83,8 @@ public sealed class MainForm : Form
         Visible = false,
     };
     private IReadOnlyList<ConflictResult>? _boundConflicts;
+    private long _prevBytesUp, _prevBytesDown, _prevDone;   // 计算每秒速率用
+    private DateTime _prevSpeedTick = DateTime.MinValue;
     private readonly HashSet<string> _checkedNames;   // 勾选的任务（跨启动记忆，详情面板跟随）
     private bool _firstRestore = true;
 
@@ -574,7 +576,8 @@ public sealed class MainForm : Form
             // 状态列已显示「同步中」，头部只呈现进度本身，不重复状态词
             var rest = Math.Max(0, live.Total - live.Done);
             var speed = BuildSpeedText(live);
-            _detailHeader.Text = $"已完成 {live.Done}/{live.Total}（剩余 {rest}）{speed}{RemainingEtaText(live)}";
+            var dirSpeed = BuildDirectionSpeedText(live);
+            _detailHeader.Text = $"已完成 {live.Done}/{live.Total}（剩余 {rest}）{speed}{dirSpeed}{RemainingEtaText(live)}";
             _detailCurrent.Text = live.CurrentItem is null ? "" : $"正在处理：{live.CurrentItem}";
             _detailBar.Visible = true;
             _detailBar.Maximum = live.Total;
@@ -585,7 +588,7 @@ public sealed class MainForm : Form
             var head = live.Phase switch
             {
                 SyncProgressPhase.Scan => $"扫描中：已扫描 {Math.Max(0, live.ScannedItems):N0} 项",
-                SyncProgressPhase.Diff => "比对差异中…",
+                SyncProgressPhase.Diff => $"比对校验中：已校验 {Math.Max(0, live.ScannedItems):N0} 个文件",
                 _ => "执行变更中…",
             };
             if (live.Phase == SyncProgressPhase.Scan)
@@ -594,9 +597,13 @@ public sealed class MainForm : Form
                 if (rate is not null) head += $"（{rate.Value:N0} 项/秒）";
                 var eta = EstimateScanRemainingSeconds(live);
                 if (eta is not null) head += $"，预计剩余{EtaSecondsToText(eta.Value)}";
+                if (!string.IsNullOrEmpty(live.CurrentItem))
+                    _detailCurrent.Text = $"正在扫描：{Tail(live.CurrentItem, 60)}";
             }
+            if (live.Phase == SyncProgressPhase.Diff && !string.IsNullOrEmpty(live.CurrentItem))
+                _detailCurrent.Text = $"正在校验：{Tail(live.CurrentItem, 60)}";
             _detailHeader.Text = head;
-            _detailCurrent.Text = "";
+            if (live.Phase != SyncProgressPhase.Scan) _detailCurrent.Text = live.Phase == SyncProgressPhase.Diff ? _detailCurrent.Text : "";
             _detailBar.Visible = false;
         }
         else if (live.Total > 0)
@@ -685,6 +692,34 @@ public sealed class MainForm : Form
     /// <summary>暂停状态下点「立即同步」的提示措辞（锁定用）。</summary>
     public static string PausedSyncHint(string taskName)
         => $"任务「{taskName}」已暂停，请先点「恢复」后再立即同步。";
+
+    /// <summary>同步中的上下行速率（基于相邻两次刷新的字节差值）。首帧数据不足时不显示。</summary>
+    private string BuildDirectionSpeedText(LiveProgress live)
+    {
+        var now = DateTime.UtcNow;
+        var dt = (now - _prevSpeedTick).TotalSeconds;
+        var up = live.BytesUp - _prevBytesUp;
+        var down = live.BytesDown - _prevBytesDown;
+        _prevBytesUp = live.BytesUp;
+        _prevBytesDown = live.BytesDown;
+        _prevSpeedTick = now;
+        if (dt < 0.5) return "";
+
+        string rate(long bytes) => bytes switch
+        {
+            >= 1024 * 1024 => $"{bytes / 1024.0 / 1024 / dt:0.0} MB/s",
+            >= 1024 => $"{bytes / 1024.0 / dt:0} KB/s",
+            > 0 => $"{bytes / dt:0} B/s",
+            _ => "—",
+        };
+        var upText = rate(up);
+        var downText = rate(down);
+        if (up == 0 && down == 0) return "";
+        return $"速度：上行 {upText} · 下行 {downText}";
+    }
+
+    private static string Tail(string text, int maxLength)
+        => text.Length <= maxLength ? text : "…" + text[^maxLength..];
 
     /// <summary>把剩余秒数转成人类可读文案（不到 1 秒 / N 秒 / N 分钟）。</summary>
     public static string EtaSecondsToText(double seconds)

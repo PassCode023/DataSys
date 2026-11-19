@@ -18,6 +18,12 @@ public sealed record SyncPassOptions
 
     /// <summary>进度事件接收器（扫描/比对/执行逐动作上报）。null = 不上报。</summary>
     public IProgress<Exec.SyncPassProgress>? Progress { get; init; }
+
+    /// <summary>同步限速（字节/秒）。null 或 ≤0 = 不限速。</summary>
+    public long? SpeedLimitBytesPerSecond { get; init; }
+
+    /// <summary>限速器实例（Execute 内部创建，跨文件共享配额）。</summary>
+    public Exec.BandwidthPacer? Pacer { get; init; }
 }
 
 /// <summary>
@@ -34,30 +40,37 @@ public static class SyncPass
         options ??= new SyncPassOptions();
         var progress = options.Progress;
 
-        // 扫描计数：每 500 条目上报一次进度（避免大树上事件风暴），结束时补报最终值
+        // 扫描计数：每 500 条目上报一次进度（含正在扫描的目录），结束时补报最终值
         var scanned = 0;
+        var currentDir = localRoot;
 
-        progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: 0));
-        var local = TreeScanner.Scan(localRoot, filter, _ =>
+        void OnEntry(int _)
         {
             scanned++;
             if (scanned % 500 == 0)
-                progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: scanned));
-        });
-        var remote = TreeScanner.Scan(remoteRoot, filter, _ =>
-        {
-            scanned++;
-            if (scanned % 500 == 0)
-                progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: scanned));
-        });
+                progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan,
+                    ScannedItems: scanned, Current: currentDir));
+        }
+        void OnDirectory(string dir) => currentDir = dir;
+
+        progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: 0, Current: currentDir));
+        var local = TreeScanner.Scan(localRoot, filter, OnEntry, OnDirectory);
+        var remote = TreeScanner.Scan(remoteRoot, filter, OnEntry, OnDirectory);
         scanned = local.Count + remote.Count;
-        progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: scanned));
+        progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: scanned, Current: currentDir));
         var baseline = store.LoadBaseline();
 
         progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff));
 
-        // 按需哈希：size 相同而 mtime 变了 → 哈希裁决内容是否真变；假变更写回原时间戳自愈
-        ResolveHashes(baseline, local, remote, localRoot, remoteRoot);
+        // 按需哈希：size 相同而 mtime 变了 → 哈希裁决内容是否真变（大目录下此阶段耗时最长，逐文件上报进度）
+        var hashed = 0;
+        void OnHashed(string path)
+        {
+            hashed++;
+            progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff,
+                ScannedItems: hashed, Current: path));
+        }
+        ResolveHashes(baseline, local, remote, localRoot, remoteRoot, OnHashed);
 
         // 先清理基线遗留，再比对：单向模式下目标端被删的条目当轮移除，
         // 比对时源端即为「新建」，同轮完成复活（真镜像），无需等下一轮。
@@ -75,14 +88,14 @@ public static class SyncPass
     /// </summary>
     private static void ResolveHashes(Dictionary<string, FileEntry> baseline,
         Dictionary<string, FileEntry> local, Dictionary<string, FileEntry> remote,
-        string localRoot, string remoteRoot)
+        string localRoot, string remoteRoot, Action<string>? onHashed)
     {
-        ResolveSide(baseline, local, localRoot);
-        ResolveSide(baseline, remote, remoteRoot);
+        ResolveSide(baseline, local, localRoot, onHashed);
+        ResolveSide(baseline, remote, remoteRoot, onHashed);
     }
 
     private static void ResolveSide(Dictionary<string, FileEntry> baseline,
-        Dictionary<string, FileEntry> side, string sideRoot)
+        Dictionary<string, FileEntry> side, string sideRoot, Action<string>? onHashed)
     {
         foreach (var (path, entry) in side.ToList())
         {
@@ -93,6 +106,7 @@ public static class SyncPass
             if (entry.Size != b.Size || Math.Abs((entry.MtimeUtc - b.MtimeUtc).Ticks) <= MtimeTolerance.Ticks)
                 continue;   // 尺寸不同必为真变更；时间戳容差内本来就不算变更
 
+            onHashed?.Invoke(path);
             var hash = FileHasher.HashFile(Path.Combine(sideRoot, path.Replace('/', Path.DirectorySeparatorChar)));
             if (hash is null)
                 continue;   // 读不了（被占用等）→ 退回元数据口径

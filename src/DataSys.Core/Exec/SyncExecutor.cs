@@ -18,7 +18,9 @@ public sealed record SyncPassResult(
     IReadOnlyList<string>? AffectedFiles = null,
     int ScannedEntries = -1,
     IReadOnlyList<ConflictResult> ConflictDetails = null!,
-    IReadOnlyList<SyncActionRecord> Actions = null!);
+    IReadOnlyList<SyncActionRecord> Actions = null!,
+    long UpBytes = 0,
+    long DownBytes = 0);
 
 /// <summary>一条文件级同步动作记录（供 UI「最近同步文件」表展示）。</summary>
 public sealed record SyncActionRecord(
@@ -69,6 +71,10 @@ public static class SyncExecutor
         var log = new List<string>();
         var affected = new List<string>();   // 本轮成功写入/删除的对端路径（回声抑制用）
         var progress = options.Progress;
+        BandwidthPacer? pacer = options.SpeedLimitBytesPerSecond is > 0
+            ? new BandwidthPacer(options.SpeedLimitBytesPerSecond.Value)
+            : null;
+        long upBytes = 0, downBytes = 0;
         var total = actions.Count;
         var done = 0;
         long bytesDone = 0;
@@ -94,30 +100,32 @@ public static class SyncExecutor
                 switch (action.Kind)
                 {
                     case ActionKind.CopyToRemote:
-                        Copy(localRoot, remoteRoot, action, store, log, options);
+                        Copy(localRoot, remoteRoot, action, store, log, options, pacer);
                         if (!action.Source!.IsDir)
                         {
                             copied++;   // 目录创建不计入复制数
                             var len = new FileInfo(FullPath(localRoot, action.RelPath)).Length;
                             bytesDone += len;
+                            upBytes += len;
                             records.Add(new SyncActionRecord(DateTime.UtcNow, "复制", "本地→远程", action.RelPath, len, true, null, Summary: "复制到远程"));
                         }
                         affected.Add(FullPath(remoteRoot, action.RelPath));
                         break;
                     case ActionKind.CopyToLocal:
-                        Copy(remoteRoot, localRoot, action, store, log, options);
+                        Copy(remoteRoot, localRoot, action, store, log, options, pacer);
                         if (!action.Source!.IsDir)
                         {
                             copied++;
                             var len = new FileInfo(FullPath(remoteRoot, action.RelPath)).Length;
                             bytesDone += len;
+                            downBytes += len;
                             records.Add(new SyncActionRecord(DateTime.UtcNow, "复制", "远程→本地", action.RelPath, len, true, null, Summary: "复制到本地"));
                         }
                         affected.Add(FullPath(localRoot, action.RelPath));
                         break;
                     case ActionKind.ConflictLocalWins:
                         {
-                            var c = ResolveConflict(localRoot, remoteRoot, "本地", "远程", action, store, log, options);
+                            var c = ResolveConflict(localRoot, remoteRoot, "本地", "远程", action, store, log, options, pacer);
                             conflictResults.Add(c);
                             records.Add(new SyncActionRecord(DateTime.UtcNow, "冲突", "本地→远程", c.RelPath, 0, true, c.ConflictCopy, Summary: "解决冲突：采用了本地的版本"));
                             if (c.ConflictCopy is not null)
@@ -126,7 +134,7 @@ public static class SyncExecutor
                         }
                     case ActionKind.ConflictRemoteWins:
                         {
-                            var c = ResolveConflict(remoteRoot, localRoot, "远程", "本地", action, store, log, options);
+                            var c = ResolveConflict(remoteRoot, localRoot, "远程", "本地", action, store, log, options, pacer);
                             conflictResults.Add(c);
                             records.Add(new SyncActionRecord(DateTime.UtcNow, "冲突", "远程→本地", c.RelPath, 0, true, c.ConflictCopy, Summary: "解决冲突：采用了远程的版本"));
                             if (c.ConflictCopy is not null)
@@ -195,6 +203,8 @@ public static class SyncExecutor
             ScannedEntries = -1,
             ConflictDetails = conflictResults,
             Actions = records,
+            UpBytes = upBytes,
+            DownBytes = downBytes,
         };
     }
 
@@ -233,7 +243,7 @@ public static class SyncExecutor
     // ---------- 复制 ----------
 
     private static void Copy(string srcRoot, string dstRoot, ActionItem action, IStateStore store,
-        List<string> log, SyncPassOptions options)
+        List<string> log, SyncPassOptions options, BandwidthPacer? pacer)
     {
         var rel = action.RelPath;
         var src = FullPath(srcRoot, rel);
@@ -269,6 +279,7 @@ public static class SyncExecutor
                 {
                     sha.TransformBlock(buffer, 0, read, buffer, 0);
                     outStream.Write(buffer, 0, read);
+                    pacer?.WaitPermitted(read);   // 限速：按配额休眠补齐
                 }
                 sha.TransformFinalBlock([], 0, 0);
                 sourceHash = Convert.ToHexString(sha.Hash!).ToLowerInvariant();
@@ -303,7 +314,7 @@ public static class SyncExecutor
     /// 日志只留一行摘要，结构化详情进 ConflictResult（UI 冲突表展示）。
     /// </summary>
     private static ConflictResult ResolveConflict(string winnerRoot, string loserRoot, string winnerSide, string loserSide,
-        ActionItem action, IStateStore store, List<string> log, SyncPassOptions options)
+        ActionItem action, IStateStore store, List<string> log, SyncPassOptions options, BandwidthPacer? pacer)
     {
         var rel = action.RelPath;
         var loserPath = FullPath(loserRoot, rel);
@@ -328,7 +339,7 @@ public static class SyncExecutor
         var copyAction = action.Kind == ActionKind.ConflictLocalWins
             ? action with { Kind = ActionKind.CopyToRemote }
             : action with { Kind = ActionKind.CopyToLocal };
-        Copy(winnerRoot, loserRoot, copyAction, store, log, options);
+        Copy(winnerRoot, loserRoot, copyAction, store, log, options, pacer);
 
         // 日志只留一行摘要；表格化详情由 UI 冲突表呈现
         log.Add(conflictName is null

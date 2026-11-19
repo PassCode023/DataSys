@@ -68,11 +68,8 @@ public class SyncResultFormTests : IDisposable
 
                 Assert.True(WaitUntil(() => form.FailGrid.Rows.Count >= 1, "失败明细应出现被占用文件"));
                 Assert.True(WaitUntil(() =>
-                    int.TryParse(form.TaskGrid.Rows[0].Cells["failed"].FormattedValue?.ToString(), out var n) && n >= 1,
-                    "任务结果网格累计失败应 ≥1"));   // 重试轮会继续累加，只断言下限
-
-                var failedCount = int.Parse(form.TaskGrid.Rows[0].Cells["failed"].FormattedValue!.ToString()!);
-                Assert.True(failedCount >= 1, "累计失败计数应 ≥1");
+                    long.TryParse(form.TaskGrid.Rows[0].Cells["failed"].FormattedValue?.ToString(), out var n) && n >= 1,
+                    "任务结果网格累计失败应 ≥1"));   // 累计计数（long 字段，重试轮会继续累加，只断言下限）
                 var failText = string.Join("|", form.FailGrid.Rows[0].Cells.Cast<DataGridViewCell>()
                     .Select(c => c.FormattedValue?.ToString()));
                 Assert.Contains("locked.txt", failText);

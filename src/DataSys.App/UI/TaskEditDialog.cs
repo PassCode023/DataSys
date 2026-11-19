@@ -23,6 +23,10 @@ public sealed class TaskEditDialog : Form
     {
         Minimum = 1, Maximum = 3600, Value = 30, Dock = DockStyle.Fill,
     };
+    private readonly NumericUpDown _speedLimit = new()
+    {
+        Minimum = 0, Maximum = 1_048_576, Value = 0, Dock = DockStyle.Fill,
+    };
     private readonly NumericUpDown _histVersions = new()
     {
         Minimum = 1, Maximum = 1000, Value = 10, Dock = DockStyle.Fill,
@@ -83,6 +87,7 @@ public sealed class TaskEditDialog : Form
         AddRow(grid, "", _enabled);
         AddRow(grid, "变动防抖（毫秒）：", _debounce);
         AddRow(grid, "轮询对账（秒）：", _poll);
+        AddRow(grid, "限速（KB/秒，0=不限速）：", _speedLimit);
 
         // 高级组
         var advGrid = new TableLayoutPanel
@@ -297,6 +302,7 @@ public sealed class TaskEditDialog : Form
         _enabled.Checked = Config.Enabled;
         _debounce.Value = Config.DebounceMs;
         _poll.Value = Config.PollIntervalSec;
+        _speedLimit.Value = Config.SpeedLimitKBps;
         _verifyAfterCopy.Checked = Config.VerifyAfterCopy;
         _enableHistory.Checked = Config.EnableHistory;
         _histVersions.Value = Config.HistoryMaxVersions;
@@ -335,6 +341,7 @@ public sealed class TaskEditDialog : Form
             Enabled = _enabled.Checked,
             DebounceMs = (int)_debounce.Value,
             PollIntervalSec = (int)_poll.Value,
+            SpeedLimitKBps = (long)_speedLimit.Value,
             VerifyAfterCopy = _verifyAfterCopy.Checked,
             EnableHistory = _enableHistory.Checked,
             HistoryMaxVersions = (int)_histVersions.Value,
