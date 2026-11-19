@@ -429,6 +429,9 @@ public sealed class MainForm : Form
     /// <summary>冲突表网格（测试访问行数据与可见性）。</summary>
     internal DataGridView ConflictGrid => _conflictGrid;
 
+    /// <summary>详情面板头部文本（测试断言占位符/摘要切换）。</summary>
+    internal string DetailHeaderText => _detailHeader.Text;
+
     /// <summary>整窗截图留档（交付前自检；离屏窗体同样有效）。</summary>
     internal void CaptureScreenshot(string path)
     {

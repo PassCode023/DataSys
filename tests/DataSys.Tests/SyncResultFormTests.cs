@@ -87,6 +87,37 @@ public class SyncResultFormTests : IDisposable
         });
     }
 
+    [Fact]
+    public void 界面自检_勾选恢复与上轮同步摘要展示()
+    {
+        LayoutGateTests.StaRun(() =>
+        {
+            // 生产语义：tasks.json 与 ui-state 先于窗口存在（模拟重启前的最后状态）
+            var configs = new List<SyncTaskConfig> { new("t", SyncMode.ToRemote, _l, _r) { PollIntervalSec = 3600 } };
+            TaskConfigStore.Save(AppPaths.ConfigPath, configs);
+            File.WriteAllText(Path.Combine(_l, "done.txt"), "done");
+            Directory.CreateDirectory(AppPaths.Root);
+            File.WriteAllText(Path.Combine(AppPaths.Root, "ui-state.json"),
+                System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string[]> { ["checked"] = ["t"] }));
+
+            using var orchestrator = new SyncOrchestrator(AppPaths.ConfigPath, _stateDir);
+            orchestrator.StartAll();
+
+            using var main = new MainForm(orchestrator);
+            main.StartPosition = FormStartPosition.Manual;
+            main.Location = new Point(-20000, -20000);
+            main.Show();   // 离屏显示一帧：布局/绘制/勾选恢复全部生效
+            Application.DoEvents();
+
+            Assert.True(WaitUntil(() => main.TaskList.Items.Count > 0 && main.TaskList.Items[0].Checked,
+                "ui-state 勾选应恢复"), "勾选恢复");
+            Assert.True(WaitUntil(() => main.DetailHeaderText.Contains("上轮同步"), "应显示上轮同步摘要"), "上轮摘要");
+
+            main.CaptureScreenshot("D:/CodingProject/DataSys/verify/screenshots/main-idle-summary.png");
+        });
+    }
+
+
     private static bool WaitUntil(Func<bool> condition, string failMessage)
     {
         var deadline = Environment.TickCount64 + 12000;
