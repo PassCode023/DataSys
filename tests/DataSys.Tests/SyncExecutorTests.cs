@@ -213,6 +213,36 @@ public partial class SyncExecutorTests : IDisposable
     }
 
     [Fact]
+    public void 动作记录_复制成功_含时间方向大小()
+    {
+        var mtime = new DateTime(2026, 11, 18, 8, 0, 0, DateTimeKind.Utc);
+        File.WriteAllText(LocalPath("a.txt"), "hello");
+        File.SetLastWriteTimeUtc(LocalPath("a.txt"), mtime);
+
+        var result = Execute(new ActionItem(ActionKind.CopyToRemote, "a.txt", Entry("a.txt", 5, mtime)));
+
+        var a = Assert.Single(result.Actions);
+        Assert.Equal("复制", a.Kind);
+        Assert.Equal("本地→远程", a.Direction);
+        Assert.Equal("a.txt", a.RelPath);
+        Assert.Equal(5, a.Bytes);
+        Assert.True(a.Success);
+        Assert.Null(a.Detail);
+    }
+
+    [Fact]
+    public void 动作记录_失败动作含原因_标记未成功()
+    {
+        // 源文件不存在 → 复制失败
+        var result = Execute(new ActionItem(ActionKind.CopyToRemote, "ghost.txt", Entry("ghost.txt", 3)));
+
+        var failed = Assert.Single(result.Actions);
+        Assert.False(failed.Success);
+        Assert.Equal("ghost.txt", failed.RelPath);
+        Assert.NotNull(failed.Detail);
+    }
+
+    [Fact]
     public void 冲突裁决_产出结构化记录_日志仅一行摘要()
     {
         var winner = new DateTime(2026, 11, 17, 10, 0, 0, DateTimeKind.Utc);

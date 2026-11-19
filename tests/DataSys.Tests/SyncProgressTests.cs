@@ -246,4 +246,10 @@ public class SyncProgressTests : IDisposable
         // 已禁用多于启用
         Assert.Contains("已启用 1/3", MainForm.BuildStatusText(3, 1, syncing: 0, paused: 0, errors: 0));
     }
+
+    [Fact]
+    public void 暂停状态立即同步提示_措辞锁定()
+    {
+        Assert.Equal("任务「SmokeTest」已暂停，请先点「恢复」后再立即同步。", MainForm.PausedSyncHint("SmokeTest"));
+    }
 }

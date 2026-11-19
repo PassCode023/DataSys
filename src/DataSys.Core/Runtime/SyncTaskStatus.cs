@@ -17,7 +17,8 @@ public sealed record LiveProgress(
     int ScannedItems = -1,
     int LastScanItems = -1,
     IReadOnlyList<Exec.ConflictResult>? LastConflicts = null,
-    IReadOnlyList<string>? LastLog = null)
+    IReadOnlyList<string>? LastLog = null,
+    IReadOnlyList<Exec.SyncActionRecord>? LastActions = null)
 {
     public static LiveProgress Empty { get; } = new(SyncProgressPhase.Idle, 0, 0, null, [], []);
 }

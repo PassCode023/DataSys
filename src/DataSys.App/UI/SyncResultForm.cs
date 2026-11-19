@@ -11,18 +11,20 @@ public sealed class SyncResultForm : Form
 {
     private readonly SyncOrchestrator? _orchestrator;
     private readonly DataGridView _taskGrid = new();
+    private readonly DataGridView _fileGrid = new();
     private readonly DataGridView _failGrid = new();
     private readonly System.Windows.Forms.Timer _refreshTimer = new() { Interval = 1000 };
     private string _taskSig = "";
     private string _failSig = "";
+    private string _fileSig = "";
 
     public SyncResultForm(SyncOrchestrator? orchestrator = null)
     {
         _orchestrator = orchestrator;
 
         Text = "同步结果明细";
-        MinimumSize = new Size(860, 480);
-        Size = new Size(960, 560);
+        MinimumSize = new Size(860, 560);
+        Size = new Size(960, 640);
         StartPosition = FormStartPosition.CenterParent;
         ShowInTaskbar = false;
 
@@ -32,17 +34,24 @@ public sealed class SyncResultForm : Form
             ("copied", "复制", 50), ("deleted", "删除", 50), ("renamed", "改名", 50),
             ("conflicts", "冲突", 50), ("failed", "失败", 50),
         });
+        InitGrid(_fileGrid, new[]
+        {
+            ("time", "时间", 120), ("file", "文件", 260), ("action", "动作", 110),
+            ("size", "大小", 70), ("result", "结果", 60),
+        });
         InitGrid(_failGrid, new[]
         {
             ("task", "任务", 100), ("file", "失败文件", 200), ("reason", "失败原因", 260), ("handling", "处理方式", 200),
         });
 
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2 };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 55));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 30));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 35));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 35));
         layout.Controls.Add(_taskGrid, 0, 0);
-        layout.Controls.Add(_failGrid, 0, 1);
+        layout.Controls.Add(_fileGrid, 0, 1);
+        layout.Controls.Add(_failGrid, 0, 2);
         Controls.Add(layout);
 
         _refreshTimer.Tick += (_, _) => RefreshAll();
@@ -75,6 +84,7 @@ public sealed class SyncResultForm : Form
         {
             var tasks = _orchestrator?.Tasks ?? [];
             var taskRows = new List<string[]>();
+            var fileRows = new List<string[]>();
             var failRows = new List<string[]>();
             foreach (var runner in tasks)
             {
@@ -102,10 +112,22 @@ public sealed class SyncResultForm : Form
                         string.IsNullOrEmpty(hint) ? "已加入自动重试队列" : hint,
                     ]);
                 }
+                foreach (var a in status.Live?.LastActions ?? [])
+                {
+                    fileRows.Add(
+                    [
+                        a.TimeUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"),
+                        a.RelPath,
+                        $"{a.Kind} {a.Direction}".Trim(),
+                        a.Bytes > 0 ? a.Bytes.ToString("N0") + " B" : "—",
+                        a.Success ? "成功" : "失败",
+                    ]);
+                }
             }
 
             BindRows(_taskGrid, taskRows, ref _taskSig);
             BindRows(_failGrid, failRows, ref _failSig);
+            BindRows(_fileGrid, fileRows, ref _fileSig);
         }
         catch
         {

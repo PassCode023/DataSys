@@ -373,7 +373,8 @@ public sealed class SyncTaskRunner : IDisposable
                 ScannedItems: -1,
                 LastScanItems: result.ScannedEntries >= 0 ? result.ScannedEntries : _live.LastScanItems,
                 LastConflicts: result.ConflictDetails,
-                LastLog: result.LogEntries.ToArray());
+                LastLog: result.LogEntries.ToArray(),
+                LastActions: result.Actions);
             _status = new SyncTaskStatus(endState,
                 summary?.CompletedAtUtc ?? _status.LastPassAtUtc,
                 summary ?? _status.LastSummary,

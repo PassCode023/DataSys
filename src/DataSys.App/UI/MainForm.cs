@@ -284,6 +284,11 @@ public sealed class MainForm : Form
         var runner = SelectedRunner();
         if (runner is not null)
         {
+            if (runner.Status.State == SyncTaskState.Paused)
+            {
+                Info(PausedSyncHint(runner.Name));
+                return;
+            }
             runner.TriggerNow();
             return;
         }
@@ -676,6 +681,10 @@ public sealed class MainForm : Form
         parts.Add($"已启用 {enabled}/{total}");
         return string.Join("　", parts);
     }
+
+    /// <summary>暂停状态下点「立即同步」的提示措辞（锁定用）。</summary>
+    public static string PausedSyncHint(string taskName)
+        => $"任务「{taskName}」已暂停，请先点「恢复」后再立即同步。";
 
     /// <summary>把剩余秒数转成人类可读文案（不到 1 秒 / N 秒 / N 分钟）。</summary>
     public static string EtaSecondsToText(double seconds)

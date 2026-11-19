@@ -17,7 +17,18 @@ public sealed record SyncPassResult(
     IReadOnlyList<string> LogEntries,
     IReadOnlyList<string>? AffectedFiles = null,
     int ScannedEntries = -1,
-    IReadOnlyList<ConflictResult> ConflictDetails = null!);
+    IReadOnlyList<ConflictResult> ConflictDetails = null!,
+    IReadOnlyList<SyncActionRecord> Actions = null!);
+
+/// <summary>一条文件级同步动作记录（供 UI「最近同步文件」表展示）。</summary>
+public sealed record SyncActionRecord(
+    DateTime TimeUtc,
+    string Kind,        // 复制 / 冲突 / 删除 / 重命名
+    string Direction,   // 本地→远程 / 远程→本地
+    string RelPath,
+    long Bytes,
+    bool Success,
+    string? Detail);    // 补充信息：冲突副本名 / 失败原因 / 重命名去向
 
 /// <summary>一条冲突裁决的结构化结果（供 UI 冲突表展示）。</summary>
 public sealed record ConflictResult(
@@ -46,7 +57,7 @@ public static class SyncExecutor
         options ??= new SyncPassOptions();
         int copied = 0, deleted = 0, renamed = 0;
         var conflictResults = new List<ConflictResult>();
-        var conflicts = new List<ConflictResult>();
+        var records = new List<SyncActionRecord>();
         var failures = new List<FailedAction>();
         var log = new List<string>();
         var affected = new List<string>();   // 本轮成功写入/删除的对端路径（回声抑制用）
@@ -80,7 +91,9 @@ public static class SyncExecutor
                         if (!action.Source!.IsDir)
                         {
                             copied++;   // 目录创建不计入复制数
-                            bytesDone += new FileInfo(FullPath(localRoot, action.RelPath)).Length;
+                            var len = new FileInfo(FullPath(localRoot, action.RelPath)).Length;
+                            bytesDone += len;
+                            records.Add(new SyncActionRecord(DateTime.UtcNow, "复制", "本地→远程", action.RelPath, len, true, null));
                         }
                         affected.Add(FullPath(remoteRoot, action.RelPath));
                         break;
@@ -89,7 +102,9 @@ public static class SyncExecutor
                         if (!action.Source!.IsDir)
                         {
                             copied++;
-                            bytesDone += new FileInfo(FullPath(remoteRoot, action.RelPath)).Length;
+                            var len = new FileInfo(FullPath(remoteRoot, action.RelPath)).Length;
+                            bytesDone += len;
+                            records.Add(new SyncActionRecord(DateTime.UtcNow, "复制", "远程→本地", action.RelPath, len, true, null));
                         }
                         affected.Add(FullPath(localRoot, action.RelPath));
                         break;
@@ -97,6 +112,7 @@ public static class SyncExecutor
                         {
                             var c = ResolveConflict(localRoot, remoteRoot, "本地", "远程", action, store, log, options);
                             conflictResults.Add(c);
+                            records.Add(new SyncActionRecord(DateTime.UtcNow, "冲突", "本地→远程", c.RelPath, 0, true, c.ConflictCopy));
                             if (c.ConflictCopy is not null)
                                 affected.Add(FullPath(remoteRoot, c.ConflictCopy));   // 副本创建事件同样纳入回声抑制
                             break;
@@ -105,6 +121,7 @@ public static class SyncExecutor
                         {
                             var c = ResolveConflict(remoteRoot, localRoot, "远程", "本地", action, store, log, options);
                             conflictResults.Add(c);
+                            records.Add(new SyncActionRecord(DateTime.UtcNow, "冲突", "远程→本地", c.RelPath, 0, true, c.ConflictCopy));
                             if (c.ConflictCopy is not null)
                                 affected.Add(FullPath(localRoot, c.ConflictCopy));
                             break;
@@ -112,11 +129,13 @@ public static class SyncExecutor
                     case ActionKind.RenameRemote:
                         Rename(remoteRoot, action, store, log);
                         renamed++;
+                        records.Add(new SyncActionRecord(DateTime.UtcNow, "重命名", "本地→远程", $"{action.RelPath} → {action.ToPath}", 0, true, null));
                         affected.Add(FullPath(remoteRoot, action.ToPath!));
                         break;
                     case ActionKind.RenameLocal:
                         Rename(localRoot, action, store, log);
                         renamed++;
+                        records.Add(new SyncActionRecord(DateTime.UtcNow, "重命名", "远程→本地", $"{action.RelPath} → {action.ToPath}", 0, true, null));
                         affected.Add(FullPath(localRoot, action.ToPath!));
                         break;
                     case ActionKind.MarkSynced:
@@ -132,6 +151,7 @@ public static class SyncExecutor
                 var failed = new FailedAction(action, ex.Message);
                 failures.Add(failed);
                 log.Add($"失败 [{action.Kind}] {action.RelPath}：{ex.Message}");
+                records.Add(new SyncActionRecord(DateTime.UtcNow, KindText(action.Kind), SideName(action.Kind), action.RelPath, 0, false, ex.Message));
                 Report(logLine: log[^1], failure: failed);
             }
         }
@@ -148,6 +168,7 @@ public static class SyncExecutor
                 done++;
                 Report(logLine: log[^1]);
                 deleted++;
+                records.Add(new SyncActionRecord(DateTime.UtcNow, "删除", SideName(action.Kind), action.RelPath, 0, true, null));
                 affected.Add(FullPath(
                     action.Kind == ActionKind.DeleteLocal ? localRoot : remoteRoot, action.RelPath));
             }
@@ -156,6 +177,7 @@ public static class SyncExecutor
                 var failed = new FailedAction(action, ex.Message);
                 failures.Add(failed);
                 log.Add($"失败 [{action.Kind}] {action.RelPath}：{ex.Message}");
+                records.Add(new SyncActionRecord(DateTime.UtcNow, "删除", SideName(action.Kind), action.RelPath, 0, false, ex.Message));
                 Report(logLine: log[^1], failure: failed);
             }
         }
@@ -165,6 +187,7 @@ public static class SyncExecutor
         {
             ScannedEntries = -1,
             ConflictDetails = conflictResults,
+            Actions = records,
         };
     }
 
@@ -375,6 +398,14 @@ public static class SyncExecutor
         try { if (File.Exists(path)) { MakeWritable(path); File.Delete(path); } }
         catch { /* 清理尽力而为 */ }
     }
+
+    private static string KindText(ActionKind kind) => kind switch
+    {
+        ActionKind.CopyToRemote or ActionKind.CopyToLocal or ActionKind.ConflictLocalWins or ActionKind.ConflictRemoteWins => "复制",
+        ActionKind.DeleteLocal or ActionKind.DeleteRemote => "删除",
+        ActionKind.RenameLocal or ActionKind.RenameRemote => "重命名",
+        _ => kind.ToString(),
+    };
 
     private static string SideName(ActionKind kind) => kind switch
     {
