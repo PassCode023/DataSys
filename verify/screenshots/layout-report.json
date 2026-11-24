@@ -5,5 +5,6 @@
   "FolderPickDialog": "OK",
   "YearRangeDialog": "OK",
   "SyncResultForm": "OK",
-  "layout_overlap_count": 0
+  "layout_overlap_count": 0,
+  "text_truncation_count": 0
 }

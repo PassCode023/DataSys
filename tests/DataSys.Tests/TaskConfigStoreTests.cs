@@ -93,6 +93,27 @@ public class TaskConfigStoreTests : IDisposable
         File.Delete(backup[0]);
     }
 
+    [Fact]
+    public void 保存_原子替换_不留临时文件()
+    {
+        // v1.7.0 P3：写入中断电只会留下 .tmp 半截文件，tasks.json 本体要么是旧版要么是新版，
+        // 不会出现半截 JSON（损坏自愈只是兜底，源头不该制造损坏）
+        TaskConfigStore.Save(_path, [new SyncTaskConfig("首版", SyncMode.Bidirectional, @"D:\A", @"E:\A")]);
+        TaskConfigStore.Save(_path, [new SyncTaskConfig("第二版", SyncMode.Bidirectional, @"D:\B", @"E:\B")]);
+
+        var dir = Path.GetDirectoryName(_path)!;
+        var baseName = Path.GetFileName(_path);
+        var mine = Directory.GetFiles(dir)
+            .Where(f => Path.GetFileName(f).StartsWith(baseName, StringComparison.Ordinal))
+            .Select(Path.GetFileName)
+            .OrderBy(n => n)
+            .ToArray();
+        Assert.Equal([baseName], mine);   // 只有配置本体，没有 .tmp 残留（glob 不用通配符：Windows 8.3 短名会把 json.* 匹配到本体）
+
+        var loaded = TaskConfigStore.Load(_path);   // 内容完整可读
+        Assert.Equal("第二版", loaded[0].Name);
+    }
+
     public void Dispose()
     {
         try { File.Delete(_path); } catch { }

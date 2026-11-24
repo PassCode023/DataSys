@@ -88,12 +88,14 @@ public class CancellationV15Tests : IDisposable
     [Fact]
     public void 执行中途取消_已完成动作保持落位_后续动作不再执行_无临时文件残留()
     {
+        // 串行契约（v1.7.0 起显式锁定）：两个条目声明为 >4MB（实际内容随意），大文件不进并行桶，
+        // 「动作间取消点」的精确语义得以保留；纯小文件并行段的取消契约见 并行段中途取消 测试。
         File.WriteAllText(L("one.txt"), "1");
         File.WriteAllText(L("two.txt"), "2");
         var actions = new[]
         {
-            new ActionItem(ActionKind.CopyToRemote, "one.txt", Entry("one.txt")),
-            new ActionItem(ActionKind.CopyToRemote, "two.txt", Entry("two.txt")),
+            new ActionItem(ActionKind.CopyToRemote, "one.txt", Entry("one.txt", size: 5 * 1024 * 1024)),
+            new ActionItem(ActionKind.CopyToRemote, "two.txt", Entry("two.txt", size: 5 * 1024 * 1024)),
         };
         using var cts = new CancellationTokenSource();
 
@@ -125,27 +127,69 @@ public class CancellationV15Tests : IDisposable
     [Fact]
     public void 大批量执行中途取消_基线恰好等于已完成动作()
     {
-        const int total = 700, cancelAt = 600;
-        var actions = new List<ActionItem>();
-        for (var i = 0; i < total; i++)
+        // v1.5 精确契约的串行锁定：并发度=1 → 全串行，取消落在动作边界、基线恰好 600。
+        SyncExecutor.ParallelCopyDegreeOverride = 1;
+        try
         {
-            File.WriteAllText(L($"f{i:000}.txt"), i.ToString());
-            actions.Add(new ActionItem(ActionKind.CopyToRemote, $"f{i:000}.txt", Entry($"f{i:000}.txt")));
+            const int total = 700, cancelAt = 600;
+            var actions = new List<ActionItem>();
+            for (var i = 0; i < total; i++)
+            {
+                File.WriteAllText(L($"f{i:000}.txt"), i.ToString());
+                actions.Add(new ActionItem(ActionKind.CopyToRemote, $"f{i:000}.txt", Entry($"f{i:000}.txt")));
+            }
+            using var cts = new CancellationTokenSource();
+
+            Assert.Throws<OperationCanceledException>(() =>
+                SyncExecutor.Execute(actions, _local, _remote, _store,
+                    new SyncPassOptions { Cancel = cts.Token, Progress = new CancelAtDone(cancelAt, cts) }));
+
+            var baseline = _store.LoadBaseline();
+            Assert.Equal(cancelAt, baseline.Count);
+            for (var i = 0; i < cancelAt; i++)
+                Assert.True(baseline.ContainsKey($"f{i:000}.txt"), $"已完成的第 {i} 个动作基线必须落库");
+            for (var i = cancelAt; i < total; i++)
+            {
+                Assert.False(baseline.ContainsKey($"f{i:000}.txt"), $"未开始的第 {i} 个动作不得进基线");
+                Assert.False(File.Exists(R($"f{i:000}.txt")), $"未开始的第 {i} 个动作不得落盘");
+            }
         }
-        using var cts = new CancellationTokenSource();
-
-        Assert.Throws<OperationCanceledException>(() =>
-            SyncExecutor.Execute(actions, _local, _remote, _store,
-                new SyncPassOptions { Cancel = cts.Token, Progress = new CancelAtDone(cancelAt, cts) }));
-
-        var baseline = _store.LoadBaseline();
-        Assert.Equal(cancelAt, baseline.Count);
-        for (var i = 0; i < cancelAt; i++)
-            Assert.True(baseline.ContainsKey($"f{i:000}.txt"), $"已完成的第 {i} 个动作基线必须落库");
-        for (var i = cancelAt; i < total; i++)
+        finally
         {
-            Assert.False(baseline.ContainsKey($"f{i:000}.txt"), $"未开始的第 {i} 个动作不得进基线");
-            Assert.False(File.Exists(R($"f{i:000}.txt")), $"未开始的第 {i} 个动作不得落盘");
+            SyncExecutor.ParallelCopyDegreeOverride = null;
+        }
+    }
+
+    [Fact]
+    public void 并行段中途取消_已完成文件落位并记账_未开始的不再执行()
+    {
+        // v1.7.0 并行段取消契约：并行体内按完成数递增 done，取消在并行段中途生效——
+        // 已完成文件落盘且基线一致（含取消瞬间在途的 ≤并发度-1 个），未开始的不再执行，无临时文件残留。
+        SyncExecutor.ParallelCopyDegreeOverride = 4;
+        try
+        {
+            const int total = 700, cancelAt = 600;
+            var actions = new List<ActionItem>();
+            for (var i = 0; i < total; i++)
+            {
+                File.WriteAllText(L($"f{i:000}.txt"), i.ToString());
+                actions.Add(new ActionItem(ActionKind.CopyToRemote, $"f{i:000}.txt", Entry($"f{i:000}.txt")));
+            }
+            using var cts = new CancellationTokenSource();
+
+            Assert.Throws<OperationCanceledException>(() =>
+                SyncExecutor.Execute(actions, _local, _remote, _store,
+                    new SyncPassOptions { Cancel = cts.Token, Progress = new CancelAtDone(cancelAt, cts) }));
+
+            var landed = Directory.GetFiles(_remote, "f*.txt").Length;
+            Assert.InRange(landed, cancelAt, cancelAt + 4);   // 取消瞬间在途的 ≤并发度 个会完成落位
+            var baseline = _store.LoadBaseline();
+            Assert.Equal(landed, baseline.Count);             // 落位与基线严格一致（只为成功动作记账）
+            Assert.Empty(Directory.GetFiles(_remote, "*datasync-tmp*", SearchOption.AllDirectories));
+        }
+        finally
+        {
+            SyncExecutor.ParallelCopyDegreeOverride = null;
         }
     }
 }

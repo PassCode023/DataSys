@@ -114,10 +114,40 @@ public class ProgressV12Tests : IDisposable
         // 首轮写入远程会触发远程 watcher 回声；回声抑制期内不应再跑新通道
         Thread.Sleep(2500);   // 覆盖 debounce(200ms)+抑制窗(1.5s)，若无抑制这里会跑出回声轮
 
-        // 不变量上限：即便回声事件在机器高负载下迟到（越过抑制窗），也最多补跑一轮。
-        // 曾有“时间戳冻结”的严格断言，但负载下事件迟到会把它误伤成抖动，故只守上限。
-        // ponytail-debt：若后续观察到同一轮多次回声空转，应改为按路径精确去重而非时间窗。
-        Assert.True(Volatile.Read(ref passCount) <= 2, $"回声抑制失效：3 秒内跑了 {passCount} 轮");
+        // v1.7.0 起收尾时解除防抖定时器（回声清单按路径精确匹配）：
+        // 3 秒内只允许首轮这 1 轮。旧实现遗留的「最多补跑一轮」口子已关闭。
+        Assert.True(Volatile.Read(ref passCount) <= 1, $"回声抑制失效：3 秒内跑了 {passCount} 轮");
+    }
+
+    [Fact]
+    public void 回声空轮_通道进行中的自身写入_收尾后不得再触发空扫描()
+    {
+        // v1.7.0 P1：通道进行中的写入事件发生在回声清单发布之前，会重新武装防抖定时器；
+        // 旧实现收尾只清旗标、不解除定时器 → 每轮真实同步后约 1 秒必跟一轮全量空扫描。
+        var passes = 0;
+        var firstDone = new ManualResetEventSlim();
+        using var runner = new SyncTaskRunner(
+            new SyncTaskConfig("t", SyncMode.ToRemote, _l, _r) { DebounceMs = 200, PollIntervalSec = 3600 },
+            _db, null, null, _ =>
+            {
+                var n = Interlocked.Increment(ref passes);
+                if (n == 1)
+                {
+                    File.WriteAllText(R("echo.txt"), "written during pass");   // 通道进行中的自身写入
+                    Thread.Sleep(100);   // 保持通道存活：回声事件必须在本轮结束前到达并武装防抖定时器
+                }
+                firstDone.Set();
+                return new SyncPassResult(1, 0, 0, 0, [], ["复制 本地→远程 echo.txt"],
+                    AffectedFiles: [R("echo.txt")]);   // 与真实执行一致：受影响路径在收尾时发布
+            });
+
+        runner.Start();
+        Assert.True(firstDone.Wait(TimeSpan.FromSeconds(10)), "首轮未完成");
+        Assert.True(File.Exists(R("echo.txt")), "写入应已落位");
+
+        Thread.Sleep(2500);   // 覆盖防抖窗 + watcher 事件投递延迟
+
+        Assert.Equal(1, Volatile.Read(ref passes));   // 旧行为 = 2（收尾后定时器到点补跑空轮）
     }
 
     private sealed class Collector(List<SyncPassProgress> sink) : IProgress<SyncPassProgress>

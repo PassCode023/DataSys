@@ -110,5 +110,11 @@ public sealed class SqliteStateStore : IStateStore, IDisposable
         }
     }
 
-    public void Dispose() => _conn.Dispose();
+    public void Dispose()
+    {
+        _conn.Dispose();
+        // 连接池默认保留打开的文件句柄：不清池的话库文件在 Dispose 后仍被锁住
+        // （旧库迁移的 File.Move、测试清理的 File.Delete 都会静默失败）
+        SqliteConnection.ClearPool(_conn);
+    }
 }

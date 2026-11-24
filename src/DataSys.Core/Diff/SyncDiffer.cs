@@ -229,6 +229,13 @@ public static class SyncDiffer
                     actions.Add(new(ActionKind.MarkSynced, path, source));
                     break;
                 }
+                if (target is not null && IsSame(source!, target))
+                {
+                    // 两端内容一致（首次同步已存在相同文件/基线丢失后重启）：只补记基线，
+                    // 不复制不冲突——否则丢一次基线就会把目标端整树另存冲突副本再重拷
+                    actions.Add(new(ActionKind.MarkSynced, path, source));
+                    break;
+                }
                 // 目标自建/自改过 → 覆盖前先存冲突副本防丢；否则直接复制
                 actions.Add(new(ts is State.New or State.Changed
                     ? conflictSourceWins

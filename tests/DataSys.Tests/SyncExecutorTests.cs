@@ -376,4 +376,73 @@ public partial class SyncExecutorTests : IDisposable
         Assert.Contains("已保留远程的版本", line);
         Assert.Equal("remote-new", File.ReadAllText(LocalPath("doc.txt")));
     }
+
+    // ---------- 失败原因（v1.7.2：结果明细「失败原因」列曾直接显示英文原始异常） ----------
+
+    public static TheoryData<Exception, string> SystemFailures => new()
+    {
+        { new IOException("The process cannot access the file because it is being used by another process.", unchecked((int)0x80070020)),
+            "文件正被其他程序占用，暂时无法读写" },
+        { new UnauthorizedAccessException("Access to the path is denied."),
+            "没有访问权限（文件可能是只读，或需要更高权限）" },
+        { new PathTooLongException("The path is too long."),
+            "路径太长，超出了系统允许的长度" },
+        { new IOException("There is not enough space on the disk.", unchecked((int)0x80070070)),
+            "磁盘空间已满" },
+        { new DirectoryNotFoundException("Could not find a part of the path 'Z:\\missing'."),
+            "文件或文件夹不存在（可能已被移动或删除，或网络盘、移动盘未连接）" },
+        { new IOException("The directory is not empty."),
+            "读写文件时出错（The directory is not empty.）" },
+    };
+
+    [Theory]
+    [MemberData(nameof(SystemFailures))]
+    public void 失败原因_系统常见错误_翻译成直白中文(Exception ex, string expected)
+        => Assert.Equal(expected, SyncExecutor.DescribeFailure(ex));
+
+    [Fact]
+    public void 失败原因_程序自身的中文说明与无法识别的错误_原样保留()
+    {
+        Assert.Equal("复制校验失败：目标哈希 abc ≠ 源哈希 def",
+            SyncExecutor.DescribeFailure(new IOException("复制校验失败：目标哈希 abc ≠ 源哈希 def")));
+        Assert.Equal("boom", SyncExecutor.DescribeFailure(new InvalidOperationException("boom")));
+    }
+
+    [Fact]
+    public void 源文件被占用_失败原因_动作明细_日志行都用直白中文()
+    {
+        var src = LocalPath("locked.txt");
+        File.WriteAllText(src, "data");
+        using var lockStream = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.None);   // 独占
+
+        var result = Execute(new ActionItem(ActionKind.CopyToRemote, "locked.txt", Entry("locked.txt", 4)));
+
+        Assert.Contains("正被其他程序占用", Assert.Single(result.Failures).Reason);
+        Assert.Contains("正被其他程序占用", Assert.Single(result.Actions).Detail);
+        Assert.Contains("正被其他程序占用", Assert.Single(result.LogEntries));
+    }
+
+    [Fact]
+    public void 冲突处理时被替换的文件被占用_失败原因用直白中文()
+    {
+        File.WriteAllText(LocalPath("doc.txt"), "local-new");
+        File.WriteAllText(RemotePath("doc.txt"), "remote-old");
+        using var lockStream = new FileStream(RemotePath("doc.txt"), FileMode.Open, FileAccess.Read, FileShare.None);
+
+        var result = Execute(new ActionItem(ActionKind.ConflictLocalWins, "doc.txt", Entry("doc.txt", 9)));
+
+        Assert.Contains("正被其他程序占用", Assert.Single(result.Failures).Reason);
+    }
+
+    [Fact]
+    public void 删除被占用文件_失败原因用直白中文()
+    {
+        var target = RemotePath("locked-del.txt");
+        File.WriteAllText(target, "data");
+        using var lockStream = new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.None);
+
+        var result = Execute(new ActionItem(ActionKind.DeleteRemote, "locked-del.txt", Entry("locked-del.txt", 4)));
+
+        Assert.Contains("正被其他程序占用", Assert.Single(result.Failures).Reason);
+    }
 }

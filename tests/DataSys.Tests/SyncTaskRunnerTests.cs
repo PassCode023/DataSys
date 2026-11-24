@@ -1,7 +1,10 @@
+using DataSys.Core;
 using DataSys.Core.Config;
 using DataSys.Core.Exec;
 using DataSys.Core.Model;
 using DataSys.Core.Runtime;
+using DataSys.Core.Scan;
+using DataSys.Core.State;
 
 namespace DataSys.Tests;
 
@@ -48,6 +51,71 @@ public class SyncTaskRunnerTests : IDisposable
     {
         try { Directory.Delete(_local, true); } catch { }
         try { Directory.Delete(_remote, true); } catch { }
+    }
+
+    [Fact]
+    public void 通道进行中点立即同步_收尾后立即补跑_不丢失()
+    {
+        // v1.7.0：用户显式「立即同步」走独立 _manualSync 旗标，通道收尾后立即执行；
+        // 旧实现与回声共用 _passRequested，会被 FinishLive 静默丢弃（点一次白点一次）
+        var started = 0;
+        var firstDone = new ManualResetEventSlim();
+        var secondStarted = new ManualResetEventSlim();
+        using var runner = new SyncTaskRunner(
+            Config(SyncMode.Bidirectional, _local, _remote, pollIntervalSec: 3600), DbPath(),
+            passOverride: _ =>
+            {
+                var n = Interlocked.Increment(ref started);
+                if (n == 1)
+                {
+                    firstDone.Set();
+                    Thread.Sleep(150);   // 首轮拖长，制造「通道进行中」窗口
+                }
+                else
+                {
+                    secondStarted.Set();
+                }
+                return new SyncPassResult(0, 0, 0, 0, [], []);
+            });
+        runner.Start();
+        Assert.True(firstDone.Wait(10_000), "首轮未开始");
+
+        runner.TriggerNow();   // 通道进行中的用户点击
+        Assert.True(secondStarted.Wait(10_000), "进行中的立即同步应在收尾后立即执行");
+    }
+
+    [Fact]
+    public void 通道进行中的真实改动_收尾后照常防抖触发()
+    {
+        // v1.7.0 回声空轮修复的边界：进行中的事件无法当场判回声（受影响清单收尾才发布），
+        // 收尾解除防抖时必须对登记的路径逐个裁决——真实改动不得被误杀（否则只能等轮询兜底）。
+        // 仅首轮注入（拖出「进行中」窗口），后续轮走真实引擎完成复制。
+        var db = DbPath();
+        var started = 0;
+        var firstStarted = new ManualResetEventSlim();
+        using var runner = new SyncTaskRunner(
+            Config(SyncMode.Bidirectional, _local, _remote, debounceMs: 200, pollIntervalSec: 3600), db,
+            passOverride: options =>
+            {
+                if (Interlocked.Increment(ref started) == 1)
+                {
+                    firstStarted.Set();       // 首轮已进入「进行中」窗口
+                    Thread.Sleep(300);        // 首轮拖长，覆盖用户写入的时点
+                    return new SyncPassResult(0, 0, 0, 0, [], []);
+                }
+                var store = new SqliteStateStore(db);
+                try
+                {
+                    return SyncPass.Run(SyncMode.Bidirectional, _local, _remote, store, ExcludeMatcher.None, options);
+                }
+                finally { store.Dispose(); }
+            });
+        runner.Start();
+        Assert.True(firstStarted.Wait(10_000), "首轮开始");
+        File.WriteAllText(L("mid-pass.txt"), "written during pass 1");   // 通道进行中的真实改动
+
+        Assert.True(WaitUntil(() => File.Exists(R("mid-pass.txt")), timeoutMs: 5000),
+            "进行中的真实改动应在收尾+防抖后照常同步");
     }
 
     [Fact]

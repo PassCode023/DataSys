@@ -19,8 +19,10 @@ if "%VER%"=="" (
     exit /b 1
 )
 
-echo [pack] stopping any running instance (exe would be locked otherwise) ...
-taskkill /F /IM DataSys.App.exe >nul 2>&1
+rem Only stop an instance launched from THIS repo's publish folder: that exe is locked while it runs.
+rem DataSys copies in other folders (other data) are never touched.
+echo [pack] stopping instance running from publish folder (exe would be locked otherwise) ...
+powershell -NoProfile -Command "$t=[IO.Path]::GetFullPath('publish\DataSys.App.exe'); Get-CimInstance Win32_Process -Filter \"Name='DataSys.App.exe'\" | Where-Object { $_.ExecutablePath -and ([IO.Path]::GetFullPath($_.ExecutablePath) -ieq $t) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
 
 echo [pack] publishing v%VER% ...
 "%DOTNET_EXE%" publish src\DataSys.App -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish

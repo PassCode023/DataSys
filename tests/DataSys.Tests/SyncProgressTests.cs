@@ -38,6 +38,88 @@ public class SyncProgressTests : IDisposable
     }
 
     [Fact]
+    public void 空轮_不得冲掉最近一次有动作的轮次展示()
+    {
+        // v1.7.0 P1：30 秒例行对账/回声空轮（无任何动作）不得把详情面板的
+        // 「上轮同步」摘要、动作清单、字节速率、时间戳冲成 0（v1.4.1 只保住了累计计数，
+        // 面板快照仍被空轮覆盖——实测同步 20 个文件 3 秒后面板变「复制 0」）。
+        var first = new SyncPassResult(2, 0, 0, 0, [],
+            ["复制 本地→远程 a.txt", "复制 本地→远程 b.txt"])
+        {
+            ConflictDetails = [],
+            Actions =
+            [
+                new SyncActionRecord(DateTime.UtcNow, "复制", "本地→远程", "a.txt", 1, true, null, "复制到远程"),
+                new SyncActionRecord(DateTime.UtcNow, "复制", "本地→远程", "b.txt", 1, true, null, "复制到远程"),
+            ],
+            UpBytes = 100,
+        };
+        var empty = new SyncPassResult(0, 0, 0, 0, [], []) { ConflictDetails = [], Actions = [] };
+        var seq = new Queue<SyncPassResult>([first, empty]);
+        var firstAt = DateTime.UtcNow;
+        using var runner = new SyncTaskRunner(
+            new SyncTaskConfig("t", SyncMode.ToRemote, _l, _r) { DebounceMs = 100, PollIntervalSec = 3600 },
+            _db, null, null, _ => seq.Dequeue());
+        var passes = 0;
+        var bothDone = new ManualResetEventSlim();
+        runner.PassCompleted += (_, e) =>
+        {
+            var n = Interlocked.Increment(ref passes);
+            if (n == 1)
+            {
+                firstAt = e.Summary.CompletedAtUtc;
+                runner.TriggerNow();   // 测试环境下无文件变化事件，显式触发空轮
+            }
+            else bothDone.Set();
+        };
+
+        runner.Start();
+        Assert.True(bothDone.Wait(TimeSpan.FromSeconds(10)), "两轮通道未完成");
+        Thread.Sleep(100);   // 等收尾事件稳定
+
+        var status = runner.Status;
+        Assert.NotNull(status.LastSummary);
+        Assert.Equal(2, status.LastSummary!.Copied);          // 旧行为 = 0：空轮覆盖摘要
+        Assert.Equal(100, status.Live!.BytesUp);              // 旧行为 = 0（passOverride 不经进度上报器，Total 不在断言范围）
+        Assert.NotEmpty(status.Live!.LastLog);                // 旧行为 = 空：动作清单被清
+        Assert.NotEmpty(status.Live!.LastActions!);
+        Assert.Equal(firstAt, status.LastPassAtUtc);          // 空轮不算「同步过」，时间戳保留
+    }
+
+    [Fact]
+    public void 有动作的轮次_照常覆盖展示()
+    {
+        // 守卫：保留语义不得挡住真实的下一轮结果
+        var first = new SyncPassResult(2, 0, 0, 0, [], ["复制 本地→远程 a.txt", "复制 本地→远程 b.txt"])
+        {
+            ConflictDetails = [],
+            Actions = [new SyncActionRecord(DateTime.UtcNow, "复制", "本地→远程", "a.txt", 1, true, null, "复制到远程")],
+        };
+        var second = new SyncPassResult(5, 1, 0, 0, [], ["删除 远程→本地 old.txt", "复制 本地→远程 new.txt"])
+        {
+            ConflictDetails = [],
+            Actions = [new SyncActionRecord(DateTime.UtcNow, "删除", "远程→本地", "old.txt", 0, true, null, "删除了远程的文件")],
+        };
+        var seq = new Queue<SyncPassResult>([first, second]);
+        using var runner = new SyncTaskRunner(
+            new SyncTaskConfig("t", SyncMode.ToRemote, _l, _r) { DebounceMs = 100, PollIntervalSec = 3600 },
+            _db, null, null, _ => seq.Dequeue());
+        var passes = 0;
+        var bothDone = new ManualResetEventSlim();
+        runner.PassCompleted += (_, _) =>
+        {
+            if (Interlocked.Increment(ref passes) == 1) runner.TriggerNow();
+            else if (passes >= 2) bothDone.Set();
+        };
+
+        runner.Start();
+        Assert.True(bothDone.Wait(TimeSpan.FromSeconds(10)), "两轮通道未完成");
+
+        Assert.Equal(5, runner.Status.LastSummary!.Copied);
+        Assert.Equal(1, runner.Status.LastSummary!.Deleted);
+    }
+
+    [Fact]
     public void 执行器_逐动作上报总数完成数与当前项()
     {
         using var store = new SqliteStateStore(_db);

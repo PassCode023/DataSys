@@ -57,9 +57,20 @@ public sealed class SyncResultForm : Form
         Controls.Add(layout);
 
         _refreshTimer.Tick += (_, _) => RefreshAll();
-        _refreshTimer.Start();
         RefreshAll();
     }
+
+    /// <summary>隐藏（托盘/关闭按钮）期间停表：不可见的窗口每秒重绑三张网格纯属浪费；
+    /// 再次显示时恢复。窗口真正关闭（Dispose）时随窗体销毁。</summary>
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        if (Visible) _refreshTimer.Start();
+        else _refreshTimer.Stop();
+    }
+
+    /// <summary>刷新计时器运行状态（测试断言隐藏停表）。</summary>
+    internal bool RefreshTimerEnabled => _refreshTimer.Enabled;
 
     private static void InitGrid(DataGridView grid, (string name, string title, int weight)[] columns)
     {
@@ -73,6 +84,9 @@ public sealed class SyncResultForm : Form
         grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
         grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
         grid.BorderStyle = BorderStyle.None;
+        // 单元格自动换行、行高随内容：长路径/处理说明折行显示，而不是被省略号截掉（v1.7.2）
+        grid.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+        grid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells;
         foreach (var (name, title, weight) in columns)
         {
             grid.Columns.Add(name, title);

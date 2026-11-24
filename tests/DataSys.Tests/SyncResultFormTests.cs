@@ -1,4 +1,5 @@
 using DataSys.App;
+using DataSys.App.Gate;
 using DataSys.App.UI;
 using DataSys.Core.Config;
 using DataSys.Core.Model;
@@ -82,7 +83,13 @@ public class SyncResultFormTests : IDisposable
                 Assert.Contains("复制（本地→远程，未完成）", fileText);   // 动作列写明尝试与结果
                 Assert.Contains("失败", fileText);
 
-                form.CaptureScreenshot(@"D:\CodingProject\DataSys\verify\screenshots\result-form.png");
+                // 三张表的单元格内容必须完整可见（v1.7.2：「处理方式」等长文本此前被省略号截断）
+                var truncated = LayoutOverlapScanner.ScanTruncations(form)
+                    .Select(t => $"{t.Control}：「{t.Text}」需 {t.NeededPx}px / 有 {t.HavePx}px");
+                Assert.Empty(truncated);
+
+                if (TestBootstrap.ScreenshotPath("result-form.png") is { } shot)
+                    form.CaptureScreenshot(shot);
             }
         });
     }
@@ -113,7 +120,8 @@ public class SyncResultFormTests : IDisposable
                 "ui-state 勾选应恢复"), "勾选恢复");
             Assert.True(WaitUntil(() => main.DetailHeaderText.Contains("上轮同步"), "应显示上轮同步摘要"), "上轮摘要");
 
-            main.CaptureScreenshot("D:/CodingProject/DataSys/verify/screenshots/main-idle-summary.png");
+            if (TestBootstrap.ScreenshotPath("main-idle-summary.png") is { } shot)
+                main.CaptureScreenshot(shot);
         });
     }
 
@@ -128,5 +136,21 @@ public class SyncResultFormTests : IDisposable
         }
         Assert.Fail(failMessage);
         return false;
+    }
+
+    [Fact]
+    public void 结果明细窗_隐藏期间停表_显示时恢复()
+    {
+        LayoutGateTests.StaRun(() =>
+        {
+            using var form = new SyncResultForm();
+            form.StartPosition = FormStartPosition.Manual;
+            form.Location = new Point(-20000, -20000);   // 离屏显示，不打扰桌面
+            Assert.False(form.RefreshTimerEnabled, "隐藏时计时器应停止（旧实现关到后台仍每秒重绑三张网格）");
+            form.Visible = true;
+            Assert.True(form.RefreshTimerEnabled, "显示时计时器应恢复");
+            form.Visible = false;
+            Assert.False(form.RefreshTimerEnabled);
+        });
     }
 }

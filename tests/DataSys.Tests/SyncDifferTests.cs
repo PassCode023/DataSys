@@ -410,4 +410,49 @@ public class SyncDifferTests
         Assert.Contains(actions, a => a.Kind == ActionKind.CopyToRemote && a.RelPath == "相册/源文件.txt");
         Assert.DoesNotContain(actions, a => a.RelPath == "相册/目标自建.txt");   // 目标自建：无动作=保留
     }
+
+    // ---------- 单向：两端相同内容（v1.7.0 P0：丢基线时不再整树冲突副本） ----------
+
+    [Fact]
+    public void 单向_两端相同内容_仅补记基线不复制不冲突()
+    {
+        // 基线为空（首次同步/基线丢失），但两端文件完全一致 → 不是冲突，补记基线即可
+        foreach (var mode in new[] { SyncMode.ToRemote, SyncMode.ToLocal })
+        {
+            var actions = Diff(mode, D(), D(F("a.txt", 10)), D(F("a.txt", 10)));
+            var action = Assert.Single(actions);
+            Assert.Equal(ActionKind.MarkSynced, action.Kind);
+            Assert.Equal("a.txt", action.RelPath);
+        }
+    }
+
+    [Fact]
+    public void 单向_两端相同内容但为目录_仍补记基线()
+    {
+        var actions = Diff(SyncMode.ToRemote, D(), D(F("sub", 0, isDir: true)), D(F("sub", 0, isDir: true)));
+        var action = Assert.Single(actions);
+        Assert.Equal(ActionKind.MarkSynced, action.Kind);
+    }
+
+    [Fact]
+    public void 单向_两端不同内容_仍按冲突处理()
+    {
+        var actions = Diff(SyncMode.ToRemote, D(), D(F("a.txt", 10)), D(F("a.txt", 12)));
+        var action = Assert.Single(actions);
+        Assert.Equal(ActionKind.ConflictLocalWins, action.Kind);
+    }
+
+    [Fact]
+    public void 单向_目标自建_源端缺失_保留不动()
+    {
+        // 基线为空 + 源端没有 + 目标端有 → 目标自建，必须保留（真镜像语义的边界）
+        Assert.Empty(Diff(SyncMode.ToRemote, D(), D(), D(F("a.txt", 10))));
+    }
+
+    [Fact]
+    public void 单向_源端有目标无_仍复制()
+    {
+        var action = Assert.Single(Diff(SyncMode.ToRemote, D(), D(F("a.txt", 10)), D()));
+        Assert.Equal(ActionKind.CopyToRemote, action.Kind);
+    }
 }

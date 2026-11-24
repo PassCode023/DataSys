@@ -49,12 +49,14 @@ public sealed record SyncPassSummary(
             result.Failures.Count, result.LogEntries);
 }
 
-/// <summary>任务当前状态快照（UI 轮询用）。Live=通道进行中/最近一轮的实时进度。</summary>
+/// <summary>任务当前状态快照（UI 轮询用）。Live=通道进行中/最近一轮的实时进度。
+/// LastError=最近一次通道级错误的原因（根目录不可达等），成功轮清空。</summary>
 public sealed record SyncTaskStatus(
     SyncTaskState State,
     DateTime? LastPassAtUtc,
     SyncPassSummary? LastSummary,
-    LiveProgress? Live = null);
+    LiveProgress? Live = null,
+    string? LastError = null);
 
 public sealed class PassCompletedEventArgs(SyncPassSummary summary) : EventArgs
 {

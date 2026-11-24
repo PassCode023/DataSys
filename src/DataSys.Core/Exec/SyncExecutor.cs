@@ -52,6 +52,8 @@ public sealed record ConflictResult(
 /// <summary>
 /// 动作执行器：对真实文件系统执行复制/删除/冲突副本，并为成功动作更新基线。
 /// 复制走「临时文件 + 原子改名」，保留源时间戳；被占用文件记为失败留给上层重试，不污染基线。
+/// 小文件（≤4MB）复制并发化（网络盘逐文件 RTT 主导），目录创建/冲突/改名/大文件保持串行；
+/// 日志与动作记录按原动作顺序合并，对外语义与串行完全一致。
 /// </summary>
 public static class SyncExecutor
 {
@@ -59,6 +61,25 @@ public static class SyncExecutor
 
     /// <summary>默认排除规则：引擎自身的临时文件与冲突副本（可被任务配置覆盖）。</summary>
     public static readonly string[] DefaultExclusions = [$"*{TmpSuffix}", "*.conflict-*"];
+
+    /// <summary>上轮日志展示上限（保留最新一段）。v1.4.4 声称此上限但从未落地：
+    /// 首轮 60 万动作时整份日志进 UI（31MB 文本，主窗体日志框塞入一次 UI 线程阻塞 76 秒）。</summary>
+    public const int MaxLogLines = 200;
+
+    /// <summary>动作记录展示上限（保留最新一段）；「最近同步文件」表与累计计数不受影响。</summary>
+    public const int MaxActionRecords = 500;
+
+    /// <summary>小文件并行复制的大小阈值（≤ 此值的文件参与并行；大文件串行避免带宽争抢与限速失真）。</summary>
+    public const int SmallFileParallelMaxBytes = 4 * 1024 * 1024;
+
+    /// <summary>默认并行度：网络盘小文件耗时由逐文件 RTT 主导，4 路已能显著缩短墙钟且不至于压满带宽。</summary>
+    public const int DefaultParallelCopyDegree = 4;
+
+    /// <summary>测试接缝：覆盖并行度；null = 默认。生产代码不得设置。</summary>
+    internal static int? ParallelCopyDegreeOverride;
+
+    /// <summary>测试接缝：每个并行小文件复制前调用（模拟网络往返延迟）。生产代码不得设置。</summary>
+    internal static Action? BeforeParallelCopyDelay;
 
     public static SyncPassResult Execute(IReadOnlyList<ActionItem> actions,
         string localRoot, string remoteRoot, IStateStore store, SyncPassOptions? options = null)
@@ -81,18 +102,20 @@ public static class SyncExecutor
         long bytesDone = 0;
         var startedUtc = DateTime.UtcNow;
 
+        int ReadDone() => Interlocked.CompareExchange(ref done, 0, 0);
+
         void Report(string? current = null, string? logLine = null, FailedAction? failure = null)
-            => progress?.Report(new SyncPassProgress(SyncProgressPhase.Execute, total, done, current, logLine,
+            => progress?.Report(new SyncPassProgress(SyncProgressPhase.Execute, total, ReadDone(), current, logLine,
                 failure, bytesDone, startedUtc));
 
         void ReportEnd()
-            => progress?.Report(new SyncPassProgress(SyncProgressPhase.Execute, total, done, null,
+            => progress?.Report(new SyncPassProgress(SyncProgressPhase.Execute, total, ReadDone(), null,
                 null, null, bytesDone, startedUtc, DateTime.UtcNow));   // LogLine 不带：成功事件已报过，避免双重记账
 
         // 复制/冲突/重命名动作按原顺序执行；删除动作统一排后（目录删除再排最后、由深到浅）。
-        // 单次线性分流——不得用 List.Contains 逐条筛（O(N×D)，整树删除会卡死）
+        // 单次线性分流——不得用 List.Contains 逐条筛（O(N×D)，整树删除会卡死）。
         var deletes = new List<ActionItem>();
-        var nonDeletes = new List<ActionItem>(actions.Count);
+        var nonDeletes = new List<ActionItem>();
         foreach (var action in actions)
         {
             if (action.Kind is ActionKind.DeleteLocal or ActionKind.DeleteRemote)
@@ -101,76 +124,38 @@ public static class SyncExecutor
                 nonDeletes.Add(action);
         }
 
+        // 小文件复制分流：≤4MB 的纯复制动作进并行桶，其余（目录/冲突/改名/补记/大文件）走串行段
+        var degree = ParallelCopyDegreeOverride ?? DefaultParallelCopyDegree;
+        var parallelSlots = new (string? Log, SyncActionRecord? Record, string? Affected, long Bytes, bool Up)[nonDeletes.Count];
+        var parallelIndexes = new List<int>();
+        var sequentialIndexes = new List<int>();
+        var parallelEnabled = degree > 1;
+        for (var i = 0; i < nonDeletes.Count; i++)
+        {
+            var a = nonDeletes[i];
+            if (parallelEnabled
+                && a.Kind is ActionKind.CopyToRemote or ActionKind.CopyToLocal
+                && a.Source is { IsDir: false }
+                && a.Source.Size <= SmallFileParallelMaxBytes)
+                parallelIndexes.Add(i);
+            else
+                sequentialIndexes.Add(i);
+        }
+
         try
         {
-            foreach (var action in nonDeletes)
+            // ---------- 串行段（目录创建 / 冲突 / 改名 / 补记基线 / 大文件复制，按原相对顺序） ----------
+            foreach (var i in sequentialIndexes)
             {
+                var action = nonDeletes[i];
                 options.Cancel.ThrowIfCancellationRequested();   // 动作边界检查点：取消后已完成动作保持落位，未开始的不执行
                 Report(current: $"[{SideName(action.Kind)}] {action.RelPath}");
                 try
                 {
-                    switch (action.Kind)
-                    {
-                        case ActionKind.CopyToRemote:
-                            Copy(localRoot, remoteRoot, action, baseline, log, options, pacer);
-                            if (!action.Source!.IsDir)
-                            {
-                                copied++;   // 目录创建不计入复制数
-                                var len = new FileInfo(FullPath(localRoot, action.RelPath)).Length;
-                                bytesDone += len;
-                                upBytes += len;
-                                records.Add(new SyncActionRecord(DateTime.UtcNow, "复制", "本地→远程", action.RelPath, len, true, null, Summary: "复制到远程"));
-                            }
-                            affected.Add(FullPath(remoteRoot, action.RelPath));
-                            break;
-                        case ActionKind.CopyToLocal:
-                            Copy(remoteRoot, localRoot, action, baseline, log, options, pacer);
-                            if (!action.Source!.IsDir)
-                            {
-                                copied++;
-                                var len = new FileInfo(FullPath(remoteRoot, action.RelPath)).Length;
-                                bytesDone += len;
-                                downBytes += len;
-                                records.Add(new SyncActionRecord(DateTime.UtcNow, "复制", "远程→本地", action.RelPath, len, true, null, Summary: "复制到本地"));
-                            }
-                            affected.Add(FullPath(localRoot, action.RelPath));
-                            break;
-                        case ActionKind.ConflictLocalWins:
-                            {
-                                var c = ResolveConflict(localRoot, remoteRoot, "本地", "远程", action, baseline, log, options, pacer);
-                                conflictResults.Add(c);
-                                records.Add(new SyncActionRecord(DateTime.UtcNow, "冲突", "本地→远程", c.RelPath, 0, true, c.ConflictCopy, Summary: "解决冲突：采用了本地的版本"));
-                                if (c.ConflictCopy is not null)
-                                    affected.Add(FullPath(remoteRoot, c.ConflictCopy));   // 副本创建事件同样纳入回声抑制
-                                break;
-                            }
-                        case ActionKind.ConflictRemoteWins:
-                            {
-                                var c = ResolveConflict(remoteRoot, localRoot, "远程", "本地", action, baseline, log, options, pacer);
-                                conflictResults.Add(c);
-                                records.Add(new SyncActionRecord(DateTime.UtcNow, "冲突", "远程→本地", c.RelPath, 0, true, c.ConflictCopy, Summary: "解决冲突：采用了远程的版本"));
-                                if (c.ConflictCopy is not null)
-                                    affected.Add(FullPath(localRoot, c.ConflictCopy));
-                                break;
-                            }
-                        case ActionKind.RenameRemote:
-                            Rename(remoteRoot, action, baseline, log);
-                            renamed++;
-                            records.Add(new SyncActionRecord(DateTime.UtcNow, "重命名", "本地→远程", $"{action.RelPath} → {action.ToPath}", 0, true, null, Summary: "重命名远程的文件"));
-                            affected.Add(FullPath(remoteRoot, action.ToPath!));
-                            break;
-                        case ActionKind.RenameLocal:
-                            Rename(localRoot, action, baseline, log);
-                            renamed++;
-                            records.Add(new SyncActionRecord(DateTime.UtcNow, "重命名", "远程→本地", $"{action.RelPath} → {action.ToPath}", 0, true, null, Summary: "重命名本地的文件"));
-                            affected.Add(FullPath(localRoot, action.ToPath!));
-                            break;
-                        case ActionKind.MarkSynced:
-                            baseline.Upsert(action.Source!);   // 仅补记基线，无文件操作
-                            log.Add($"已一致 {action.RelPath}（内容相同，无需复制）");   // 必须留日志行：Execute 末尾取 log[^1] 上报
-                            break;
-                    }
-                    done++;
+                    ExecuteNonDelete(action, i, parallelSlots, localRoot, remoteRoot, baseline, log, records,
+                        failures, affected, conflictResults, options, pacer,
+                        ref copied, ref deleted, ref renamed, ref bytesDone, ref upBytes, ref downBytes);
+                    done++;   // 成功才算完成（失败在异常路径记录，不计入）
                     Report(logLine: log[^1]);
                 }
                 catch (OperationCanceledException)
@@ -179,15 +164,77 @@ public static class SyncExecutor
                 }
                 catch (Exception ex)
                 {
-                    var failed = new FailedAction(action, ex.Message);
-                    failures.Add(failed);
-                    log.Add($"失败 {KindText(action.Kind)}（{SideName(action.Kind)}）{action.RelPath}：{ex.Message}");
-                    records.Add(new SyncActionRecord(DateTime.UtcNow, KindText(action.Kind), SideName(action.Kind), action.RelPath, 0, false, ex.Message, Summary: $"{KindText(action.Kind)}（{SideName(action.Kind)}，未完成）"));
-                    Report(logLine: log[^1], failure: failed);
+                    RecordFailure(action, ex, log, records, failures, Report);
                 }
             }
 
-            // 目录删除放到最后、由深到浅，保证先删内容再删空壳
+            // ---------- 并行段（小文件复制）：结果进槽，段后按原动作顺序合并 ----------
+            if (parallelIndexes.Count > 0)
+            {
+                try
+                {
+                    Parallel.ForEach(parallelIndexes,
+                        new ParallelOptions { MaxDegreeOfParallelism = degree, CancellationToken = options.Cancel },
+                        i =>
+                        {
+                            var action = nonDeletes[i];
+                            if (options.Cancel.CanBeCanceled)
+                                options.Cancel.ThrowIfCancellationRequested();
+                            Report(current: $"[{SideName(action.Kind)}] {action.RelPath}");
+                            FailedAction? failed = null;
+                            try
+                            {
+                                BeforeParallelCopyDelay?.Invoke();   // 测试接缝（模拟逐文件网络往返）
+                                ExecuteNonDelete(action, i, parallelSlots, localRoot, remoteRoot, baseline, log,
+                                    records, failures, affected, conflictResults, options, pacer,
+                                    ref copied, ref deleted, ref renamed, ref bytesDone, ref upBytes, ref downBytes,
+                                    parallel: true);
+                                // 完成即递增 done 并上报：取消（CancelAtDone 类）可在并行段中途生效，
+                                // 否则整段并行完成后才被取消语义看见
+                                Interlocked.Increment(ref done);
+                                Report(logLine: parallelSlots[i].Log);
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                throw;
+                            }
+                            catch (Exception ex)
+                            {
+                                failed = new FailedAction(action, DescribeFailure(ex));
+                                lock (failures)
+                                {
+                                    failures.Add(failed);
+                                }
+                                parallelSlots[i] = (FailureLine(action, ex), FailureRecord(action, ex), null, 0, false);
+                                Report(logLine: FailureLine(action, ex), failure: failed);
+                            }
+                        });
+                }
+                catch (AggregateException ex) when (ex.InnerExceptions.All(e => e is OperationCanceledException))
+                {
+                    throw ex.InnerExceptions[0];   // 取消不是失败：还原后向上传播
+                }
+
+                // 按原动作顺序合并并行段结果：日志/记录/受影响路径的顺序与串行完全一致。
+                // 失败动作的进度事件已在并行体内上报，这里不再重复。
+                foreach (var i in parallelIndexes.OrderBy(x => x))
+                {
+                    var slot = parallelSlots[i];
+                    if (slot.Record is null)
+                        continue;   // 取消后未执行的槽
+                    log.Add(slot.Log!);
+                    records.Add(slot.Record);
+                    if (slot.Record!.Success)
+                    {
+                        copied++;
+                        bytesDone += slot.Bytes;
+                        if (slot.Up) upBytes += slot.Bytes; else downBytes += slot.Bytes;
+                        affected.Add(slot.Affected!);
+                    }
+                }
+            }
+
+            // ---------- 删除段（目录删除最后、由深到浅，先删内容再删空壳） ----------
             foreach (var action in deletes
                          .OrderBy(a => TargetIsDir(localRoot, remoteRoot, a) ? 1 : 0)
                          .ThenByDescending(a => a.RelPath.Count(c => c == '/')))
@@ -200,7 +247,8 @@ public static class SyncExecutor
                     done++;
                     Report(logLine: log[^1]);
                     deleted++;
-                    records.Add(new SyncActionRecord(DateTime.UtcNow, "删除", SideName(action.Kind), action.RelPath, 0, true, null, Summary: SideName(action.Kind) == "本地→远程" ? "删除了远程的文件" : "删除了本地的文件"));
+                    records.Add(new SyncActionRecord(DateTime.UtcNow, "删除", SideName(action.Kind), action.RelPath, 0, true, null,
+                        Summary: SideName(action.Kind) == "本地→远程" ? "删除了远程的文件" : "删除了本地的文件"));
                     affected.Add(FullPath(
                         action.Kind == ActionKind.DeleteLocal ? localRoot : remoteRoot, action.RelPath));
                 }
@@ -210,10 +258,11 @@ public static class SyncExecutor
                 }
                 catch (Exception ex)
                 {
-                    var failed = new FailedAction(action, ex.Message);
+                    var failed = new FailedAction(action, DescribeFailure(ex));
                     failures.Add(failed);
-                    log.Add($"失败 删除（{SideName(action.Kind)}）{action.RelPath}：{ex.Message}");
-                    records.Add(new SyncActionRecord(DateTime.UtcNow, "删除", SideName(action.Kind), action.RelPath, 0, false, ex.Message, Summary: $"删除（{SideName(action.Kind)}，未完成）"));
+                    log.Add($"失败 删除（{SideName(action.Kind)}）{action.RelPath}：{DescribeFailure(ex)}");
+                    records.Add(new SyncActionRecord(DateTime.UtcNow, "删除", SideName(action.Kind), action.RelPath, 0, false, DescribeFailure(ex),
+                        Summary: $"删除（{SideName(action.Kind)}，未完成）"));
                     Report(logLine: log[^1], failure: failed);
                 }
             }
@@ -225,6 +274,13 @@ public static class SyncExecutor
             baseline.Flush();   // 收尾/取消/异常统一落库：已完成动作的基线必须完整（契约测试锁定）
         }
 
+        // 展示清单上限：只截 log/records（进 UI 的清单），保留最新一段；
+        // 计数（copied/deleted/…）与 failures 是语义数据，不受上限影响
+        if (log.Count > MaxLogLines)
+            log.RemoveRange(0, log.Count - MaxLogLines);
+        if (records.Count > MaxActionRecords)
+            records.RemoveRange(0, records.Count - MaxActionRecords);
+
         return new SyncPassResult(copied, deleted, conflictResults.Count, renamed, failures, log, affected)
         {
             ScannedEntries = -1,
@@ -233,6 +289,162 @@ public static class SyncExecutor
             UpBytes = upBytes,
             DownBytes = downBytes,
         };
+    }
+
+    // ---------- 非 delete 动作的执行（串行段与并行段共用；并行段只会传入纯文件复制） ----------
+
+    private static void ExecuteNonDelete(ActionItem action, int slotIndex,
+        (string? Log, SyncActionRecord? Record, string? Affected, long Bytes, bool Up)[] parallelSlots,
+        string localRoot, string remoteRoot, BaselineRecorder baseline,
+        List<string> log, List<SyncActionRecord> records, List<FailedAction> failures, List<string> affected,
+        List<ConflictResult> conflictResults,
+        SyncPassOptions options, BandwidthPacer? pacer,
+        ref int copied, ref int deleted, ref int renamed, ref long bytesDone, ref long upBytes, ref long downBytes,
+        bool parallel = false)
+    {
+        switch (action.Kind)
+        {
+            case ActionKind.CopyToRemote:
+            {
+                var line = Copy(localRoot, remoteRoot, action, baseline, options, pacer);
+                var len = 0L;
+                var record = (SyncActionRecord?)null;
+                var affectedPath = FullPath(remoteRoot, action.RelPath);
+                if (!action.Source!.IsDir)
+                {
+                    len = new FileInfo(FullPath(localRoot, action.RelPath)).Length;
+                    record = new SyncActionRecord(DateTime.UtcNow, "复制", "本地→远程", action.RelPath, len, true, null, Summary: "复制到远程");
+                    if (!parallel)
+                    {
+                        copied++;   // 目录创建不计入复制数（并行段的计数在合并时统一累加，避免双重记账）
+                        bytesDone += len;
+                        upBytes += len;
+                    }
+                }
+                Commit(slotIndex, parallelSlots, line, record, affectedPath, len, true, log, records, affected, parallel);
+                break;
+            }
+            case ActionKind.CopyToLocal:
+            {
+                var line = Copy(remoteRoot, localRoot, action, baseline, options, pacer);
+                var len = 0L;
+                SyncActionRecord? record = null;
+                var affectedPath = FullPath(localRoot, action.RelPath);
+                if (!action.Source!.IsDir)
+                {
+                    len = new FileInfo(FullPath(remoteRoot, action.RelPath)).Length;
+                    record = new SyncActionRecord(DateTime.UtcNow, "复制", "远程→本地", action.RelPath, len, true, null, Summary: "复制到本地");
+                    if (!parallel)
+                    {
+                        copied++;
+                        bytesDone += len;
+                        downBytes += len;
+                    }
+                }
+                Commit(slotIndex, parallelSlots, line, record, affectedPath, len, false, log, records, affected, parallel);
+                break;
+            }
+            case ActionKind.ConflictLocalWins:
+            {
+                // 冲突/改名/补记只走串行段（parallel 恒为 false）
+                var c = ResolveConflict(localRoot, remoteRoot, "本地", "远程", action, baseline, log, options, pacer);
+                conflictResults.Add(c);
+                records.Add(new SyncActionRecord(DateTime.UtcNow, "冲突", "本地→远程", c.RelPath, 0, true, c.ConflictCopy, Summary: "解决冲突：采用了本地的版本"));
+                if (c.ConflictCopy is not null)
+                    affected.Add(FullPath(remoteRoot, c.ConflictCopy));   // 副本创建事件同样纳入回声抑制
+                break;
+            }
+            case ActionKind.ConflictRemoteWins:
+            {
+                var c = ResolveConflict(remoteRoot, localRoot, "远程", "本地", action, baseline, log, options, pacer);
+                conflictResults.Add(c);
+                records.Add(new SyncActionRecord(DateTime.UtcNow, "冲突", "远程→本地", c.RelPath, 0, true, c.ConflictCopy, Summary: "解决冲突：采用了远程的版本"));
+                if (c.ConflictCopy is not null)
+                    affected.Add(FullPath(localRoot, c.ConflictCopy));
+                break;
+            }
+            case ActionKind.RenameRemote:
+                Rename(remoteRoot, action, baseline, log);
+                renamed++;
+                records.Add(new SyncActionRecord(DateTime.UtcNow, "重命名", "本地→远程", $"{action.RelPath} → {action.ToPath}", 0, true, null, Summary: "重命名远程的文件"));
+                affected.Add(FullPath(remoteRoot, action.ToPath!));
+                break;
+            case ActionKind.RenameLocal:
+                Rename(localRoot, action, baseline, log);
+                renamed++;
+                records.Add(new SyncActionRecord(DateTime.UtcNow, "重命名", "远程→本地", $"{action.RelPath} → {action.ToPath}", 0, true, null, Summary: "重命名本地的文件"));
+                affected.Add(FullPath(localRoot, action.ToPath!));
+                break;
+            case ActionKind.MarkSynced:
+                baseline.Upsert(action.Source!);   // 仅补记基线，无文件操作
+                log.Add($"已一致 {action.RelPath}（内容相同，无需复制）");   // 必须留日志行：Execute 末尾取 log[^1] 上报
+                break;
+        }
+    }
+
+    /// <summary>成功动作的日志/记录/受影响路径落地：串行段直接进列表，并行段写结果槽（段后按原序合并）。</summary>
+    private static void Commit(int slotIndex,
+        (string? Log, SyncActionRecord? Record, string? Affected, long Bytes, bool Up)[] parallelSlots,
+        string line, SyncActionRecord? record, string affectedPath, long bytes, bool up,
+        List<string> log, List<SyncActionRecord> records, List<string> affected, bool parallel)
+    {
+        if (!parallel)
+        {
+            log.Add(line);
+            if (record is not null)
+                records.Add(record);
+            affected.Add(affectedPath);
+        }
+        else
+        {
+            parallelSlots[slotIndex] = (line, record, affectedPath, bytes, up);
+        }
+    }
+
+    private static string FailureLine(ActionItem action, Exception ex)
+        => $"失败 {KindText(action.Kind)}（{SideName(action.Kind)}）{action.RelPath}：{DescribeFailure(ex)}";
+
+    // Windows 系统错误码（HResult 的低 16 位）
+    private const int SharingViolation = unchecked((int)0x80070020);
+    private const int LockViolation = unchecked((int)0x80070021);
+    private const int AccessDenied = unchecked((int)0x80070005);
+    private const int PathTooLongCode = unchecked((int)0x800700CE);
+    private const int DiskFull = unchecked((int)0x80070070);
+
+    /// <summary>
+    /// 失败原因的面向用户文本（结果明细「失败原因」列、详情面板、日志行共用）：系统常见错误翻译成直白中文；
+    /// 程序自己给出的中文说明与无法识别的错误原样保留，不丢细节。
+    /// </summary>
+    public static string DescribeFailure(Exception ex)
+    {
+        var raw = ex.Message ?? "";
+        if (raw.Any(c => c is >= '\u4E00' and <= '\u9FFF'))
+            return raw;
+        var known = ex.HResult switch
+        {
+            SharingViolation or LockViolation => "文件正被其他程序占用，暂时无法读写",
+            AccessDenied => "没有访问权限（文件可能是只读，或需要更高权限）",
+            PathTooLongCode => "路径太长，超出了系统允许的长度",
+            DiskFull => "磁盘空间已满",
+            _ when ex is DirectoryNotFoundException or FileNotFoundException
+                => "文件或文件夹不存在（可能已被移动或删除，或网络盘、移动盘未连接）",
+            _ => null,
+        };
+        return known ?? (ex is IOException ? $"读写文件时出错（{raw}）" : raw);
+    }
+
+    private static SyncActionRecord FailureRecord(ActionItem action, Exception ex)
+        => new(DateTime.UtcNow, KindText(action.Kind), SideName(action.Kind), action.RelPath, 0, false, DescribeFailure(ex),
+            Summary: $"{KindText(action.Kind)}（{SideName(action.Kind)}，未完成）");
+
+    private static void RecordFailure(ActionItem action, Exception ex, List<string> log,
+        List<SyncActionRecord> records, List<FailedAction> failures, Action<string?, string?, FailedAction?> report)
+    {
+        var failed = new FailedAction(action, DescribeFailure(ex));
+        failures.Add(failed);
+        log.Add(FailureLine(action, ex));
+        records.Add(FailureRecord(action, ex));
+        report(log[^1], null, failed);
     }
 
     // ---------- 重命名 ----------
@@ -269,8 +481,9 @@ public static class SyncExecutor
 
     // ---------- 复制 ----------
 
-    private static void Copy(string srcRoot, string dstRoot, ActionItem action, BaselineRecorder baseline,
-        List<string> log, SyncPassOptions options, BandwidthPacer? pacer)
+    /// <summary>执行一次复制（临时文件 + 原子改名 + 可选回读校验），返回用户可读日志行。</summary>
+    private static string Copy(string srcRoot, string dstRoot, ActionItem action, BaselineRecorder baseline,
+        SyncPassOptions options, BandwidthPacer? pacer)
     {
         var rel = action.RelPath;
         var src = FullPath(srcRoot, rel);
@@ -280,8 +493,7 @@ public static class SyncExecutor
         {
             Directory.CreateDirectory(dst);
             baseline.Upsert(new FileEntry(rel, 0, Directory.GetLastWriteTimeUtc(dst), IsDir: true));
-            log.Add($"目录 {SideName(action.Kind)} {rel}");
-            return;
+            return $"目录 {SideName(action.Kind)} {rel}";
         }
 
         if (Directory.Exists(dst))
@@ -331,7 +543,7 @@ public static class SyncExecutor
         }
 
         baseline.Upsert(new FileEntry(rel, srcInfo.Length, srcInfo.LastWriteTimeUtc, IsDir: false, Hash: sourceHash));
-        log.Add($"复制 {SideName(action.Kind)} {rel}（{srcInfo.Length} B）");
+        return $"复制 {SideName(action.Kind)} {rel}（{srcInfo.Length} B）";
     }
 
     // ---------- 冲突 ----------
@@ -366,7 +578,7 @@ public static class SyncExecutor
         var copyAction = action.Kind == ActionKind.ConflictLocalWins
             ? action with { Kind = ActionKind.CopyToRemote }
             : action with { Kind = ActionKind.CopyToLocal };
-        Copy(winnerRoot, loserRoot, copyAction, baseline, log, options, pacer);
+        log.Add(Copy(winnerRoot, loserRoot, copyAction, baseline, options, pacer));
 
         // 日志只留一行摘要；表格化详情由 UI 冲突表呈现
         log.Add(conflictName is null
@@ -463,36 +675,47 @@ public static class SyncExecutor
     /// 基线批量提交器：动作成功只进缓冲，每 500 条/通道收尾/取消/异常时一次事务落库。
     /// 首轮百万文件按逐动作提交 = 百万次事务 fsync，是首轮极慢的主因；批量后进程崩溃至多丢
     /// 最后一批未落库条目，下轮按「新建 + 两端一致」自愈补记，语义与逐条提交等价（契约测试锁定）。
+    /// 并行复制下多线程共用一个实例：缓冲/落库全程上锁。
     /// </summary>
     private sealed class BaselineRecorder(IStateStore store)
     {
         private const int FlushEvery = 500;
+        private readonly object _gate = new();
         private readonly List<FileEntry> _pendingUpserts = [];
         private readonly List<string> _pendingRemovals = [];
 
         public void Upsert(FileEntry entry)
         {
-            _pendingUpserts.Add(entry);
-            if (_pendingUpserts.Count >= FlushEvery) Flush();
+            lock (_gate)
+            {
+                _pendingUpserts.Add(entry);
+                if (_pendingUpserts.Count >= FlushEvery) Flush();
+            }
         }
 
         public void Remove(string relPath)
         {
-            _pendingRemovals.Add(relPath);
-            if (_pendingRemovals.Count >= FlushEvery) Flush();
+            lock (_gate)
+            {
+                _pendingRemovals.Add(relPath);
+                if (_pendingRemovals.Count >= FlushEvery) Flush();
+            }
         }
 
         public void Flush()
         {
-            if (_pendingUpserts.Count > 0)
+            lock (_gate)
             {
-                store.Upsert(_pendingUpserts);
-                _pendingUpserts.Clear();
-            }
-            if (_pendingRemovals.Count > 0)
-            {
-                store.Remove(_pendingRemovals);
-                _pendingRemovals.Clear();
+                if (_pendingUpserts.Count > 0)
+                {
+                    store.Upsert(_pendingUpserts);
+                    _pendingUpserts.Clear();
+                }
+                if (_pendingRemovals.Count > 0)
+                {
+                    store.Remove(_pendingRemovals);
+                    _pendingRemovals.Clear();
+                }
             }
         }
     }

@@ -62,7 +62,8 @@ public class MainFormRefreshTests
             Assert.Equal("stopped", main.TaskList.Items[1].ImageKey);  // 禁用任务=红色圆圈
 
             // 自截图留档：真实图标渲染（交付前人工复核，不依赖桌面解锁状态）
-            main.CaptureScreenshot(@"D:\CodingProject\DataSys\verify\screenshots\v139-state-icons.png");
+            if (TestBootstrap.ScreenshotPath("v139-state-icons.png") is { } shot)
+                main.CaptureScreenshot(shot);
         });
     }
 
@@ -362,5 +363,183 @@ public class MainFormRefreshTests
             try { Directory.Delete(remote, true); } catch { }
             try { Directory.Delete(stateDir, true); } catch { }
         }
+    }
+
+    [Fact]
+    public void 通道错误_原因上行到详情头部()
+    {
+        // v1.7.0 P2：根目录不可达等通道级错误此前只显示「错误（重试中）」，
+        // 原因（哪个路径、什么异常）不上行——用户无从判断是断网、盘符掉线还是路径配错
+        var stateDir = Path.Combine(Path.GetTempPath(), $"datasync-ui-err-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(stateDir);
+        try
+        {
+            LayoutGateTests.StaRun(() =>
+            {
+                ResetUiState();
+                var configs = new List<SyncTaskConfig>
+                {
+                    new("错误任务", SyncMode.Bidirectional,
+                        Path.Combine(stateDir, "不存在的源"), Path.Combine(stateDir, "不存在的目标")),
+                };
+                var configPath = Path.Combine(stateDir, "tasks.json");
+                TaskConfigStore.Save(configPath, configs);
+                using var orch = new SyncOrchestrator(configPath, Path.Combine(stateDir, "db"));
+                orch.StartAll();
+                try
+                {
+                    using var main = new MainForm(orch);
+                    main.RefreshRows(configs);
+                    _ = main.TaskList.Handle;
+                    main.TaskList.Items[0].Checked = true;
+                    Assert.True(WaitUntil(() => orch.Find("错误任务")?.Status.State == SyncTaskState.Error),
+                        "任务应进入错误态");
+                    main.UpdateDetails();
+                    Assert.Contains("错误", main.DetailHeaderText);
+                    Assert.Contains("不存在的源", main.DetailHeaderText);   // 原因里的路径必须可见
+                }
+                finally { orch.Dispose(); }
+            });
+        }
+        finally
+        {
+            try { Directory.Delete(stateDir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void 通道错误_系统权限错误_原因翻译成直白中文()
+    {
+        // 目录存在但当前账号无权读取：抛出的是系统英文异常，界面上必须是直白中文而非英文原文
+        var root = Path.Combine(Path.GetPathRoot(Environment.SystemDirectory)!, "System Volume Information");
+        try { Directory.EnumerateFileSystemEntries(root).FirstOrDefault(); return; }   // 当前账号读得到（如 SYSTEM）：场景不成立
+        catch (UnauthorizedAccessException) { }
+        var stateDir = Path.Combine(Path.GetTempPath(), $"datasync-ui-err-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(stateDir);
+        try
+        {
+            LayoutGateTests.StaRun(() =>
+            {
+                ResetUiState();
+                var configs = new List<SyncTaskConfig>
+                {
+                    new("无权任务", SyncMode.Bidirectional, root, Path.Combine(stateDir, "目标")),
+                };
+                var configPath = Path.Combine(stateDir, "tasks.json");
+                TaskConfigStore.Save(configPath, configs);
+                using var orch = new SyncOrchestrator(configPath, Path.Combine(stateDir, "db"));
+                orch.StartAll();
+                try
+                {
+                    using var main = new MainForm(orch);
+                    main.RefreshRows(configs);
+                    _ = main.TaskList.Handle;
+                    main.TaskList.Items[0].Checked = true;
+                    Assert.True(WaitUntil(() => orch.Find("无权任务")?.Status.State == SyncTaskState.Error),
+                        "任务应进入错误态");
+                    main.UpdateDetails();
+                    Assert.Contains("没有访问权限", main.DetailHeaderText);
+                    Assert.DoesNotContain("Access to the path", main.DetailHeaderText);
+                }
+                finally { orch.Dispose(); }
+            });
+        }
+        finally
+        {
+            try { Directory.Delete(stateDir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void 定时刷新_原地更新不重建行_勾选零事件_不重写界面状态()
+    {
+        // v1.7.0 P2：旧实现每秒 Clear+重建整表（实测：每次刷新重触发 2 次 ItemChecked
+        // → 每秒重写 ui-state.json；滚动位置/选中态每秒重置）。原地更新后这些全部归零。
+        LayoutGateTests.StaRun(() =>
+        {
+            ResetUiState();
+            using var main = new MainForm();
+            var configs = new List<SyncTaskConfig> { Config("任务A"), Config("任务B") };
+            main.RefreshRows(configs);
+            _ = main.TaskList.Handle;
+            main.TaskList.Items[0].Checked = true;   // 用户勾选一次（唯一的合法事件源）
+
+            var before = main.TaskList.Items.Cast<ListViewItem>().Select(i => i.Text).ToArray();
+            var events = 0;
+            main.TaskList.ItemChecked += (_, _) => events++;
+            for (var i = 0; i < 5; i++)
+                main.RefreshRows(configs);
+
+            var after = main.TaskList.Items.Cast<ListViewItem>().Select(i => i.Text).ToArray();
+            Assert.Equal(before, after);
+            Assert.Equal(0, events);   // 刷新不得重触发 ItemChecked（旧实现 5 次刷新触发 10 次）
+
+            // ui-state.json 只由用户操作写入，不因定时刷新重写
+            var uiState = Path.Combine(AppPaths.Root, "ui-state.json");
+            File.Delete(uiState);
+            for (var i = 0; i < 3; i++)
+                main.RefreshRows(configs);
+            Assert.False(File.Exists(uiState));
+        });
+    }
+
+    [Fact]
+    public void 定时刷新_配置增删按原地增删行()
+    {
+        LayoutGateTests.StaRun(() =>
+        {
+            ResetUiState();
+            using var main = new MainForm();
+            main.RefreshRows([Config("任务A"), Config("任务B")]);
+            _ = main.TaskList.Handle;
+            var itemB = main.TaskList.Items[1];
+
+            main.RefreshRows([Config("任务B"), Config("任务C")]);   // 删 A 增 C，B 保留
+
+            Assert.Equal(2, main.TaskList.Items.Count);
+            Assert.Equal("任务B", main.TaskList.Items[0].Text);
+            Assert.Equal("任务C", main.TaskList.Items[1].Text);
+            Assert.Same(itemB, main.TaskList.Items[0]);   // B 是原地保留，不是重建
+        });
+    }
+
+    [Fact]
+    public void 窗体隐藏到托盘后_刷新计时器停表_显示时恢复()
+    {
+        LayoutGateTests.StaRun(() =>
+        {
+            ResetUiState();
+            using var main = new MainForm();
+            main.StartPosition = FormStartPosition.Manual;
+            main.Location = new Point(-20000, -20000);   // 离屏显示，不打扰桌面
+            Assert.False(main.RefreshTimerEnabled, "隐藏时计时器应停止（旧实现托盘状态下仍每秒全量刷新）");
+
+            main.Visible = true;
+            Assert.True(main.RefreshTimerEnabled, "显示时计时器应运行");
+
+            main.Visible = false;
+            Assert.False(main.RefreshTimerEnabled);
+        });
+    }
+
+    [Fact]
+    public void 状态列宽度_必须容纳待重试文案_不截断()
+    {
+        // v1.7.0 P1：v1.6.0 新增的「N 项待重试」在 90px 状态列里数字被完全截掉
+        // （实测「等待文件变化（3 项待重试）」需 155px）。列宽按实际渲染宽度度量，不凭估算。
+        LayoutGateTests.StaRun(() =>
+        {
+            using var main = new MainForm();
+            _ = main.TaskList.Handle;
+            var col = main.TaskList.Columns[4];   // 状态列
+            foreach (var text in new[] { "等待文件变化（3 项待重试）", "等待文件变化（128 项待重试）" })
+            {
+                var need = TextRenderer.MeasureText(text, main.TaskList.Font,
+                    new Size(int.MaxValue, int.MaxValue),
+                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
+                Assert.True(col.Width >= need + 4,
+                    $"状态列宽 {col.Width}px 装不下「{text}」（实际渲染需 {need}px）");
+            }
+        });
     }
 }

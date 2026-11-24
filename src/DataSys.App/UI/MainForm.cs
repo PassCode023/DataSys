@@ -70,7 +70,7 @@ public sealed class MainForm : Form
     private readonly DataGridView _conflictGrid = new()
     {
         Dock = DockStyle.Fill,
-        Height = 96,
+        Height = 112,   // 表头 + 两行折行内容（单元格自动换行后每行约两倍高，v1.7.2）
         ReadOnly = true,
         AllowUserToAddRows = false,
         AllowUserToDeleteRows = false,
@@ -87,6 +87,7 @@ public sealed class MainForm : Form
     private DateTime _prevSpeedTick = DateTime.MinValue;
     private readonly HashSet<string> _checkedNames;   // 勾选的任务（跨启动记忆，详情面板跟随）
     private bool _firstRestore = true;
+    private List<SyncTaskConfig> _configs = [];   // 配置缓存：只在保存/重载时读盘，每秒刷新不碰 tasks.json
 
     public MainForm(SyncOrchestrator? orchestrator = null)
     {
@@ -112,6 +113,9 @@ public sealed class MainForm : Form
         _conflictGrid.Columns["winner"]!.FillWeight = 18;
         _conflictGrid.Columns["copy"]!.FillWeight = 32;
         _conflictGrid.Columns["result"]!.FillWeight = 12;
+        // 单元格自动换行、行高随内容：长文件名/副本名折行显示，而不是被省略号截掉（v1.7.2）
+        _conflictGrid.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+        _conflictGrid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells;
 
         // 顶部工具条
         var toolbar = new FlowLayoutPanel
@@ -136,7 +140,7 @@ public sealed class MainForm : Form
             new ColumnHeader { Text = "模式", Width = 130 },
             new ColumnHeader { Text = "本地路径", Width = 190 },
             new ColumnHeader { Text = "远程路径", Width = 190 },
-            new ColumnHeader { Text = "状态", Width = 90 },
+            new ColumnHeader { Text = "状态", Width = StatusColumnWidth(_list.Font) },
             new ColumnHeader { Text = "上次同步", Width = 130 },
         ]);
 
@@ -185,9 +189,28 @@ public sealed class MainForm : Form
 
         _refreshTimer.Tick += (_, _) => { RefreshRows(); UpdateDetails(); UpdateTaskbar(); };
         _list.ItemChecked += (_, _) => { UpdateDetails(); SaveCheckedNames(); };
-        _refreshTimer.Start();
+        _configs = LoadConfigs();
         RefreshRows();
     }
+
+    /// <summary>托盘隐藏期间停表：窗口不可见就没人看进度，每秒读配置+刷新列表纯属浪费
+    /// （旧实现隐藏后照跑，且每秒重写 ui-state.json）。显示时恢复并立即刷新一轮。</summary>
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        if (Visible)
+        {
+            RefreshRows();
+            _refreshTimer.Start();
+        }
+        else
+        {
+            _refreshTimer.Stop();
+        }
+    }
+
+    /// <summary>刷新计时器运行状态（测试断言托盘隐藏停表）。</summary>
+    internal bool RefreshTimerEnabled => _refreshTimer.Enabled;
 
     /// <summary>按钮操作目标（编辑/删除/立即同步/暂停）：优先点选行（高亮），无点选时回退到勾选项。
     /// v1.5.0 修正：旧实现勾选优先于点选——勾了任务A后点选高亮任务B再点「删除」，删的是A（误删陷阱）。
@@ -250,7 +273,7 @@ public sealed class MainForm : Form
         var name = SelectedTaskName();
         if (name is null) { Info("请先选中一个任务。"); return; }
 
-        var config = LoadConfigs().FirstOrDefault(c => c.Name == name);
+        var config = _configs.FirstOrDefault(c => c.Name == name);
         if (config is null) return;
 
         using var dialog = new TaskEditDialog(config);
@@ -308,7 +331,7 @@ public sealed class MainForm : Form
             return;
         }
         // 有任务行但编排器里没有 runner：要么确实禁用，要么启动失败（如部署缺原生库、状态库损坏）——必须区分，不能瞎猜
-        var config = LoadConfigs().FirstOrDefault(c => c.Name == name);
+        var config = _configs.FirstOrDefault(c => c.Name == name);
         Info(config is not null && !config.Enabled
             ? $"任务「{name}」当前是禁用状态，请点「编辑」勾选「启用任务」后再同步。"
             : $"任务「{name}」已保存但未能启动，请点顶部「查看日志」查看失败原因。");
@@ -328,7 +351,7 @@ public sealed class MainForm : Form
             Info("请先在列表中点选（或勾选）一个任务。");
             return;
         }
-        var config = LoadConfigs().FirstOrDefault(c => c.Name == name);
+        var config = _configs.FirstOrDefault(c => c.Name == name);
         Info(config is not null && !config.Enabled
             ? $"任务「{name}」当前是禁用状态，无需暂停/恢复。"
             : $"任务「{name}」已保存但未能启动，请点顶部「查看日志」查看失败原因。");
@@ -351,13 +374,14 @@ public sealed class MainForm : Form
 
     // ---------- 数据 ----------
 
-    private List<SyncTaskConfig> LoadConfigs() => TaskConfigStore.Load(AppPaths.ConfigPath);
+    private List<SyncTaskConfig> LoadConfigs() => _configs = TaskConfigStore.Load(AppPaths.ConfigPath);
 
     private void SaveConfigWith(Func<List<SyncTaskConfig>, bool> mutate)
     {
         var configs = LoadConfigs();
         if (!mutate(configs)) return;
         TaskConfigStore.Save(AppPaths.ConfigPath, configs);
+        _configs = configs;   // 保存后同步缓存：定时刷新不再重读 tasks.json
     }
 
     /// <summary>状态图标：运行中=绿色箭头，暂停=黄色双竖条，已停止=红色圆圈，异常=红圈叹号（与状态文字同行互补）。</summary>
@@ -459,6 +483,13 @@ public sealed class MainForm : Form
         _ => mode.ToString(),
     };
 
+    /// <summary>状态列宽度：按最长可能文案的实际渲染宽度度量（不凭估算坐标）。
+    /// v1.6.0 的「N 项待重试」在旧 90px 固定列里数字被完全截掉（实际渲染需 155~190px）。</summary>
+    private static int StatusColumnWidth(Font font)
+        => Math.Max(90, TextRenderer.MeasureText("等待文件变化（9999 项待重试）", font,
+            new Size(int.MaxValue, int.MaxValue),
+            TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width + 12);
+
     private static string StateName(SyncTaskState state) => state switch
     {
         SyncTaskState.Idle => "等待文件变化",
@@ -505,9 +536,7 @@ public sealed class MainForm : Form
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
     }
 
-    private static string UiStatePath => Path.Combine(AppPaths.Root, "ui-state.json");
-
-    private static HashSet<string> LoadCheckedNames()
+    private static string UiStatePath => Path.Combine(AppPaths.Root, "ui-state.json");    private static HashSet<string> LoadCheckedNames()
     {
         try
         {
@@ -537,14 +566,13 @@ public sealed class MainForm : Form
         }
     }
 
-    private void RefreshRows() => RefreshRows(LoadConfigs());
+    private void RefreshRows() => RefreshRows(_configs);
 
     internal void RefreshRows(IReadOnlyList<SyncTaskConfig> configs)
     {
-        // 整表重建会丢掉用户状态：先记住勾选/选中的任务名，重建后按名恢复。
-        // 勾选 = 详情面板跟随该任务，绝不能被每秒一次的定时刷新抹掉。
-        // 跨启动记忆：配置列表非空时消费恢复机会（生产中 tasks.json 总先于窗口存在），
-        // 记忆的任务若已不在配置里则视为放弃恢复。
+        _configs = [.. configs];   // 显式传入（测试/初始）也同步缓存
+
+        // 勾选/选中目标名（跨启动记忆语义保持不变）
         HashSet<string> checkedNames;
         if (_firstRestore && _checkedNames.Count > 0 && configs.Count > 0)
         {
@@ -561,27 +589,42 @@ public sealed class MainForm : Form
         _list.BeginUpdate();
         try
         {
-            _list.Items.Clear();
+            // 原地更新：按任务名匹配既有行增删改，绝不 Clear 重建——每秒重建会
+            // 重触发 ItemChecked（连带每秒重写 ui-state.json）、抹掉滚动位置（v1.2/v1.7 两轮实测教训）
+            for (var i = _list.Items.Count - 1; i >= 0; i--)
+            {
+                if (!configs.Any(c => c.Name == _list.Items[i].Text))
+                    _list.Items.RemoveAt(i);
+            }
             foreach (var config in configs)
             {
                 var runner = _orchestrator?.Find(config.Name);
                 var status = runner?.Status;
-                var item = new ListViewItem(config.Name)
+                ListViewItem? item = null;
+                for (var i = 0; i < _list.Items.Count; i++)
                 {
-                    ImageKey = StateIconKey(config, status?.State ?? SyncTaskState.Idle),
-                };
-                item.SubItems.Add(ModeName(config.Mode));
-                item.SubItems.Add(config.LocalPath);
-                item.SubItems.Add(config.RemotePath);
-                item.SubItems.Add(StatusCellText(config, status));
-                item.SubItems.Add(status?.LastPassAtUtc is null
+                    if (_list.Items[i].Text == config.Name) { item = _list.Items[i]; break; }
+                }
+                if (item is null)
+                {
+                    item = new ListViewItem(config.Name);
+                    for (var s = 0; s < 5; s++) item.SubItems.Add(string.Empty);
+                    _list.Items.Add(item);
+                }
+                item.ImageKey = StateIconKey(config, status?.State ?? SyncTaskState.Idle);
+                item.SubItems[1].Text = ModeName(config.Mode);
+                item.SubItems[2].Text = config.LocalPath;
+                item.SubItems[3].Text = config.RemotePath;
+                item.SubItems[4].Text = StatusCellText(config, status);
+                item.SubItems[5].Text = status?.LastPassAtUtc is null
                     ? "—"
-                    : status.LastPassAtUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"));
-                if (RowColor(config, status) is { } rowColor)
-                    item.ForeColor = rowColor;
-                _list.Items.Add(item);
-                if (checkedNames.Contains(config.Name)) item.Checked = true;
-                if (config.Name == selectedName) item.Selected = true;
+                    : status.LastPassAtUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+                item.ForeColor = RowColor(config, status) ?? _list.ForeColor;
+                var wantChecked = checkedNames.Contains(config.Name);
+                if (item.Checked != wantChecked)
+                    item.Checked = wantChecked;   // 仅在变化时设置，刷新期零事件
+                if (config.Name == selectedName && !item.Selected)
+                    item.Selected = true;
             }
             _statusLabel.Text = BuildStatusText(
                 configs.Count,
@@ -657,6 +700,15 @@ public sealed class MainForm : Form
                 _detailCurrent.Text = $"正在校验：{Tail(live.CurrentItem, 60)}";
             _detailHeader.Text = $"「{runner.Name}」{head}";
             if (live.Phase != SyncProgressPhase.Scan) _detailCurrent.Text = live.Phase == SyncProgressPhase.Diff ? _detailCurrent.Text : "";
+            _detailBar.Visible = false;
+        }
+        else if (status.State == SyncTaskState.Error)
+        {
+            // v1.7.0：通道级错误的原因上行（根目录不可达/权限等），不能只让用户看到「错误（重试中）」
+            _detailHeader.Text = string.IsNullOrEmpty(status.LastError)
+                ? $"「{runner.Name}」错误（自动重试中）"
+                : $"「{runner.Name}」错误（自动重试中）：{status.LastError}";
+            _detailCurrent.Text = "";
             _detailBar.Visible = false;
         }
         else if (live.Total > 0)

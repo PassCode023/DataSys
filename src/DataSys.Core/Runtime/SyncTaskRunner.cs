@@ -15,8 +15,16 @@ public sealed class SyncTaskRunner : IDisposable
     private static readonly TimeSpan[] DefaultRetryDelays =
         [TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(45), TimeSpan.FromMinutes(5)];
 
+    /// <summary>监听被证明有效时对账间隔的下限（秒）：事件触达是实时路径，对账只是兜底。</summary>
+    internal const int ProvenWatcherPollFloorSec = 300;
+
+    /// <summary>对账间隔：监听已被证明能收到变更（两端收到过事件且未出错重建）时拉长到下限 5 分钟，
+    /// 否则（网盘映射盘收不到通知）保持配置值。</summary>
+    internal static int EffectivePollIntervalSec(bool watchersProvenAlive, int configuredSec)
+        => watchersProvenAlive ? Math.Max(configuredSec, ProvenWatcherPollFloorSec) : configuredSec;
+
     private readonly SyncTaskConfig _config;
-    private readonly SqliteStateStore _store;
+    private readonly CachedStateStore _store;
     private readonly ExcludeMatcher _filter;
     private readonly History.HistoryStore _history;
     private readonly ISyncLogger _log;
@@ -25,8 +33,13 @@ public sealed class SyncTaskRunner : IDisposable
 
     private readonly object _gate = new();
     private bool _passRequested;
+    private bool _manualSync;   // 用户显式「立即同步」：FinishLive 不得清理（与回声旗标分离）
     private bool _pollDue;
     private bool _retryDue;
+    private bool _inPass;   // 通道进行中：期间到达的 watcher 事件先登记路径，收尾时统一裁决（当场无法判回声）
+    private readonly object _pendingGate = new();
+    private readonly List<string> _pendingFsEvents = [];   // 进行中到达的事件路径（上限 1 万，防首轮 60 万写入撑爆）
+    private bool _pendingFsOverflow;
     private bool _running;
     private bool _paused;
     private int _retryIndex;
@@ -35,6 +48,8 @@ public sealed class SyncTaskRunner : IDisposable
     private Thread? _loop;
     private FileSystemWatcher? _localWatcher;
     private FileSystemWatcher? _remoteWatcher;
+    private int _localAlive;    // 该侧监听自（重）挂载以来收到过真实事件：0/1，Volatile 读写
+    private int _remoteAlive;
     private Timer? _debounceTimer;
     private Timer? _pollTimer;
     private Timer? _retryTimer;
@@ -45,7 +60,8 @@ public sealed class SyncTaskRunner : IDisposable
         Func<SyncPassOptions, SyncPassResult>? passOverride = null)
     {
         _config = config;
-        _store = new SqliteStateStore(stateDbPath);
+        // 基线常驻内存：首轮 LoadBaseline 后驻留，此后每轮通道不再全量读库（写穿落库，语义不变）
+        _store = new CachedStateStore(new SqliteStateStore(stateDbPath));
         _filter = new ExcludeMatcher(config.ExcludePatterns);
         _log = logger ?? new NullLogger();
         _retryDelays = retryDelays ?? DefaultRetryDelays;
@@ -63,6 +79,12 @@ public sealed class SyncTaskRunner : IDisposable
     public string Name => _config.Name;
     public SyncTaskConfig Config => _config;
 
+    /// <summary>当前生效的对账间隔（秒）——随监听可用性自适应（测试与日志观察用）。</summary>
+    internal int CurrentPollIntervalSec { get; private set; }
+
+    /// <summary>双端监听是否都被真实事件证明可用（未出错重建且收到过事件）。</summary>
+    internal bool WatchersProvenAlive => Volatile.Read(ref _localAlive) != 0 && Volatile.Read(ref _remoteAlive) != 0;
+
     private SyncTaskStatus _status;
     private LiveProgress _live = LiveProgress.Empty;
     private readonly object _liveGate = new();
@@ -71,7 +93,7 @@ public sealed class SyncTaskRunner : IDisposable
     private string _nextRetryHint = "";
     private readonly List<SyncActionRecord> _actionHistory = [];   // 文件动作历史（新在前，上限 300）
     private Exec.CumulativeStats _totals = Exec.CumulativeStats.Empty;
-    private string[] _affectedFiles = [];   // 上一轮成功写入/删除的对端路径：其 watcher 事件按回声忽略（Interlocked 原子替换）
+    private EchoIndex _echo = EchoIndex.From([]);   // 上一轮受影响路径索引：其事件按回声忽略（不可变整份替换）
 
     /// <summary>状态快照（组合实时进度）。状态与阶段在同一锁内发布/读取，UI 永远拿到一致的 (状态, 阶段) 组合，
     /// 不会出现「状态=空闲 但 阶段=扫描中」的自相矛盾。</summary>
@@ -99,14 +121,18 @@ public sealed class SyncTaskRunner : IDisposable
             _paused = false;
         }
         StartWatchers();
+        CurrentPollIntervalSec = Math.Max(1, _config.PollIntervalSec);
         // 防抖计时器：事件到达即重置静默期，静默期满触发一轮通道
-        _debounceTimer = new Timer(_ => TriggerNow(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        _debounceTimer = new Timer(_ => EchoTrigger(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         _pollTimer = new Timer(_ => { lock (_gate) { _pollDue = true; Pulse(); } },
             null, TimeSpan.Zero, TimeSpan.FromSeconds(Math.Max(1, _config.PollIntervalSec)));
+        // 首轮对账请求必须在循环线程启动前置位：若在 Start() 末尾 TriggerNow，
+        // 轮询计时器的零拍首tick可能已让 pass1 开跑，首轮触发落进「进行中」窗口——
+        // manual 旗标按语义会在通道收尾后立刻补跑一轮（v1.7.0 曾因此把 4 个计时类测试全部打挂）
+        lock (_gate) { _manualSync = true; }
         _loop = new Thread(PassLoop) { IsBackground = true, Name = $"datasync-{_config.Name}" };
         _loop.Start();
         _log.Info($"任务启动：{_config.Name}（{_config.Mode}）本地={_config.LocalPath} 远程={_config.RemotePath}");
-        TriggerNow();   // 启动即跑首轮对账
     }
 
     public void Stop()
@@ -148,8 +174,21 @@ public sealed class SyncTaskRunner : IDisposable
         _log.Info($"任务恢复：{_config.Name}");
     }
 
-    /// <summary>立即触发一轮通道（跳过防抖）。暂停状态下忽略。</summary>
+    /// <summary>立即触发一轮通道（跳过防抖）。暂停状态下忽略。
+    /// 用户显式请求走独立旗标 _manualSync：通道进行中的点击在收尾后仍会被执行，
+    /// 绝不与回声旗标一起被 FinishLive 丢弃（旧实现两者共用旗标，进行中的点击会被静默吞掉）。</summary>
     public void TriggerNow()
+    {
+        lock (_gate)
+        {
+            if (!_running || _paused) return;
+            _manualSync = true;
+            Pulse();
+        }
+    }
+
+    /// <summary>防抖定时器到点：与用户显式请求分开，产生的旗标允许被收尾清理（回声丢弃）。</summary>
+    private void EchoTrigger()
     {
         lock (_gate)
         {
@@ -180,11 +219,11 @@ public sealed class SyncTaskRunner : IDisposable
             bool run;
             lock (_gate)
             {
-                while (_running && !_passRequested && !_pollDue && !_retryDue)
+                while (_running && !_passRequested && !_manualSync && !_pollDue && !_retryDue)
                     Monitor.Wait(_gate, 500);
                 if (!_running) return;   // 已停止：线程退出（原先此处会空转烧 CPU 直到进程退出）
-                run = (_passRequested || _pollDue || _retryDue) && !_paused;
-                _passRequested = _pollDue = _retryDue = false;
+                run = (_passRequested || _manualSync || _pollDue || _retryDue) && !_paused;
+                _passRequested = _manualSync = _pollDue = _retryDue = false;
             }
             if (!run) continue;
             RunOnePass();
@@ -210,7 +249,8 @@ public sealed class SyncTaskRunner : IDisposable
                 CurrentItem = null,
             };
         }
-        _affectedFiles = [];   // 新通道开始：清空上一轮回声集合（新写入的路径由 FinishLive 记录）
+        _echo = EchoIndex.From([]);   // 新通道开始：清空上一轮回声索引（新写入的路径由 FinishLive 记录）
+        _inPass = true;   // 通道期间的事件进待裁决清单（见 OnFsEvent）
         var result = new SyncPassResult(0, 0, 0, 0, [], [], []) { ConflictDetails = [], Actions = [] };
         CancellationTokenSource cts;
         lock (_gate)
@@ -228,9 +268,10 @@ public sealed class SyncTaskRunner : IDisposable
                 Cancel = cts.Token,
             });
             var summary = SyncPassSummary.From(DateTime.UtcNow, result);
-            CompletePass(SyncTaskState.Idle, summary, result);
-            PassCompleted?.Invoke(this, new PassCompletedEventArgs(summary));
 
+            // 重试状态必须在 CompletePass 之前更新：它是 Live 快照的唯一发布点，
+            // 发布之后再改 _nextRetryHint，UI 永远看不到新值
+            // （v1.7.0 前靠回声空轮「再发布一次」意外掩盖，回声空轮修复后暴露）。
             if (result.Failures.Count > 0)
             {
                 _log.Warn($"任务 {_config.Name}：{result.Failures.Count} 个动作失败，进入重试（第 {_retryIndex + 1} 次）");
@@ -242,6 +283,8 @@ public sealed class SyncTaskRunner : IDisposable
                 StopRetryTimer();
                 _nextRetryHint = "";
             }
+            CompletePass(SyncTaskState.Idle, summary, result, errorDetail: null);
+            PassCompleted?.Invoke(this, new PassCompletedEventArgs(summary));
         }
         catch (OperationCanceledException)
         {
@@ -254,15 +297,15 @@ public sealed class SyncTaskRunner : IDisposable
         {
             // 根目录不可达（断网/盘符掉线）：置 Error，退避重试等待恢复
             _log.Error($"任务 {_config.Name}：根目录不可达——{ex.Message}");
-            CompletePass(SyncTaskState.Error, null, result);
-            ArmRetry();
+            ArmRetry();   // 先更新重试提示再发布（见上方注释）
+            CompletePass(SyncTaskState.Error, null, result, errorDetail: ex.Message);
             RebuildWatchersLater();   // 路径恢复后重挂监听
         }
         catch (Exception ex)
         {
-            _log.Error($"任务 {_config.Name}：通道异常——{ex.Message}");
-            CompletePass(SyncTaskState.Error, null, result);
+            _log.Error($"任务 {_config.Name}：通道异常——{ex.Message}");   // 日志保留原始异常文本便于排查
             ArmRetry();
+            CompletePass(SyncTaskState.Error, null, result, errorDetail: SyncExecutor.DescribeFailure(ex));   // 界面用直白中文
         }
         finally
         {
@@ -283,7 +326,8 @@ public sealed class SyncTaskRunner : IDisposable
     /// </summary>
     private void ResetPollPhase()
     {
-        var interval = TimeSpan.FromSeconds(Math.Max(1, _config.PollIntervalSec));
+        var interval = TimeSpan.FromSeconds(
+            CurrentPollIntervalSec = EffectivePollIntervalSec(WatchersProvenAlive, Math.Max(1, _config.PollIntervalSec)));
         _pollTimer?.Change(interval, interval);
         lock (_gate)
         {
@@ -295,11 +339,14 @@ public sealed class SyncTaskRunner : IDisposable
 
     private void StartWatchers()
     {
-        TryStartWatcher(_config.LocalPath, ref _localWatcher);
-        TryStartWatcher(_config.RemotePath, ref _remoteWatcher);
+        // （重）挂载时重置「监听被证明可用」：重新挂上的监听在收到事件前不算数
+        Volatile.Write(ref _localAlive, 0);
+        Volatile.Write(ref _remoteAlive, 0);
+        TryStartWatcher(_config.LocalPath, ref _localWatcher, isLocal: true);
+        TryStartWatcher(_config.RemotePath, ref _remoteWatcher, isLocal: false);
     }
 
-    private void TryStartWatcher(string path, ref FileSystemWatcher? watcher)
+    private void TryStartWatcher(string path, ref FileSystemWatcher? watcher, bool isLocal)
     {
         try
         {
@@ -313,10 +360,11 @@ public sealed class SyncTaskRunner : IDisposable
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName
                                | NotifyFilters.LastWrite | NotifyFilters.Size,
             };
-            watcher.Created += OnFsEvent;
-            watcher.Changed += OnFsEvent;
-            watcher.Deleted += OnFsEvent;
-            watcher.Renamed += OnFsEvent;
+            FileSystemEventHandler onFs = (_, e) => OnFsEvent(isLocal, e);
+            watcher.Created += onFs;
+            watcher.Changed += onFs;
+            watcher.Deleted += onFs;
+            watcher.Renamed += (_, e) => OnFsEvent(isLocal, e);
             watcher.Error += OnWatcherError;
             watcher.EnableRaisingEvents = true;
         }
@@ -327,27 +375,30 @@ public sealed class SyncTaskRunner : IDisposable
         }
     }
 
-    private void OnFsEvent(object sender, FileSystemEventArgs e)
+    private void OnFsEvent(bool isLocal, FileSystemEventArgs e)
     {
+        // 收到任何事件都证明该侧监听可用（对账间隔自适应的依据），回声事件同样算证明
+        if (isLocal) Volatile.Write(ref _localAlive, 1);
+        else Volatile.Write(ref _remoteAlive, 1);
         if (IsEcho(e.FullPath)) return;   // 上一轮自己写入的路径：忽略回声
+        if (_inPass)
+        {
+            // 通道进行中的事件无法当场判回声（受影响清单收尾才发布）：登记路径，
+            // 由 FinishLive 用新发布的回声索引逐个裁决——回声丢弃、真实改动照常触发。
+            // 上限 1 万条：首轮海量自身写入时不再逐条登记（溢出视为无真实改动，靠轮询兜底）
+            lock (_pendingGate)
+            {
+                if (_pendingFsEvents.Count < 10_000) _pendingFsEvents.Add(e.FullPath);
+                else _pendingFsOverflow = true;
+            }
+            return;
+        }
         // 防抖：每次事件把静默计时器往后推，静默期满触发一轮通道
         _debounceTimer?.Change(Math.Max(50, _config.DebounceMs), Timeout.Infinite);
     }
 
     /// <summary>事件路径是否落在上一轮受影响路径集合内（自身写入的回声）。</summary>
-    private bool IsEcho(string fullPath)
-    {
-        var affected = Volatile.Read(ref _affectedFiles);
-        foreach (var a in affected)
-        {
-            if (string.Equals(a, fullPath, StringComparison.OrdinalIgnoreCase))
-                return true;
-            if (fullPath.StartsWith(a + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-                || a.StartsWith(fullPath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                return true;   // 文件/目录互相覆盖（复制目录、目录删除事件）
-        }
-        return false;
-    }
+    private bool IsEcho(string fullPath) => Volatile.Read(ref _echo).IsEcho(fullPath);
 
     private void OnWatcherError(object sender, ErrorEventArgs e)
     {
@@ -413,10 +464,25 @@ public sealed class SyncTaskRunner : IDisposable
     /// 通道收尾快照：live 定稿（Phase=Idle、保留上轮计数/扫描总数/起止时间供 UI 查看）与状态切换
     /// 在同一锁内发布——UI 永远看到一致的 (状态, 阶段)，不再出现「状态=空闲但阶段=扫描中」。
     /// </summary>
-    private void CompletePass(SyncTaskState endState, SyncPassSummary? summary, SyncPassResult result)
+    private void CompletePass(SyncTaskState endState, SyncPassSummary? summary, SyncPassResult result,
+        string? errorDetail = null)
     {
         lock (_liveGate)
         {
+            // 空轮（例行对账/回声轮无任何动作）：不得冲掉「最近一次有动作的轮次」的展示——
+            // 摘要/动作清单/字节速率/进度计数/时间戳原样保留，只把阶段收尾到 Idle
+            // （v1.4.1 保住了累计计数，但面板快照仍被空轮覆盖：实测同步 20 个文件 3 秒后面板变「复制 0」）。
+            // 但「史上从未有过动作」的 runner（首轮即空轮，如启动时两端已一致）必须照常发布零摘要，
+            // 否则 LastSummary 恒为 null，等摘要的上层逻辑会永远等不到。
+            var hasActions = result.Copied > 0 || result.Deleted > 0 || result.Renamed > 0
+                || result.ConflictDetails is { Count: > 0 } || result.Failures.Count > 0;
+            if (!hasActions && _status.LastSummary is not null)
+            {
+                _live = _live with { Phase = Exec.SyncProgressPhase.Idle, CurrentItem = null };
+                _status = _status with { State = endState, LastError = errorDetail };
+                return;
+            }
+
             // 累计统计与文件动作历史跨轮累积——空轮询/下一轮不得抹掉上一轮结果（用户实测：明细刚出就被清空）
             // ConflictDetails/Actions 允许为 null（记录默认值）：异常/取消路径携带的空结果不得在此 NRE 崩掉通道线程
             _totals = _totals with
@@ -451,18 +517,37 @@ public sealed class SyncTaskRunner : IDisposable
             _status = new SyncTaskStatus(endState,
                 summary?.CompletedAtUtc ?? _status.LastPassAtUtc,
                 summary ?? _status.LastSummary,
-                _live);
+                _live,
+                errorDetail);   // 成功轮传 null 清空；错误轮携带原因（详情头部展示）
         }
     }
 
-    /// <summary>通道收尾：记录受影响路径抑制回声、丢弃排队中的回声触发（live/状态已在 CompletePass 原子发布）。</summary>
+    /// <summary>通道收尾：发布受影响路径索引、对进行中登记的事件逐路径裁决、按需解除/保留防抖
+    /// （live/状态已在 CompletePass 原子发布）。</summary>
     private void FinishLive(SyncPassResult result)
     {
-        string[] affected = result.AffectedFiles as string[] ?? [.. result.AffectedFiles ?? []];
-        Interlocked.Exchange(ref _affectedFiles, affected);
+        var echo = EchoIndex.From(result.AffectedFiles ?? []);
+        Volatile.Write(ref _echo, echo);
+        List<string> pending;
+        bool overflow;
+        lock (_pendingGate)
+        {
+            pending = [.. _pendingFsEvents];
+            _pendingFsEvents.Clear();
+            overflow = _pendingFsOverflow;
+            _pendingFsOverflow = false;
+        }
+        // 本轮自身写入引发的回声事件已在收尾前武装了防抖定时器（当时无法判回声）：
+        // 全部是回声 → 解除定时器（v1.7.0 前每轮真实同步后约 1 秒必跟一轮全量空扫描）；
+        // 存在真实改动 → 保留防抖，到点照常触发。
+        var hasRealChange = overflow || pending.Any(p => !echo.IsEcho(p));
+        _inPass = false;
         lock (_gate)
         {
-            _passRequested = false;   // 本轮写入引发的回声事件已触发排队（写入发生在防抖窗内），丢弃之
+            _passRequested = false;
+            _debounceTimer?.Change(
+                hasRealChange ? TimeSpan.FromMilliseconds(Math.Max(50, _config.DebounceMs)) : Timeout.InfiniteTimeSpan,
+                Timeout.InfiniteTimeSpan);
         }
     }
 

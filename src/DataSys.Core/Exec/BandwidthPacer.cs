@@ -18,15 +18,21 @@ public sealed class BandwidthPacer
         _bytesPerSecond = bytesPerSecond;
     }
 
-    /// <summary>本次写入 bytes 字节前调用；超出配额时休眠到配额允许的时刻。</summary>
+    /// <summary>本次写入 bytes 字节前调用；超出配额时休眠到配额允许的时刻。
+    /// 并行复制下多线程共用一个实例：授予记账必须原子（丢失更新会让配额虚高、限速失效）。</summary>
     public void WaitPermitted(long bytes)
     {
-        _granted += bytes;
-        var allowedSeconds = _clock.Elapsed.TotalSeconds;
-        var allowedBytes = (long)(allowedSeconds * _bytesPerSecond);
-        var excess = _granted - allowedBytes;
-        if (excess <= 0) return;
-        var waitMs = (double)excess / _bytesPerSecond * 1000;
-        if (waitMs >= 50) Thread.Sleep((int)Math.Min(waitMs, 5000));
+        double waitMs;
+        lock (_clock)
+        {
+            _granted += bytes;
+            var allowedBytes = _clock.Elapsed.TotalSeconds * _bytesPerSecond;
+            var excess = _granted - allowedBytes;
+            if (excess <= 0)
+                return;
+            waitMs = excess / _bytesPerSecond * 1000;
+        }
+        if (waitMs >= 50)
+            Thread.Sleep((int)Math.Min(waitMs, 5000));   // 睡眠在锁外：不阻塞其他线程记账
     }
 }

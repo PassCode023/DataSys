@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using DataSys.App;
+using DataSys.App.Gate;
 using DataSys.App.UI;
 using DataSys.Core.Runtime;
 
@@ -8,16 +9,58 @@ namespace DataSys.Tests;
 
 /// <summary>
 /// 整个测试进程的数据目录固定重定向到临时沙盒（ModuleInitializer 先于一切测试触碰 AppPaths），
-/// 任何测试都不会读写用户真实 %APPDATA%。
+/// 任何测试都不会读写用户真实 %APPDATA%。测试进程启动时清扫各测试类遗留在 %TEMP% 的
+/// datasync-* 旧产物（v1.7.2：此前从不清理，已积数千个），退出时清掉本次沙盒。
 /// </summary>
 internal static class TestBootstrap
 {
     [System.Runtime.CompilerServices.ModuleInitializer]
     internal static void Init()
     {
+        SweepStaleTestArtifacts();   // 必须在启动时做：进程退出阶段只给退出处理很短的时间，删几千个文件会被中途掐断
         var home = Path.Combine(Path.GetTempPath(), $"datasync-tests-{Guid.NewGuid():N}");
         Directory.CreateDirectory(home);
         Environment.SetEnvironmentVariable("DATASYS_HOME", home);
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => { try { Directory.Delete(home, true); } catch { } };
+    }
+
+    /// <summary>
+    /// 清扫 %TEMP% 下超过 1 小时没改动过的 datasync-* 文件/目录。留一小时余量：
+    /// 另一个测试进程可能正在运行，它的临时文件必须原样保留。
+    /// </summary>
+    private static void SweepStaleTestArtifacts()
+    {
+        var cutoff = DateTime.UtcNow.AddHours(-1);
+        // 先取完整清单再删：边枚举边删除会让目录枚举提前结束、漏掉条目
+        foreach (var path in Directory.GetFileSystemEntries(Path.GetTempPath(), "datasync-*"))
+        {
+            try
+            {
+                var isDir = Directory.Exists(path);
+                var lastWrite = isDir ? Directory.GetLastWriteTimeUtc(path) : File.GetLastWriteTimeUtc(path);
+                if (lastWrite > cutoff) continue;
+                if (isDir) Directory.Delete(path, true);
+                else File.Delete(path);
+            }
+            catch
+            {
+                // 被占用/无权限：留着下次再清
+            }
+        }
+    }
+
+    /// <summary>仓库内 verify\screenshots\ 的截图路径（从测试输出目录向上找 DataSys.slnx）。
+    /// 找不到仓库（从别处运行）时返回 null，调用方跳过留档。</summary>
+    internal static string? ScreenshotPath(string fileName)
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        {
+            if (!File.Exists(Path.Combine(dir.FullName, "DataSys.slnx"))) continue;
+            var shots = Path.Combine(dir.FullName, "verify", "screenshots");
+            Directory.CreateDirectory(shots);
+            return Path.Combine(shots, fileName);
+        }
+        return null;
     }
 }
 
@@ -44,7 +87,9 @@ public sealed class LocalJourneyE2ETests : IDisposable
 
     public void Dispose()
     {
-        // 沙盒数据目录由 TestBootstrap 统一管理，无需逐测试清理
+        // 探针文件是测试自己写进用户沙盒盘的：用完即清，不给用户的真实任务留下两端不一致的文件
+        foreach (var root in new[] { SrcRoot, DstRoot })
+            try { File.Delete(Path.Combine(root, ProbeFile)); } catch { }
     }
 
     [Fact]
@@ -302,6 +347,8 @@ public sealed class LocalJourneyE2ETests : IDisposable
         try
         {
             var recentLog = "";
+            var truncated = "未扫描到冲突表";
+            var truncatedMin = "未在最小尺寸下扫描";
             var taskName = "冲突-" + Guid.NewGuid().ToString("N")[..8];   // 唯一任务名：独立状态库，保证首轮确定性冲突
             var (popups, _) = RunJourney((owner, popups) =>
             {
@@ -341,7 +388,19 @@ public sealed class LocalJourneyE2ETests : IDisposable
                                 recentLog = string.Join("§", grid.Rows.Cast<DataGridViewRow>()
                                     .Select(r => string.Join("|", r.Cells.Cast<DataGridViewCell>()
                                         .Select(c => c.FormattedValue?.ToString()))));
-                                main.CaptureScreenshot(@"D:\CodingProject\DataSys\verify\screenshots\journey-conflict-grid.png");
+                                // 冲突表各列内容必须完整可见（v1.7.2：「保留版本」「被替换的旧版」此前被省略号截断）
+                                truncated = string.Join("；", LayoutOverlapScanner.ScanTruncations(main)
+                                    .Select(t => $"{t.Control}：「{t.Text}」需 {t.NeededPx}px / 有 {t.HavePx}px"));
+                                if (TestBootstrap.ScreenshotPath("journey-conflict-grid.png") is { } shot)
+                                    main.CaptureScreenshot(shot);
+
+                                // 同一画面缩到最小窗口尺寸再查一遍、再留一张图（UI 红线要求含最小尺寸目检）
+                                main.Size = main.MinimumSize;
+                                Application.DoEvents();
+                                truncatedMin = string.Join("；", LayoutOverlapScanner.ScanTruncations(main)
+                                    .Select(t => $"{t.Control}：「{t.Text}」需 {t.NeededPx}px / 有 {t.HavePx}px"));
+                                if (TestBootstrap.ScreenshotPath("journey-conflict-grid-min.png") is { } minShot)
+                                    main.CaptureScreenshot(minShot);
                                 pump.Stop();
                                 main.Close();
                                 owner.Close();
@@ -366,6 +425,8 @@ public sealed class LocalJourneyE2ETests : IDisposable
             Assert.Contains("conflict-", recentLog);
             Assert.Contains("两端已一致", recentLog);
             Assert.Contains(localContent, File.ReadAllText(Path.Combine(DstRoot, "冲突样例.txt")));   // 保留版本落位
+            Assert.True(truncated == "", "界面有文字被截断：" + truncated);
+            Assert.True(truncatedMin == "", "最小窗口尺寸下界面有文字被截断：" + truncatedMin);
         }
         finally
         {
@@ -376,7 +437,7 @@ public sealed class LocalJourneyE2ETests : IDisposable
             foreach (var f in new[] { Path.Combine(SrcRoot, "冲突样例.txt"), Path.Combine(DstRoot, "冲突样例.txt") })
                 try { File.Delete(f); } catch { }
             foreach (var d in new[] { SrcRoot, DstRoot })
-                foreach (var f in Directory.GetFiles(d, "*.conflict-*"))
+                foreach (var f in Directory.GetFiles(d, "冲突样例.conflict-*"))   // 只清本测试造的副本，不碰用户的冲突副本
                     try { File.Delete(f); } catch { }
         }
     }

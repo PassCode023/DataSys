@@ -64,9 +64,9 @@ public sealed class YearRangeDialog : Form
             Text = $"将排除 {DateTime.Now.Year} 年之前的所有年份条目（2000 年起）。格式中 YYYY=年份，?=任意一个字符。",
             Dock = DockStyle.Top,
             AutoSize = false,
-            Height = 30,
+            Height = 48,   // 两行：文字在 460px 窗宽下折行，30px 会截掉第二行（截断门禁 v1.7.0 抓出）
             TextAlign = ContentAlignment.MiddleLeft,
-            Padding = new Padding(12, 0, 0, 0),
+            Padding = new Padding(12, 0, 12, 0),
             ForeColor = SystemColors.GrayText,
         };
 

@@ -14,6 +14,10 @@ public static class LayoutOverlapScanner
     public sealed record Overlap(string Container, string ControlA, string ControlB,
         Rectangle Intersection);
 
+    /// <summary>一处文字截断：控件名、文本、实际渲染宽度、可用宽度。</summary>
+    public sealed record Truncation(string Container, string Control, string Text,
+        int NeededPx, int HavePx);
+
     private const int ControlStateVisible = 0x2;   // Control.ControlStates.Visible（.NET 10 下 States 枚举同名成员）
     private static readonly MethodInfo? GetState = typeof(Control).GetMethods(
         BindingFlags.NonPublic | BindingFlags.Instance).FirstOrDefault(m => m.Name == "GetState");
@@ -26,6 +30,97 @@ public static class LayoutOverlapScanner
     }
 
     public static int CountOverlaps(Control root) => Scan(root).Count;
+
+    /// <summary>
+    /// 文字截断扫描（v1.7.0 P2⑬）：静态文本控件（固定 Label / Button / CheckBox）的文字
+    /// 按实际渲染宽度度量，放不下即报——「N 项待重试」在 90px 状态列里被截掉正是从
+    /// 只查重叠的门禁眼皮下漏掉的。AutoSize（内容自适应）与 AutoEllipsis（有明确省略号
+    /// 视觉信号）不报；多行 TextBox/富文本容器不参与。动态内容（列表单元格）由
+    /// StatusCellText 列宽测试另行锁定。
+    /// </summary>
+    public static IReadOnlyList<Truncation> ScanTruncations(Control root)
+    {
+        root.PerformLayout();
+        var results = new List<Truncation>();
+        WalkTruncations(root, results);
+        return results;
+    }
+
+    private static void WalkTruncations(Control container, List<Truncation> results)
+    {
+        foreach (var c in container.Controls.Cast<Control>())
+        {
+            if (!IsEffectivelyVisible(c) || c.Width <= 0)
+                continue;
+
+            if (c is DataGridView grid)
+                ScanGridCells(container, grid, results);   // 网格自身没有 Text，截断发生在单元格：单独度量
+            else if (!string.IsNullOrWhiteSpace(c.Text))
+            {
+                // 静态文本控件按各自规则实测：Label 允许折行（按宽度约束量所需高度），
+                // Button/CheckBox 单行（按宽度）；多行 TextBox/自适应/省略号控件不参与
+                if (c is Label label)
+                {
+                    if (label.AutoSize || label.AutoEllipsis)
+                        continue;
+                    var neededHeight = TextRenderer.MeasureText(c.Text, c.Font,
+                        new Size(c.ClientSize.Width, int.MaxValue),
+                        TextFormatFlags.NoPadding | TextFormatFlags.WordBreak).Height;
+                    var haveHeight = c.ClientSize.Height;
+                    if (neededHeight > haveHeight + 2)
+                        results.Add(new Truncation(GetPath(container), DisplayName(c), c.Text, neededHeight, haveHeight));
+                }
+                else if (c is ButtonBase button)
+                {
+                    if (button.AutoSize)
+                        continue;
+                    var needed = TextRenderer.MeasureText(c.Text, c.Font,
+                        new Size(int.MaxValue, int.MaxValue),
+                        TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
+                    var have = c.ClientSize.Width;
+                    if (needed > have)
+                        results.Add(new Truncation(GetPath(container), DisplayName(c), c.Text, needed, have));
+                }
+            }
+
+            // 容器（Panel/TableLayoutPanel 等）自身没有文字，但里面的控件必须查
+            WalkTruncations(c, results);
+        }
+    }
+
+    /// <summary>
+    /// 网格单元格（v1.7.2）：冲突表「被替换的旧版」列被省略号截掉，而门禁只查标签/按钮，从眼皮下漏掉。
+    /// 按单元格自身的换行设置度量——不换行的长文本会被省略号截掉；开了换行但行高不够，文字会被压住。
+    /// </summary>
+    private static void ScanGridCells(Control container, DataGridView grid, List<Truncation> results)
+    {
+        if (!IsEffectivelyVisible(grid) || grid.Width <= 0) return;
+        foreach (DataGridViewRow row in grid.Rows)
+        {
+            if (!row.Visible) continue;
+            // 行高自适应在窗体显示后才生效，而门禁扫描发生在显示前：按内容算出该有的行高
+            var rowHeight = grid.AutoSizeRowsMode == DataGridViewAutoSizeRowsMode.None
+                ? row.Height
+                : Math.Max(row.Height, row.GetPreferredHeight(row.Index, DataGridViewAutoSizeRowMode.AllCells, false));
+            foreach (DataGridViewCell cell in row.Cells)
+            {
+                var column = grid.Columns[cell.ColumnIndex];
+                if (!column.Visible) continue;
+                var text = cell.FormattedValue?.ToString();
+                if (string.IsNullOrEmpty(text)) continue;
+
+                var style = cell.InheritedStyle;
+                var wrap = style.WrapMode == DataGridViewTriState.True;
+                var needed = TextRenderer.MeasureText(text, style.Font ?? grid.Font,
+                    new Size(wrap ? Math.Max(1, column.Width - style.Padding.Horizontal) : int.MaxValue, int.MaxValue),
+                    TextFormatFlags.NoPadding | (wrap ? TextFormatFlags.WordBreak : TextFormatFlags.SingleLine));
+                var wanted = wrap ? needed.Height : needed.Width;
+                var have = wrap ? rowHeight - style.Padding.Vertical : column.Width - style.Padding.Horizontal;
+                if (wanted > have + 2)   // 2px 容差：网格自身的度量与此处略有出入，放得下的不报
+                    results.Add(new Truncation(GetPath(container), column.HeaderText, text, wanted, have));
+            }
+        }
+    }
 
     public static IReadOnlyList<Overlap> Scan(Control root)
     {

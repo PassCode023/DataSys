@@ -39,7 +39,14 @@ public static class TaskConfigStore
     {
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
         var json = JsonSerializer.Serialize(new ConfigFile(tasks.ToList()), Options);
-        File.WriteAllText(path, json);
+        // 原子替换：先写 .tmp 再替换。写入中断电只可能留下 .tmp 半截文件，
+        // tasks.json 本体永远是完整的旧版或新版——损坏自愈只是兜底，源头不制造损坏。
+        var tmp = path + ".tmp";
+        File.WriteAllText(tmp, json);
+        if (File.Exists(path))
+            File.Replace(tmp, path, null);   // 原子替换（无备份）
+        else
+            File.Move(tmp, path);
     }
 
     private sealed record ConfigFile(List<SyncTaskConfig> Tasks);

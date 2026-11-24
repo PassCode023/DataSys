@@ -79,14 +79,46 @@ public sealed class SyncOrchestrator : IDisposable
         _log.Info("编排器重载完成");
     }
 
+    /// <summary>任务名的稳定库戳（SHA-256 前 8 个十六进制字符）。
+    /// 旧实现用 string.GetHashCode()——.NET Core 每进程随机，重启即换空库：
+    /// 单向模式把目标端已有文件全部另存冲突副本再重拷，双向模式复活停机期间的删除。</summary>
+    public static string StableDbStamp(string taskName)
+        => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(taskName)))[..8];
+
     private SyncTaskRunner CreateRunner(SyncTaskConfig config)
     {
-        // 任务名做文件名安全化 + 散列，避免重名/非法字符冲突
+        // 任务名做文件名安全化 + 稳定戳，避免重名/非法字符冲突；跨进程重启必须落在同一个文件上
         var safe = string.Concat(config.Name.Select(c => char.IsLetterOrDigit(c) ? c : '_'));
-        var db = Path.Combine(_stateDir, $"{safe}-{config.Name.GetHashCode():X8}.db");
+        var db = Path.Combine(_stateDir, $"{safe}-{StableDbStamp(config.Name)}.db");
+        AdoptLegacyDb(db, safe);
         var runner = new SyncTaskRunner(config, db, _log);
         runner.PassCompleted += (_, e) => PassCompleted?.Invoke(this, e);
         return runner;
+    }
+
+    /// <summary>
+    /// 旧版（≤1.6.0）的库文件名是进程随机哈希，每次启动都会留下孤儿库。
+    /// 升级首次启动时，把同任务的旧库（按修改时间最新的一份）迁移到稳定名，基线得以延续；
+    /// 其余历史孤儿库保持原样（不删用户文件）。迁移失败按新库启动（等同一次首轮）。
+    /// </summary>
+    private void AdoptLegacyDb(string stablePath, string safe)
+    {
+        if (File.Exists(stablePath) || !Directory.Exists(_stateDir))
+            return;
+        try
+        {
+            var legacy = Directory.GetFiles(_stateDir, $"{safe}-*.db")
+                .Where(p => !string.Equals(p, stablePath, StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(File.GetLastWriteTimeUtc)
+                .FirstOrDefault();
+            if (legacy is not null)
+                File.Move(legacy, stablePath);
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"状态库迁移失败（{safe}）：{ex.Message}，将按新库启动");
+        }
     }
 
     public void Dispose()
