@@ -157,6 +157,84 @@ public class TreeScannerTests : IDisposable
         Assert.Contains("real-target/f.txt", tree.Keys);
     }
 
+    // ---------- 扫描完整性（v1.7.2）：残缺的快照会被比对器当成「这一端已删除」并向对端传播 ----------
+
+    [Fact]
+    public void 扫描期间根目录失联_整轮失败而非带着残缺快照返回()
+    {
+        // 用目录联接当「盘」：枚举器打开过根目录句柄后，靠句柄照样读完全部条目、不报任何错——
+        // 所以「盘被拔 / 映射盘断线」时扫描不会自己失败。完整性必须由扫描器读完之后复核
+        var real = Path.Combine(_root, "real");
+        for (var d = 0; d < 5; d++)
+            CreateFile($"real/dir{d}/f.txt");
+        var link = Path.Combine(_root, "link");
+        RunMkLinkJunction(link, real);
+        try
+        {
+            var directoryReports = 0;
+
+            var ex = Assert.Throws<DirectoryNotFoundException>(() =>
+                TreeScanner.Scan(link, ExcludeMatcher.None, onDirectory: _ =>
+                {
+                    // 第 1 次上报的是根目录自己（此时枚举器尚未打开它）；第 2 次是进入第一个子目录
+                    if (++directoryReports != 2) return;
+                    Directory.Delete(link);   // 「盘」消失：之后路径再也解析不到
+                }));
+
+            Assert.Contains(link, ex.Message);
+        }
+        finally
+        {
+            try { if (Directory.Exists(link)) Directory.Delete(link); } catch { }
+        }
+    }
+
+    [Fact]
+    public void 扫描完整性复核_计划递归却没读到内容_目录里现在确有文件_判定扫描不完整()
+    {
+        CreateFile("skipped/a.txt");
+
+        var ex = Assert.Throws<IOException>(() =>
+            TreeScanner.VerifyScanComplete(_root, [Path.Combine(_root, "skipped")], new HashSet<string>()));
+
+        Assert.Contains("skipped", ex.Message);
+    }
+
+    [Fact]
+    public void 扫描完整性复核_空目录_扫描期间被删除的目录_读到过内容的目录_都不算残缺()
+    {
+        Directory.CreateDirectory(Path.Combine(_root, "empty"));
+
+        var ex = Record.Exception(() => TreeScanner.VerifyScanComplete(_root,
+            [
+                Path.Combine(_root, "empty"),
+                Path.Combine(_root, "deleted-during-scan"),        // 从未创建 = 扫描期间被用户删掉
+                Path.Combine(_root, "observed-but-gone-now"),      // 读到过内容：不必再看磁盘
+            ],
+            new HashSet<string> { Path.Combine(_root, "observed-but-gone-now") }));
+
+        Assert.Null(ex);
+    }
+
+    [Fact]
+    public void 扫描期间子目录被用户删除_不出现快照里_也不被完整性复核误判为残缺()
+    {
+        CreateFile("doomed/a.txt");
+        CreateFile("doomed/b.txt");
+        CreateFile("keep/k.txt");
+
+        var tree = TreeScanner.Scan(_root, ExcludeMatcher.None, onDirectory: dir =>
+        {
+            // 此刻该目录已排队、尚未被打开：模拟它在扫描中途被删除（枚举器对这种情况静默跳过）
+            if (Path.GetFileName(dir) == "doomed") Directory.Delete(dir, recursive: true);
+        });
+
+        // 目录条目本身在列出时已进快照（下一轮自然清掉）；里面的文件没读到，也不该被当成残缺快照
+        Assert.DoesNotContain("doomed/a.txt", tree.Keys);
+        Assert.DoesNotContain("doomed/b.txt", tree.Keys);
+        Assert.Contains("keep/k.txt", tree.Keys);
+    }
+
     private static void RunMkLinkJunction(string linkPath, string targetPath)
     {
         var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{linkPath}\" \"{targetPath}\"")

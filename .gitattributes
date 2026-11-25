@@ -1,0 +1,3 @@
+# Windows batch files are executed by cmd.exe, which expects CRLF line endings:
+# LF-only files can mis-parse multi-line "( ... )" blocks and labels.
+*.cmd text eol=crlf

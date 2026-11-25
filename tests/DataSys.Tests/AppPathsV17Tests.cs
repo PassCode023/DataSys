@@ -98,6 +98,23 @@ public class AppPathsV17Tests : IDisposable
         Assert.True(File.Exists(Path.Combine(_legacy, "tasks.json")), "迁移失败时 legacy 配置完好");
         Assert.True(File.Exists(Path.Combine(_legacy, "state", "baseline.db")), "迁移失败时 legacy 基线完好");
         Assert.False(File.Exists(Path.Combine(_baseDir, "DataSys", "tasks.json")), "便携目录绝不留配置（否则下次启动被当成「便携已就绪」）");
+        Assert.Empty(Directory.GetFiles(Path.Combine(_baseDir, "DataSys"), "tasks.json*"));   // 失败后连中间文件也不留
+    }
+
+    [Fact]
+    public void 上次迁移中途被杀_留下的中间文件不被采信_本次正常完成且清掉残留()
+    {
+        SeedLegacy();
+        var root = Path.Combine(_baseDir, "DataSys");
+        Directory.CreateDirectory(Path.Combine(root, "state"));
+        // 上次迁移在写配置途中被杀/断电：便携目录里只剩没写完的中间文件
+        File.WriteAllText(Path.Combine(root, "tasks.json.migrating"), "{ \"Tasks\": [ { \"Name\": \"没写");
+
+        var resolved = AppPaths.ResolveRoot(envHome: null, baseDirectory: _baseDir, legacyRoot: _legacy, baseDirectoryWritable: true);
+
+        Assert.Equal(root, resolved);
+        Assert.Contains("新任务", File.ReadAllText(Path.Combine(root, "tasks.json")));
+        Assert.Equal(["tasks.json"], Directory.GetFiles(root, "tasks.json*").Select(Path.GetFileName));
     }
 
     [Fact]

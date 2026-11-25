@@ -410,6 +410,11 @@ public static class SyncExecutor
     private const int AccessDenied = unchecked((int)0x80070005);
     private const int PathTooLongCode = unchecked((int)0x800700CE);
     private const int DiskFull = unchecked((int)0x80070070);
+    private const int InvalidDrive = unchecked((int)0x80070013);
+    private const int NotReady = unchecked((int)0x80070015);
+    private const int BadNetPath = unchecked((int)0x80070035);
+    private const int NetNameDeleted = unchecked((int)0x80070040);
+    private const int FileCorrupt = unchecked((int)0x80070570);
 
     /// <summary>
     /// 失败原因的面向用户文本（结果明细「失败原因」列、详情面板、日志行共用）：系统常见错误翻译成直白中文；
@@ -417,20 +422,46 @@ public static class SyncExecutor
     /// </summary>
     public static string DescribeFailure(Exception ex)
     {
-        var raw = ex.Message ?? "";
-        if (raw.Any(c => c is >= '\u4E00' and <= '\u9FFF'))
-            return raw;
+        // 先按系统错误码翻译：系统异常的英文消息里嵌着文件路径，路径含中文时不能被当成
+        // 「程序自己的中文说明」而原样返回（本产品的用户同步的就是中文文件名）。
+        // 程序自身只会抛「找不到目录/文件」和普通 IO 异常，错误码都不在下表里，不会被盖掉
         var known = ex.HResult switch
         {
             SharingViolation or LockViolation => "文件正被其他程序占用，暂时无法读写",
             AccessDenied => "没有访问权限（文件可能是只读，或需要更高权限）",
             PathTooLongCode => "路径太长，超出了系统允许的长度",
             DiskFull => "磁盘空间已满",
-            _ when ex is DirectoryNotFoundException or FileNotFoundException
-                => "文件或文件夹不存在（可能已被移动或删除，或网络盘、移动盘未连接）",
+            InvalidDrive => "盘符无效（移动盘或网络盘已断开）",
+            NotReady => "设备未就绪（移动盘或网络盘没有连接）",
+            BadNetPath => "网络路径不可用（网络盘或共享文件夹无法访问）",
+            NetNameDeleted => "网络连接已中断（网络盘连接被断开）",
+            FileCorrupt => "文件或目录已损坏，无法读取",
             _ => null,
         };
-        return known ?? (ex is IOException ? $"读写文件时出错（{raw}）" : raw);
+        if (known is not null) return known;
+
+        var raw = ex.Message ?? "";
+        if (HasChineseOutsideQuotes(raw))
+            return raw;   // 已是中文（程序自己的说明，或中文系统上的系统消息）
+        return ex switch
+        {
+            DirectoryNotFoundException or FileNotFoundException
+                => "文件或文件夹不存在（可能已被移动或删除，或网络盘、移动盘未连接）",
+            IOException => $"读写文件时出错（{raw}）",
+            _ => raw,
+        };
+    }
+
+    /// <summary>消息在引号之外是否含中文。系统的英文消息会把文件路径嵌在单引号里，路径里的汉字不算「已是中文」。</summary>
+    private static bool HasChineseOutsideQuotes(string message)
+    {
+        var inQuotes = false;
+        foreach (var c in message)
+        {
+            if (c == '\'') inQuotes = !inQuotes;
+            else if (!inQuotes && c is >= '\u4E00' and <= '\u9FFF') return true;
+        }
+        return false;
     }
 
     private static SyncActionRecord FailureRecord(ActionItem action, Exception ex)

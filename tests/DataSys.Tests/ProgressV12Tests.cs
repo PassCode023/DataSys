@@ -152,6 +152,9 @@ public class ProgressV12Tests : IDisposable
 
     private sealed class Collector(List<SyncPassProgress> sink) : IProgress<SyncPassProgress>
     {
-        public void Report(SyncPassProgress value) => sink.Add(value);
+        public void Report(SyncPassProgress value)
+        {
+            lock (sink) sink.Add(value);   // 小文件并行复制时多个线程同时上报
+        }
     }
 }

@@ -22,7 +22,8 @@ static class Program
     }
 
     /// <summary>
-    /// 诊断模式（--verify-layout）只做离屏渲染，把数据根固定到一次性临时目录。
+    /// 诊断模式（--verify-layout）只做离屏渲染：把数据根指向 %TEMP% 下一个固定的目录名，
+    /// 门禁不往里写任何东西（设置了 DATASYS_HOME 就既不读真实配置、也不触发便携迁移）。
     /// 必须在任何 AppPaths 访问之前调用：v1.7.1 的门禁进程曾因不带沙盒变量运行 bin\Debug 下的 exe，
     /// 把用户真实 %APPDATA% 配置「首次便携迁移」进了编译输出目录。
     /// </summary>

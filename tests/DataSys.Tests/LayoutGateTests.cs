@@ -1,3 +1,4 @@
+using DataSys.App;
 using DataSys.App.Gate;
 using DataSys.App.UI;
 
@@ -166,9 +167,28 @@ public class LayoutGateTests
             var home = Environment.GetEnvironmentVariable("DATASYS_HOME");
             Assert.False(string.IsNullOrEmpty(home));
             Assert.StartsWith(Path.GetTempPath(), home!);
+
+            // 再证明这个数据根「不迁移、不建便携目录」：把它喂给裁决逻辑，旁边放一份带配置的 legacy
+            var baseDir = Path.Combine(Path.GetTempPath(), $"datasync-gate-{Guid.NewGuid():N}");
+            var legacy = Path.Combine(baseDir, "legacy");
+            Directory.CreateDirectory(legacy);
+            File.WriteAllText(Path.Combine(legacy, "tasks.json"), "{ \"Tasks\": [ { \"Name\": \"x\" } ] }");
+            try
+            {
+                var root = AppPaths.ResolveRoot(envHome: home, baseDirectory: baseDir, legacyRoot: legacy, baseDirectoryWritable: true);
+
+                Assert.Equal(home, root);
+                Assert.False(Directory.Exists(Path.Combine(baseDir, "DataSys")));
+                Assert.True(File.Exists(Path.Combine(legacy, "tasks.json")));
+            }
+            finally { try { Directory.Delete(baseDir, true); } catch { } }
         }
         finally { Environment.SetEnvironmentVariable("DATASYS_HOME", before); }
     }
+
+    [Fact]
+    public void 版本号来自程序自身的程序集_而不是启动它的宿主()
+        => Assert.Equal(typeof(AppInfo).Assembly.GetName().Version!.ToString(3), AppInfo.DisplayVersion);
 
     [Fact]
     public void 交付窗体全部通过截断门禁() => StaRun(() =>

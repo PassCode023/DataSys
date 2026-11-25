@@ -536,7 +536,9 @@ public sealed class MainForm : Form
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
     }
 
-    private static string UiStatePath => Path.Combine(AppPaths.Root, "ui-state.json");    private static HashSet<string> LoadCheckedNames()
+    private static string UiStatePath => Path.Combine(AppPaths.Root, "ui-state.json");
+
+    private static HashSet<string> LoadCheckedNames()
     {
         try
         {

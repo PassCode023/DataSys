@@ -63,6 +63,9 @@ public static class AppPaths
         if (!File.Exists(legacyTasks))
             return portable;   // 全新部署：无可迁移数据，按空配置启动
 
+        // 配置先写进中间文件、逐字节校验后再改名为 tasks.json：最终文件名下只可能是完整且校验过的内容。
+        // 复制途中被杀/断电只会留下中间文件，它永远不会被当成「便携已就绪」（上次留下的也会在这里被覆盖或清掉）
+        var migratingTasks = portableTasks + ".migrating";
         try
         {
             // 首次便携运行：先复制基线库，再复制配置并逐字节校验。旧数据全程只读——
@@ -71,14 +74,16 @@ public static class AppPaths
             if (Directory.Exists(legacyState))
                 CopyDirectory(legacyState, Path.Combine(portable, "state"));
             Directory.CreateDirectory(portable);
-            File.Copy(legacyTasks, portableTasks);
-            if (!File.ReadAllBytes(portableTasks).AsSpan().SequenceEqual(File.ReadAllBytes(legacyTasks)))
+            File.Copy(legacyTasks, migratingTasks, overwrite: true);
+            if (!File.ReadAllBytes(migratingTasks).AsSpan().SequenceEqual(File.ReadAllBytes(legacyTasks)))
                 throw new IOException("tasks.json 复制不完整");
+            File.Move(migratingTasks, portableTasks);   // 同卷改名是原子的：发布只发生在校验通过之后
         }
         catch
         {
             // 迁移失败（文件被占用/权限等）：整轮回退 legacy，数据完好，下次运行自动重试；
-            // 便携目录里的 tasks.json 必须清掉，否则下次启动会把没校验过的副本当成「便携已就绪」
+            // 便携目录里本次写出的文件都要清掉，否则下次启动会把没校验过的副本当成「便携已就绪」
+            try { File.Delete(migratingTasks); } catch { }
             try { File.Delete(portableTasks); } catch { }
             return legacyRoot;
         }

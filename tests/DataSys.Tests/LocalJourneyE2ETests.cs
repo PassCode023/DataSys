@@ -30,22 +30,30 @@ internal static class TestBootstrap
     /// </summary>
     private static void SweepStaleTestArtifacts()
     {
-        var cutoff = DateTime.UtcNow.AddHours(-1);
-        // 先取完整清单再删：边枚举边删除会让目录枚举提前结束、漏掉条目
-        foreach (var path in Directory.GetFileSystemEntries(Path.GetTempPath(), "datasync-*"))
+        // 清扫只是顺手维护：%TEMP% 不可用等任何异常都不能让整个测试进程起不来
+        try
         {
-            try
+            var cutoff = DateTime.UtcNow.AddHours(-1);
+            // 先取完整清单再删：边枚举边删除会让目录枚举提前结束、漏掉条目
+            foreach (var path in Directory.GetFileSystemEntries(Path.GetTempPath(), "datasync-*"))
             {
-                var isDir = Directory.Exists(path);
-                var lastWrite = isDir ? Directory.GetLastWriteTimeUtc(path) : File.GetLastWriteTimeUtc(path);
-                if (lastWrite > cutoff) continue;
-                if (isDir) Directory.Delete(path, true);
-                else File.Delete(path);
+                try
+                {
+                    var isDir = Directory.Exists(path);
+                    var lastWrite = isDir ? Directory.GetLastWriteTimeUtc(path) : File.GetLastWriteTimeUtc(path);
+                    if (lastWrite > cutoff) continue;
+                    if (isDir) Directory.Delete(path, true);
+                    else File.Delete(path);
+                }
+                catch
+                {
+                    // 被占用/无权限：留着下次再清
+                }
             }
-            catch
-            {
-                // 被占用/无权限：留着下次再清
-            }
+        }
+        catch
+        {
+            // 清不了就算了，不影响测试本身
         }
     }
 
@@ -432,13 +440,16 @@ public sealed class LocalJourneyE2ETests : IDisposable
         {
             // 泄漏的 runner 会持续扫描/哈希沙盒文件，与其他用例写文件相撞（IOException 抖动根因）
             try { orchestrator?.Dispose(); } catch { }
-        }
-        {
+            // 清理必须放在 finally：断言失败时也不能把测试文件留在用户的沙盒盘上
             foreach (var f in new[] { Path.Combine(SrcRoot, "冲突样例.txt"), Path.Combine(DstRoot, "冲突样例.txt") })
                 try { File.Delete(f); } catch { }
             foreach (var d in new[] { SrcRoot, DstRoot })
-                foreach (var f in Directory.GetFiles(d, "冲突样例.conflict-*"))   // 只清本测试造的副本，不碰用户的冲突副本
-                    try { File.Delete(f); } catch { }
+                try
+                {
+                    foreach (var f in Directory.GetFiles(d, "冲突样例.conflict-*"))   // 只清本测试造的副本，不碰用户的冲突副本
+                        try { File.Delete(f); } catch { }
+                }
+                catch { }
         }
     }
 

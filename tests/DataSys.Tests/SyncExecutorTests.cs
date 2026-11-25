@@ -393,6 +393,23 @@ public partial class SyncExecutorTests : IDisposable
             "文件或文件夹不存在（可能已被移动或删除，或网络盘、移动盘未连接）" },
         { new IOException("The directory is not empty."),
             "读写文件时出错（The directory is not empty.）" },
+
+        // 系统异常的英文消息里嵌着文件路径：路径含中文时也必须翻译（本产品的用户同步的就是中文文件名）
+        { new IOException("The process cannot access the file 'D:\\同步盘\\季度报告（最终版）.docx' because it is being used by another process.",
+            unchecked((int)0x80070020)), "文件正被其他程序占用，暂时无法读写" },
+        { new UnauthorizedAccessException("Access to the path 'C:\\机密资料\\a.txt' is denied."), "没有访问权限（文件可能是只读，或需要更高权限）" },
+        { new DirectoryNotFoundException("Could not find a part of the path 'E:\\已断开的移动盘\\子目录\\a.txt'."),
+            "文件或文件夹不存在（可能已被移动或删除，或网络盘、移动盘未连接）" },
+
+        // 网络盘 / 移动盘常见错误
+        { new IOException("The network path was not found.", unchecked((int)0x80070035)), "网络路径不可用（网络盘或共享文件夹无法访问）" },
+        { new IOException("The specified network name is no longer available.", unchecked((int)0x80070040)), "网络连接已中断（网络盘连接被断开）" },
+        { new IOException("The device is not ready.", unchecked((int)0x80070015)), "设备未就绪（移动盘或网络盘没有连接）" },
+        { new IOException("The drive cannot find the drive requested.", unchecked((int)0x80070013)), "盘符无效（移动盘或网络盘已断开）" },
+        { new IOException("The file or directory is corrupted and unreadable.", unchecked((int)0x80070570)), "文件或目录已损坏，无法读取" },
+
+        // 引擎自己抛出的中文说明：按类型本会被翻译，但必须原样保留
+        { new DirectoryNotFoundException("目录不存在或暂不可达：D:\\TestSrc"), "目录不存在或暂不可达：D:\\TestSrc" },
     };
 
     [Theory]
@@ -432,6 +449,18 @@ public partial class SyncExecutorTests : IDisposable
         var result = Execute(new ActionItem(ActionKind.ConflictLocalWins, "doc.txt", Entry("doc.txt", 9)));
 
         Assert.Contains("正被其他程序占用", Assert.Single(result.Failures).Reason);
+    }
+
+    [Fact]
+    public void 文件名是中文且被占用_失败原因仍是中文()
+    {
+        var src = LocalPath("季度报告（最终版）.docx");
+        File.WriteAllText(src, "data");
+        using var lockStream = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.None);   // 独占
+
+        var result = Execute(new ActionItem(ActionKind.CopyToRemote, "季度报告（最终版）.docx", Entry("季度报告（最终版）.docx", 4)));
+
+        Assert.Equal("文件正被其他程序占用，暂时无法读写", Assert.Single(result.Failures).Reason);
     }
 
     [Fact]

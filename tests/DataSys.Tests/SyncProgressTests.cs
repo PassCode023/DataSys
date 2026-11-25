@@ -135,7 +135,10 @@ public class SyncProgressTests : IDisposable
         ], _l, _r, store, new SyncPassOptions { Progress = new Collector(events) });
 
         Assert.Contains(events, e => e.Phase == SyncProgressPhase.Execute && e.Total == 2 && e.Done == 0 && e.Current != null);
-        Assert.Contains(events, e => e.Phase == SyncProgressPhase.Execute && e.Done == 1 && e.LogLine != null);
+        // 小文件是并行复制的：两个动作各自「完成数加一、再上报日志行」，另一个线程可能插在中间，
+        // 所以不能断言「恰好存在完成数=1 的日志事件」（实测约每 600 轮出现一次，负载高时更易撞上）。
+        // 只断言与线程交织无关的性质：每个动作完成后各上报一行日志，且带着增长后的完成数
+        Assert.Equal(2, events.Count(e => e.Phase == SyncProgressPhase.Execute && e.LogLine != null && e.Done > 0));
         var last = events[^1];
         Assert.Equal(2, last.Done);
         Assert.Equal(2, last.Total);
@@ -232,10 +235,13 @@ public class SyncProgressTests : IDisposable
         return condition();
     }
 
-    /// <summary>同步收集器（执行器在线程内直接回调，测试无需跨线程）。</summary>
+    /// <summary>同步收集器。小文件并行复制时执行器会从多个线程同时回调，所以加锁。</summary>
     private sealed class Collector(List<SyncPassProgress> sink) : IProgress<SyncPassProgress>
     {
-        public void Report(SyncPassProgress value) => sink.Add(value);
+        public void Report(SyncPassProgress value)
+        {
+            lock (sink) sink.Add(value);
+        }
     }
 
     // ---------- 状态×阶段快照一致性 + 扫描进度可见性（用户实测：状态空闲但阶段显示扫描中，自相矛盾） ----------
