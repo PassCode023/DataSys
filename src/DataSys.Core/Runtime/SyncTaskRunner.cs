@@ -305,7 +305,8 @@ public sealed class SyncTaskRunner : IDisposable
         {
             _log.Error($"任务 {_config.Name}：通道异常——{ex.Message}");   // 日志保留原始异常文本便于排查
             ArmRetry();
-            CompletePass(SyncTaskState.Error, null, result, errorDetail: SyncExecutor.DescribeFailure(ex));   // 界面用直白中文
+            // 界面用直白中文，并带上出问题的路径：通道级错误只在详情头部显示一行，用户得知道是哪个目录读不了
+            CompletePass(SyncTaskState.Error, null, result, errorDetail: SyncExecutor.DescribeFailure(ex, includePath: true));
         }
         finally
         {

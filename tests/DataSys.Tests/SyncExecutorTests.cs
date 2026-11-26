@@ -452,6 +452,18 @@ public partial class SyncExecutorTests : IDisposable
     }
 
     [Fact]
+    public void 通道级失败原因_带上消息里的路径_让人知道是哪个目录读不了()
+    {
+        // 文件级失败有「失败文件」列，不需要路径；通道级错误只在详情头部显示一行，必须带上出问题的路径
+        var ex = new UnauthorizedAccessException("Access to the path 'C:\\System Volume Information' is denied.");
+
+        Assert.Equal("没有访问权限（文件可能是只读，或需要更高权限）：C:\\System Volume Information",
+            SyncExecutor.DescribeFailure(ex, includePath: true));
+        Assert.Equal("没有访问权限（文件可能是只读，或需要更高权限）",
+            SyncExecutor.DescribeFailure(ex));   // 默认不带路径
+    }
+
+    [Fact]
     public void 文件名是中文且被占用_失败原因仍是中文()
     {
         var src = LocalPath("季度报告（最终版）.docx");

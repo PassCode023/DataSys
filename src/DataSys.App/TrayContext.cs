@@ -49,9 +49,9 @@ public sealed class TrayContext : ApplicationContext
             }
             catch (Exception ex)
             {
-                _log.Error($"设置开机自启失败：{ex.Message}");
+                _log.Error($"设置开机自启失败：{ex.Message}");   // 日志保留原始异常便于排查
                 autostartItem.Checked = !autostartItem.Checked;   // 回滚勾选态
-                MessageBox.Show($"设置开机自启失败：{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(FailureText.Notice("设置开机自启失败", ex), "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         };
         menu.Items.Add(autostartItem);
@@ -99,8 +99,8 @@ public sealed class TrayContext : ApplicationContext
         }
         catch (Exception ex)
         {
-            _log.Error($"启动编排器失败：{ex.Message}");
-            MessageBox.Show($"启动同步任务失败：{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            _log.Error($"启动编排器失败：{ex.Message}");   // 日志保留原始异常便于排查
+            MessageBox.Show(FailureText.Notice("启动同步任务失败", ex), "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
 
         // --tray（开机自启路径）静默进托盘；正常启动展示管理器便于配置

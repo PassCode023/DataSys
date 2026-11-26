@@ -130,6 +130,63 @@ public class LayoutGateTests
         Assert.Equal("等待文件变化（3 项待重试）", t.Text);
     });
 
+    // ---------- 高 DPI（v1.7.3）：本机 100% 缩放，无法真实渲染高 DPI；用框架自己的 Scale()（与
+    // PerMonitor 模式下「窗体创建于高 DPI 屏幕」走的是同一段缩放代码）把六个窗体放大 1.5 倍再扫。
+    // 说明：本程序未配置 HighDpiMode，实际运行于 SystemAware——真实高 DPI 屏由系统整体位图缩放，
+    // 版式由 Windows 保证；本测试锁的是将来切到 PerMonitorV2 时的行为 ----------
+
+    private static T ScaleBy150<T>(T form) where T : Form
+    {
+        form.StartPosition = FormStartPosition.Manual;
+        form.Location = new Point(-20000, -20000);
+        form.Show();   // 离屏显示一帧：句柄与布局就位
+        form.Scale(new SizeF(1.5f, 1.5f));
+        form.PerformLayout();
+        Application.DoEvents();
+        return form;
+    }
+
+    [Fact]
+    public void 六窗体按百分之一百五十缩放后_无重叠与截断()
+    {
+        StaRun(() =>
+        {
+            using var main = ScaleBy150(new MainForm());
+            using var edit = ScaleBy150(new TaskEditDialog());
+            using var log = ScaleBy150(new LogForm());
+            using var pick = ScaleBy150(new FolderPickDialog());
+            using var year = ScaleBy150(new YearRangeDialog());
+            using var result = ScaleBy150(new SyncResultForm());
+
+            foreach (Form f in new Form[] { main, edit, log, pick, year, result })
+            {
+                var overlaps = LayoutOverlapScanner.Scan(f);
+                Assert.True(overlaps.Count == 0, $"{f.Text} 在 150% 缩放下出现 {overlaps.Count} 处重叠：{string.Join("; ", overlaps.Select(o => $"{o.Container}: [{o.ControlA}]×[{o.ControlB}]"))}");
+                var truncations = LayoutOverlapScanner.ScanTruncations(f);
+                Assert.True(truncations.Count == 0, $"{f.Text} 在 150% 缩放下出现 {truncations.Count} 处文字放不下：{string.Join("; ", truncations.Select(t => $"{t.Control}「{t.Text}」需{t.NeededPx} 有{t.HavePx}"))}");
+            }
+
+            // 固定高度的详情标签：放大后必须还装得下自己的一行字（150% 模拟曾暴露「字体放大、高度没放大」）
+            var lineH = TextRenderer.MeasureText(main.DetailHeaderText, main.DetailHeaderFont, new Size(int.MaxValue, int.MaxValue),
+                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Height;
+            Assert.True(main.DetailHeaderHeight >= lineH, $"详情头部高度 {main.DetailHeaderHeight}px 装不下 150% 字体的一行（需 {lineH}px），文字会被裁掉");
+        });
+    }
+
+    [Fact]
+    public void 任务列表状态列_放大后仍放得下状态文案_否则整列被截断()
+    {
+        StaRun(() =>
+        {
+            using var main = ScaleBy150(new MainForm());
+            var list = main.TaskList;
+            var needed = TextRenderer.MeasureText("等待文件变化（3 项待重试）", list.Font,
+                new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
+            var statusWidth = list.Columns[4].Width;
+            Assert.True(statusWidth >= needed - 8, $"150% 下状态列 {statusWidth}px 装不下「等待文件变化（3 项待重试）」（需 {needed}px）");
+        });
+    }
+
     [Fact]
     public void 截断扫描_AutoSize与省略号标签_按钮文字不报() => StaRun(() =>
     {

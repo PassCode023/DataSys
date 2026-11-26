@@ -13,6 +13,12 @@ public sealed class MainForm : Form
     private readonly System.Windows.Forms.Timer _refreshTimer = new() { Interval = 1000 };
 
     private readonly ListView _list = new();
+
+    // 悬浮显示（v1.7.3）：任务列表列宽固定，长任务名 / 长路径会被省略号截断；详情头部与「正在处理」是
+    // 固定高度的单行标签，放不下时截断。鼠标停在被截断的文字上显示完整内容。
+    private readonly ToolTip _listTip = new() { ShowAlways = true };
+    private readonly ToolTip _detailTip = new() { ShowAlways = true };
+    private string? _listTipText;
     private readonly Button _btnAdd = new() { Text = "新增", AutoSize = true };
     private readonly Button _btnEdit = new() { Text = "编辑", AutoSize = true };
     private readonly Button _btnDelete = new() { Text = "删除", AutoSize = true };
@@ -36,6 +42,7 @@ public sealed class MainForm : Form
         Dock = DockStyle.Top,
         TextAlign = ContentAlignment.MiddleLeft,
         Padding = new Padding(10, 4, 0, 0),
+        AutoEllipsis = true,   // 单行固定高度：任务名很长时显示省略号（而不是直接切掉），全文靠悬浮提示
     };
     private readonly ProgressBar _detailBar = new() { Dock = DockStyle.Top, Height = 16, Visible = false };
     private readonly Label _detailCurrent = new()
@@ -47,6 +54,7 @@ public sealed class MainForm : Form
         TextAlign = ContentAlignment.MiddleLeft,
         Padding = new Padding(10, 2, 0, 0),
         ForeColor = SystemColors.GrayText,
+        AutoEllipsis = true,   // 「正在处理：<路径>」路径很长时同理
     };
     private readonly TextBox _detailLog = new()
     {
@@ -115,7 +123,9 @@ public sealed class MainForm : Form
         _conflictGrid.Columns["result"]!.FillWeight = 12;
         // 单元格自动换行、行高随内容：长文件名/副本名折行显示，而不是被省略号截掉（v1.7.2）
         _conflictGrid.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
-        _conflictGrid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells;
+        // 行高自适应只对屏幕上看得见的行做：AllCells 模式下每加一行都要把已有行全部重算一遍，
+        // 实测 1 万行绑定要 9.4 秒、界面全程卡死（DisplayedCells：1 万行不到 1 秒）
+        _conflictGrid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.DisplayedCells;
 
         // 顶部工具条
         var toolbar = new FlowLayoutPanel
@@ -134,6 +144,7 @@ public sealed class MainForm : Form
         _list.HideSelection = true;
         _list.MultiSelect = false;
         _list.CheckBoxes = true;
+        _list.MouseMove += (_, e) => ShowListTooltip(e.Location);
         _list.SmallImageList = CreateStateImageList();
         _list.Columns.AddRange([
             new ColumnHeader { Text = "任务名", Width = 120 },
@@ -181,7 +192,7 @@ public sealed class MainForm : Form
             catch (Exception ex)
             {
                 _autostart.Checked = !_autostart.Checked;   // 回滚勾选态
-                MessageBox.Show(this, $"设置开机自启失败：{ex.Message}", "错误",
+                MessageBox.Show(this, FailureText.Notice("设置开机自启失败", ex), "错误",
                     MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         };
@@ -263,7 +274,7 @@ public sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"任务已保存，但启动失败：{ex.Message}\n\n请点顶部「查看日志」查看详情。",
+            MessageBox.Show(this, FailureText.Notice("任务已保存，但启动失败", ex) + "\n\n请点顶部「查看日志」查看详情。",
                 "启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
@@ -513,6 +524,68 @@ public sealed class MainForm : Form
     /// <summary>详情面板头部文本（测试断言占位符/摘要切换）。</summary>
     internal string DetailHeaderText => _detailHeader.Text;
 
+    // ---------- 悬浮显示（v1.7.3） ----------
+
+    /// <summary>
+    /// 任务列表单元格的悬浮文本：返回鼠标所在单元格的完整内容；单元格内容完整可见、
+    /// 或鼠标不在任何单元格上时返回 null（不提示——重复显示已经看得见的文字只是干扰）。
+    /// </summary>
+    internal static string? ListTooltipFor(ListView list, Point location)
+    {
+        var hit = list.HitTest(location);
+        var cell = hit.SubItem;
+        if (cell is null || hit.Item is null || string.IsNullOrEmpty(cell.Text)) return null;
+
+        var index = hit.Item.SubItems.IndexOf(cell);
+        var column = list.Columns[index];
+        // 第一列前面有复选框和状态图标，其余列只有左右内边距。宽度宁可多算一点：
+        // 临界宽度的单元格多出一次提示无害，少算则会漏掉真正被截断的
+        var reserved = index == 0
+            ? 4 + (list.CheckBoxes ? 16 + 4 : 0) + (list.SmallImageList?.ImageSize.Width ?? 0) + 8
+            : 10;
+        var needed = TextRenderer.MeasureText(cell.Text, list.Font,
+            new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
+        return needed > column.Width - reserved ? cell.Text : null;
+    }
+
+    private void ShowListTooltip(Point location)
+    {
+        var text = ListTooltipFor(_list, location);
+        if (text == _listTipText) return;   // 同一单元格内移动：不重复设置（重复设置会让提示闪烁）
+        _listTipText = text;
+        _listTip.SetToolTip(_list, text);
+    }
+
+    /// <summary>单行标签放不下时才挂悬浮全文。</summary>
+    private static void SyncTip(ToolTip tip, Label label)
+        => tip.SetToolTip(label, Overflows(label) ? label.Text : null);
+
+    private static bool Overflows(Label label)
+        => !string.IsNullOrEmpty(label.Text) && label.PreferredWidth > label.ClientSize.Width - label.Padding.Horizontal;
+
+    internal string ListTooltipText => _listTip.GetToolTip(_list);
+
+    internal bool DetailHeaderOverflows => Overflows(_detailHeader);
+
+    internal string DetailHeaderTip => _detailTip.GetToolTip(_detailHeader);
+
+    internal string DetailCurrentTip => _detailTip.GetToolTip(_detailCurrent);
+
+    /// <summary>详情头部标签的高度（高 DPI 缩放测试断言用）。</summary>
+    internal int DetailHeaderHeight => _detailHeader.Height;
+
+    internal Font DetailHeaderFont => _detailHeader.Font;
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _listTip.Dispose();
+            _detailTip.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
     /// <summary>整窗截图留档（交付前自检；离屏窗体同样有效）。</summary>
     internal void CaptureScreenshot(string path)
     {
@@ -655,6 +728,13 @@ public sealed class MainForm : Form
     /// 勾选多项时面板只跟随列表第一个勾选项，必须写明是谁，不能让用户猜。</summary>
     internal void UpdateDetails()
     {
+        UpdateDetailsCore();
+        SyncTip(_detailTip, _detailHeader);
+        SyncTip(_detailTip, _detailCurrent);
+    }
+
+    private void UpdateDetailsCore()
+    {
         var runner = TrackedRunner();
         if (runner is null)
         {
@@ -754,16 +834,7 @@ public sealed class MainForm : Form
         if (conflicts.Count > 0 && !ReferenceEquals(_boundConflicts, conflicts))
         {
             _boundConflicts = conflicts;
-            _conflictGrid.Rows.Clear();
-            foreach (var c in conflicts)
-            {
-                _conflictGrid.Rows.Add(
-                    c.RelPath,
-                    c.Reason,
-                    $"保留{c.WinnerSide}的版本（{c.WinnerTimeUtc.ToLocalTime():yyyy-MM-dd HH:mm} 修改）",
-                    c.ConflictCopy is null ? "无旧版" : $"{c.LoserSide}的旧版已另存为 {c.ConflictCopy}",
-                    c.Synced ? "两端已一致" : "还在处理");
-            }
+            BindConflicts(conflicts);
         }
         if (conflicts.Count == 0) _boundConflicts = null;
 
@@ -776,6 +847,23 @@ public sealed class MainForm : Form
         _detailFailures.Visible = failLines.Count > 0;   // 空块折叠
         if (_detailFailures.Text != failText)
             _detailFailures.Text = failText;
+    }
+
+    /// <summary>把一批冲突填进冲突表。每轮同步最多绑定一次（引用不变不重绑，见 UpdateDetailsCore）。</summary>
+    internal void BindConflicts(IReadOnlyList<ConflictResult> conflicts)
+    {
+        _conflictGrid.SuspendLayout();
+        _conflictGrid.Rows.Clear();
+        foreach (var c in conflicts)
+        {
+            _conflictGrid.Rows.Add(
+                c.RelPath,
+                c.Reason,
+                $"保留{c.WinnerSide}的版本（{c.WinnerTimeUtc.ToLocalTime():yyyy-MM-dd HH:mm} 修改）",
+                c.ConflictCopy is null ? "无旧版" : $"{c.LoserSide}的旧版已另存为 {c.ConflictCopy}",
+                c.Synced ? "两端已一致" : "还在处理");
+        }
+        _conflictGrid.ResumeLayout();
     }
 
     private static string FormatTime(DateTime? utc)

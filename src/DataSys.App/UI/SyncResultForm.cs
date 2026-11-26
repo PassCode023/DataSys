@@ -84,9 +84,10 @@ public sealed class SyncResultForm : Form
         grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
         grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
         grid.BorderStyle = BorderStyle.None;
-        // 单元格自动换行、行高随内容：长路径/处理说明折行显示，而不是被省略号截掉（v1.7.2）
+        // 单元格自动换行、行高随内容：长路径/处理说明折行显示，而不是被省略号截掉（v1.7.2）。
+        // 行高自适应只对屏幕上看得见的行做（AllCells 模式下每加一行都重算全部已有行，行数一多界面就卡死）
         grid.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
-        grid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells;
+        grid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.DisplayedCells;
         foreach (var (name, title, weight) in columns)
         {
             grid.Columns.Add(name, title);

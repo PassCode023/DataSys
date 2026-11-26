@@ -75,29 +75,38 @@ internal static class TestBootstrap
 /// <summary>
 /// 本机全流程 E2E（用户实测口径）：在与生产一致的 Application.Run 消息泵里，屏幕外驱动**真实窗体**——
 /// 点「新增」→ 真实对话框里填路径 → 确定 → 任务行自动勾选 → 点「立即同步」不得弹「请先选中一个任务」
-/// → 文件真实从 D:\TestSrc 复制到 E:\TestDes。全程窗口定位屏幕外，不打扰前台；数据走 DATASYS_HOME 沙盒。
+/// → 文件真实从沙盒盘子目录复制到 E:\TestDes 下的对应子目录。全程窗口定位屏幕外，不打扰前台；
+/// 数据走 DATASYS_HOME 沙盒；任务只指向每个用例独占的子目录（见 SandboxSrcRoot 处注释），不碰用户的文件。
 /// </summary>
 [Collection("ui-serial")]
 public sealed class LocalJourneyE2ETests : IDisposable
 {
     private const string TaskName = "测试任务";
-    private const string SrcRoot = @"D:\TestSrc";
-    private const string DstRoot = @"E:\TestDes";
+    // 用户指定的沙盒盘（D:\TestSrc / E:\TestDes）。每个测试用例在其中独占一个子目录，任务只同步这个子目录，
+    // 测试绝不读写根目录下用户自己的文件——此前任务直接指向根目录且用空基线，一旦两端恰好不一致，
+    // 「跑一遍测试」就会替用户裁决这些差异（复制、覆盖、留冲突副本）
+    private const string SandboxSrcRoot = @"D:\TestSrc";
+    private const string SandboxDstRoot = @"E:\TestDes";
+    private const string JourneyFolderPrefix = ".datasync-journey-";
+    private readonly string _src;
+    private readonly string _dst;
     private const string ProbeFile = "journey-本机实测.txt";
 
     public LocalJourneyE2ETests()
     {
-        // 沙盒驱动器就绪（用户指定：D:\TestSrc / E:\TestDes），确保源端有探针文件
-        Directory.CreateDirectory(SrcRoot);
-        Directory.CreateDirectory(DstRoot);
-        File.WriteAllText(Path.Combine(SrcRoot, ProbeFile), DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+        var runId = Guid.NewGuid().ToString("N");
+        _src = Path.Combine(SandboxSrcRoot, JourneyFolderPrefix + runId);
+        _dst = Path.Combine(SandboxDstRoot, JourneyFolderPrefix + runId);
+        Directory.CreateDirectory(_src);
+        Directory.CreateDirectory(_dst);
+        File.WriteAllText(Path.Combine(_src, ProbeFile), DateTime.Now.ToString("yyyyMMdd-HHmmss"));
     }
 
     public void Dispose()
     {
-        // 探针文件是测试自己写进用户沙盒盘的：用完即清，不给用户的真实任务留下两端不一致的文件
-        foreach (var root in new[] { SrcRoot, DstRoot })
-            try { File.Delete(Path.Combine(root, ProbeFile)); } catch { }
+        // 用完即清：不在用户的沙盒盘上留下任何东西（泄漏的 runner 仍占用文件时删不掉，留给下次人工清理）
+        foreach (var dir in new[] { _src, _dst })
+            try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { }
     }
 
     [Fact]
@@ -137,8 +146,8 @@ public sealed class LocalJourneyE2ETests : IDisposable
                             var dialog = Application.OpenForms.OfType<TaskEditDialog>().LastOrDefault();
                             if (dialog is null) return;
                             SetDialogField(dialog, "_name", TaskName);
-                            SetDialogField(dialog, "_localPath", SrcRoot);
-                            SetDialogField(dialog, "_remotePath", DstRoot);
+                            SetDialogField(dialog, "_localPath", _src);
+                            SetDialogField(dialog, "_remotePath", _dst);
                             ((System.Windows.Forms.Button)dialog.AcceptButton!).PerformClick();
                             break;
 
@@ -154,10 +163,10 @@ public sealed class LocalJourneyE2ETests : IDisposable
                             break;
 
                         case 3:   // 等真实落盘
-                            if (File.Exists(Path.Combine(DstRoot, ProbeFile)))
+                            if (File.Exists(Path.Combine(_dst, ProbeFile)))
                             {
                                 copied = true;
-                                timeline.Add($"文件已复制到 {DstRoot}");
+                                timeline.Add($"文件已复制到 {_dst}");
                                 pump.Stop();
                                 main.Close();
                                 owner.Close();
@@ -182,7 +191,7 @@ public sealed class LocalJourneyE2ETests : IDisposable
             Assert.True(File.Exists(AppPaths.ConfigPath), "新增「确定」后 tasks.json 未落盘");
             Assert.Equal("已勾选", autoChecked);
             Assert.True(runnerStarted, "编排器没有该任务的 runner");
-            Assert.True(copied, $"立即同步后文件没有真实复制到 {DstRoot}。时间线：{string.Join(" | ", timeline)}");
+            Assert.True(copied, $"立即同步后文件没有真实复制到 {_dst}。时间线：{string.Join(" | ", timeline)}");
         }
         finally
         {
@@ -298,8 +307,8 @@ public sealed class LocalJourneyE2ETests : IDisposable
                             var dialog = Application.OpenForms.OfType<TaskEditDialog>().LastOrDefault();
                             if (dialog is null) return;
                             SetDialogField(dialog, "_name", "禁用任务");
-                            SetDialogField(dialog, "_localPath", SrcRoot);
-                            SetDialogField(dialog, "_remotePath", DstRoot);
+                            SetDialogField(dialog, "_localPath", _src);
+                            SetDialogField(dialog, "_remotePath", _dst);
                             SetDialogCheck(dialog, "_enabled", isChecked: false);
                             ((System.Windows.Forms.Button)dialog.AcceptButton!).PerformClick();
                             break;
@@ -347,10 +356,10 @@ public sealed class LocalJourneyE2ETests : IDisposable
 
         // 预置两端同名不同内容 → 新增任务首轮即触发冲突；本地后写=更新 → 本地胜出
         var localContent = "local-" + DateTime.Now.ToString("yyyyMMddHHmmss");
-        File.WriteAllText(Path.Combine(SrcRoot, "冲突样例.txt"), localContent);
-        File.WriteAllText(Path.Combine(DstRoot, "冲突样例.txt"), "remote-should-lose");
-        File.SetLastWriteTimeUtc(Path.Combine(SrcRoot, "冲突样例.txt"), DateTime.UtcNow);
-        File.SetLastWriteTimeUtc(Path.Combine(DstRoot, "冲突样例.txt"), DateTime.UtcNow.AddHours(-2));
+        File.WriteAllText(Path.Combine(_src, "冲突样例.txt"), localContent);
+        File.WriteAllText(Path.Combine(_dst, "冲突样例.txt"), "remote-should-lose");
+        File.SetLastWriteTimeUtc(Path.Combine(_src, "冲突样例.txt"), DateTime.UtcNow);
+        File.SetLastWriteTimeUtc(Path.Combine(_dst, "冲突样例.txt"), DateTime.UtcNow.AddHours(-2));
         SyncOrchestrator? orchestrator = null;
         try
         {
@@ -383,8 +392,8 @@ public sealed class LocalJourneyE2ETests : IDisposable
                                 var dialog = Application.OpenForms.OfType<TaskEditDialog>().LastOrDefault();
                                 if (dialog is null) return;
                                 SetDialogField(dialog, "_name", taskName);
-                                SetDialogField(dialog, "_localPath", SrcRoot);
-                                SetDialogField(dialog, "_remotePath", DstRoot);
+                                SetDialogField(dialog, "_localPath", _src);
+                                SetDialogField(dialog, "_remotePath", _dst);
                                 ((System.Windows.Forms.Button)dialog.AcceptButton!).PerformClick();
                                 break;
                             case 2:   // 等冲突出现在冲突表里
@@ -432,24 +441,15 @@ public sealed class LocalJourneyE2ETests : IDisposable
             Assert.Contains("保留本地的版本", recentLog);    // 保留版本列
             Assert.Contains("conflict-", recentLog);
             Assert.Contains("两端已一致", recentLog);
-            Assert.Contains(localContent, File.ReadAllText(Path.Combine(DstRoot, "冲突样例.txt")));   // 保留版本落位
+            Assert.Contains(localContent, File.ReadAllText(Path.Combine(_dst, "冲突样例.txt")));   // 保留版本落位
             Assert.True(truncated == "", "界面有文字被截断：" + truncated);
             Assert.True(truncatedMin == "", "最小窗口尺寸下界面有文字被截断：" + truncatedMin);
         }
         finally
         {
-            // 泄漏的 runner 会持续扫描/哈希沙盒文件，与其他用例写文件相撞（IOException 抖动根因）
+            // 必须回收：泄漏的 runner 会持续扫描/哈希沙盒文件，与其他用例写文件相撞（IOException 抖动根因），
+            // 也会占着文件让 Dispose 删不掉用例的独占子目录
             try { orchestrator?.Dispose(); } catch { }
-            // 清理必须放在 finally：断言失败时也不能把测试文件留在用户的沙盒盘上
-            foreach (var f in new[] { Path.Combine(SrcRoot, "冲突样例.txt"), Path.Combine(DstRoot, "冲突样例.txt") })
-                try { File.Delete(f); } catch { }
-            foreach (var d in new[] { SrcRoot, DstRoot })
-                try
-                {
-                    foreach (var f in Directory.GetFiles(d, "冲突样例.conflict-*"))   // 只清本测试造的副本，不碰用户的冲突副本
-                        try { File.Delete(f); } catch { }
-                }
-                catch { }
         }
     }
 

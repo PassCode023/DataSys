@@ -56,7 +56,10 @@ public sealed class LogForm : Form
         }
         catch (Exception ex)
         {
-            _content.Text = $"读取日志失败：{ex.Message}";
+            _content.Text = FailureText.Notice("读取日志失败", ex);
         }
     }
+
+    /// <summary>日志框文本（测试断言读取失败时的提示）。</summary>
+    internal string ContentText => _content.Text;
 }

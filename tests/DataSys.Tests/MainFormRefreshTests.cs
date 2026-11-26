@@ -1,4 +1,5 @@
 using DataSys.App;
+using DataSys.App.Gate;
 using DataSys.App.UI;
 using DataSys.Core.Config;
 using DataSys.Core.Exec;
@@ -439,6 +440,7 @@ public class MainFormRefreshTests
                         "任务应进入错误态");
                     main.UpdateDetails();
                     Assert.Contains("没有访问权限", main.DetailHeaderText);
+                    Assert.Contains("System Volume Information", main.DetailHeaderText);   // 哪个目录读不了，必须看得到
                     Assert.DoesNotContain("Access to the path", main.DetailHeaderText);
                 }
                 finally { orch.Dispose(); }
@@ -448,6 +450,189 @@ public class MainFormRefreshTests
         {
             try { Directory.Delete(stateDir, true); } catch { }
         }
+    }
+
+    // ---------- 悬浮显示（v1.7.3）：任务列表列宽固定，长任务名 / 长路径会被省略号截断 ----------
+
+    private const string LongLocalPath = @"D:\很长的目录名\还有更长的子目录\再深一层\以及最后一层\本地路径.txt";
+
+    /// <summary>离屏显示主窗体并放入一行任务，返回各列单元格内的一个点（HitTest 需要已建句柄、已排版的真实列表）。</summary>
+    private static (MainForm Main, Point Name, Point Mode, Point Local) ShownMainWithRow(SyncTaskConfig config)
+    {
+        var main = new MainForm();
+        main.StartPosition = FormStartPosition.Manual;
+        main.Location = new Point(-20000, -20000);
+        main.Show();                 // 屏幕外
+        Application.DoEvents();
+        main.RefreshRows([config]);
+        var list = main.TaskList;
+        int X(int column) { var x = 0; for (var i = 0; i < column; i++) x += list.Columns[i].Width; return x + 25; }
+        return (main, new Point(X(0), 8), new Point(X(1), 8), new Point(X(2), 8));
+    }
+
+    [Fact]
+    public void 任务列表_被截断的长路径_悬浮提示给出完整路径()
+    {
+        LayoutGateTests.StaRun(() =>
+        {
+            ResetUiState();
+            var (main, _, _, local) = ShownMainWithRow(new SyncTaskConfig("t", SyncMode.Bidirectional, LongLocalPath, @"E:\dst"));
+            using (main)
+            {
+                Assert.Equal(LongLocalPath, MainForm.ListTooltipFor(main.TaskList, local));
+            }
+        });
+    }
+
+    [Fact]
+    public void 任务列表_内容完整可见的单元格_不出悬浮提示()
+    {
+        LayoutGateTests.StaRun(() =>
+        {
+            ResetUiState();
+            var (main, name, mode, _) = ShownMainWithRow(new SyncTaskConfig("短任务", SyncMode.Bidirectional, LongLocalPath, @"E:\dst"));
+            using (main)
+            {
+                Assert.Null(MainForm.ListTooltipFor(main.TaskList, name));   // 「短任务」放得下
+                Assert.Null(MainForm.ListTooltipFor(main.TaskList, mode));   // 「双向同步」放得下
+            }
+        });
+    }
+
+    [Fact]
+    public void 任务列表_很长的任务名_悬浮提示给出完整名称()
+    {
+        LayoutGateTests.StaRun(() =>
+        {
+            ResetUiState();
+            var longName = "这是一个非常非常长的任务名称用来验证悬浮提示会显示完整内容";
+            var (main, name, _, _) = ShownMainWithRow(new SyncTaskConfig(longName, SyncMode.Bidirectional, @"E:\dst", @"E:\dst2"));
+            using (main)
+            {
+                Assert.Equal(longName, MainForm.ListTooltipFor(main.TaskList, name));
+            }
+        });
+    }
+
+    [Fact]
+    public void 任务列表_鼠标移动时提示随单元格切换_移到完整单元格则清除()
+    {
+        LayoutGateTests.StaRun(() =>
+        {
+            ResetUiState();
+            var (main, name, mode, local) = ShownMainWithRow(new SyncTaskConfig("t", SyncMode.Bidirectional, LongLocalPath, @"E:\dst"));
+            using (main)
+            {
+                var onMove = typeof(Control).GetMethod("OnMouseMove", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+                void Hover(Point p) => onMove.Invoke(main.TaskList, new object[] { new MouseEventArgs(MouseButtons.None, 0, p.X, p.Y, 0) });
+
+                Hover(local);
+                Assert.Equal(LongLocalPath, main.ListTooltipText);
+                Hover(mode);
+                Assert.Equal("", main.ListTooltipText);   // 完整可见的单元格：不提示
+                Hover(local);
+                Assert.Equal(LongLocalPath, main.ListTooltipText);
+            }
+        });
+    }
+
+    [Fact]
+    public void 详情头部文字放不下时_显示省略号且悬浮显示全文_放得下时不提示()
+    {
+        // v1.7.3：详情头部是固定高度的单行标签，任务名一长文字就被硬切掉（连省略号都没有），也无从知道全文
+        var stateDir = Path.Combine(Path.GetTempPath(), $"datasync-ui-tip-{Guid.NewGuid():N}");
+        var local = Path.Combine(stateDir, "l");
+        var remote = Path.Combine(stateDir, "r");
+        Directory.CreateDirectory(local);
+        Directory.CreateDirectory(remote);
+        try
+        {
+            LayoutGateTests.StaRun(() =>
+            {
+                ResetUiState();
+                var longName = "这是一个非常非常长的任务名称用来验证详情头部放不下时会显示省略号并且悬浮能看到全文的用例";
+                var configs = new List<SyncTaskConfig>
+                {
+                    new(longName, SyncMode.ToRemote, local, remote) { PollIntervalSec = 3600 },
+                };
+                File.WriteAllText(Path.Combine(local, "done.txt"), "done");
+                var configPath = Path.Combine(stateDir, "tasks.json");
+                TaskConfigStore.Save(configPath, configs);
+                using var orch = new SyncOrchestrator(configPath, Path.Combine(stateDir, "db"));
+                orch.StartAll();
+                try
+                {
+                    using var main = new MainForm(orch);
+                    main.StartPosition = FormStartPosition.Manual;
+                    main.Location = new Point(-20000, -20000);
+                    main.Show();
+                    Application.DoEvents();
+                    main.RefreshRows(configs);
+                    _ = main.TaskList.Handle;
+                    main.TaskList.Items[0].Checked = true;
+                    Assert.True(WaitUntil(() => orch.Find(longName)?.Status.LastPassAtUtc is not null), "首轮应完成");
+                    main.UpdateDetails();
+
+                    // 文字比标签宽 → 省略号 + 悬浮全文；且不算「截断」（有明确的省略号信号）
+                    Assert.True(main.DetailHeaderOverflows, "这么长的任务名应放不下");
+                    Assert.Equal(main.DetailHeaderText, main.DetailHeaderTip);
+                    Assert.Empty(LayoutOverlapScanner.ScanTruncations(main).Where(t => t.Text == main.DetailHeaderText));
+
+                    main.Size = main.MinimumSize;   // 最小窗口下更放不下：同样成立
+                    Application.DoEvents();
+                    main.UpdateDetails();
+                    Assert.Equal(main.DetailHeaderText, main.DetailHeaderTip);
+
+                    // 放得下的短任务：不提示
+                    var shortConfigs = new List<SyncTaskConfig> { new("短任务", SyncMode.ToRemote, local, remote) { PollIntervalSec = 3600 } };
+                    TaskConfigStore.Save(configPath, shortConfigs);
+                    orch.Reload();
+                    main.RefreshRows(shortConfigs);
+                    _ = main.TaskList.Handle;
+                    main.TaskList.Items[0].Checked = true;
+                    Assert.True(WaitUntil(() => orch.Find("短任务")?.Status.LastPassAtUtc is not null), "短任务首轮应完成");
+                    main.UpdateDetails();
+                    Assert.False(main.DetailHeaderOverflows);
+                    Assert.Equal("", main.DetailHeaderTip);
+                }
+                finally { orch.Dispose(); }
+            });
+        }
+        finally
+        {
+            try { Directory.Delete(stateDir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void 冲突表一次绑定上万行也在一秒级内_行高自适应只对屏幕上看得见的行做()
+    {
+        // v1.7.3 实测：「所有行都按内容算行高」模式下每加一行都要把已有行全部重算一遍，2 万行要 21 秒，界面全程卡死
+        LayoutGateTests.StaRun(() =>
+        {
+            ResetUiState();
+            using var main = new MainForm();
+            main.StartPosition = FormStartPosition.Manual;
+            main.Location = new Point(-20000, -20000);
+            main.Show();
+            Application.DoEvents();
+            // 与生产顺序一致：UpdateDetailsCore 先把冲突表设为可见再绑定——表格不可见时框架会跳过行高计算，
+            // 那样测出来的快是假的
+            main.ConflictGrid.Visible = true;
+            Application.DoEvents();
+            var now = DateTime.UtcNow;
+            var many = Enumerable.Range(0, 10_000)
+                .Select(i => new ConflictResult($"文件{i}.txt", "两端各自修改过", "本地", now, "远程",
+                    $"冲突样例-{i}.conflict-20261125-085653.txt", Synced: true))
+                .ToList();
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            main.BindConflicts(many);
+            sw.Stop();
+
+            Assert.Equal(10_000, main.ConflictGrid.Rows.Count);
+            Assert.True(sw.ElapsedMilliseconds < 3000, $"绑定 1 万行冲突用了 {sw.ElapsedMilliseconds} ms（界面会卡住这么久）");
+        });
     }
 
     [Fact]

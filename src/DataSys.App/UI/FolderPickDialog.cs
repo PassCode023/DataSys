@@ -145,9 +145,12 @@ public sealed class FolderPickDialog : Form
         }
         catch (Exception ex)
         {
-            _pathLabel.Text = $"读取失败：{ex.Message}";
+            _pathLabel.Text = FailureText.Notice("读取失败", ex);
         }
     }
+
+    /// <summary>路径提示标签文本（测试断言读取失败时的提示）。</summary>
+    internal string PathLabelText => _pathLabel.Text;
 
     private void SetAll(bool checkedState)
     {
