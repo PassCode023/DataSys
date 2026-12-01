@@ -86,10 +86,11 @@ public class CancellationV15Tests : IDisposable
     }
 
     [Fact]
-    public void 执行中途取消_已完成动作保持落位_后续动作不再执行_无临时文件残留()
+    public void 执行中途取消_未完成动作不落位_基线不留残条目_无临时文件残留()
     {
-        // 串行契约（v1.7.0 起显式锁定）：两个条目声明为 >4MB（实际内容随意），大文件不进并行桶，
-        // 「动作间取消点」的精确语义得以保留；纯小文件并行段的取消契约见 并行段中途取消 测试。
+        // v1.7.4 起复制循环逐块检查取消令牌：取消落在第一个动作的复制过程中 → 该动作立即中止，
+        // 不落位、不记基线、不留临时文件（旧契约「已开始的动作必须完成落位」随大文件可中断而让位——
+        // 完整性不变式「落位与基线严格一致」仍然成立）；动作边界的精确断点见大批量契约测试。
         File.WriteAllText(L("one.txt"), "1");
         File.WriteAllText(L("two.txt"), "2");
         var actions = new[]
@@ -103,8 +104,8 @@ public class CancellationV15Tests : IDisposable
             SyncExecutor.Execute(actions, _local, _remote, _store,
                 new SyncPassOptions { Cancel = cts.Token, Progress = new CancelOnFirstProgress(cts) }));
 
-        Assert.True(File.Exists(R("one.txt")), "已开始的第一个动作应完成落位（基线同步更新）");
-        Assert.True(_store.LoadBaseline().ContainsKey("one.txt"), "已成功动作的基线照常更新");
+        Assert.False(File.Exists(R("one.txt")), "被取消的动作不得落位（哪怕它已开始）");
+        Assert.False(_store.LoadBaseline().ContainsKey("one.txt"), "未成功动作的基线不更新");
         Assert.False(File.Exists(R("two.txt")), "取消后第二个动作不得执行");
         Assert.Empty(Directory.GetFiles(_remote, "*datasync-tmp*", SearchOption.AllDirectories));
     }

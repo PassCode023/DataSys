@@ -8,7 +8,7 @@ public static class FileHasher
     /// <summary>测试接缝：注入替代哈希实现（如模拟网络盘慢读取）；null = 真实哈希。生产代码不得设置。</summary>
     internal static Func<string, string?>? HashOverride;
 
-    public static string? HashFile(string path)
+    public static string? HashFile(string path, CancellationToken cancel = default)
     {
         var injected = HashOverride;
         if (injected is not null)
@@ -16,7 +16,11 @@ public static class FileHasher
         try
         {
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            return HashStream(stream);
+            return HashStream(stream, cancel);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;   // 取消必须向上传播：大文件哈希中途可被打断（v1.7.4），不得被兜底 catch 吞掉
         }
         catch
         {
@@ -24,9 +28,18 @@ public static class FileHasher
         }
     }
 
-    public static string HashStream(Stream stream)
+    /// <summary>逐块计算（1MB），每块检查取消令牌——大文件哈希中途可被打断（v1.7.4）。</summary>
+    public static string HashStream(Stream stream, CancellationToken cancel = default)
     {
         using var sha = SHA256.Create();
-        return Convert.ToHexString(sha.ComputeHash(stream)).ToLowerInvariant();
+        var buffer = new byte[1024 * 1024];
+        int read;
+        while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            cancel.ThrowIfCancellationRequested();
+            sha.TransformBlock(buffer, 0, read, buffer, 0);
+        }
+        sha.TransformFinalBlock([], 0, 0);
+        return Convert.ToHexString(sha.Hash!).ToLowerInvariant();
     }
 }

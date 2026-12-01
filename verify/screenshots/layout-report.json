@@ -6,5 +6,6 @@
   "YearRangeDialog": "OK",
   "SyncResultForm": "OK",
   "layout_overlap_count": 0,
-  "text_truncation_count": 0
+  "text_truncation_count": 0,
+  "size_overflow_count": 0
 }

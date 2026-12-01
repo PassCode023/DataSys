@@ -5,7 +5,8 @@ namespace DataSys.Core.Scan;
 /// <summary>
 /// 排除规则匹配器。
 /// 模式含 '/' 时对整个相对路径做通配匹配（'*' 可跨越分隔符，用于排除子树，如 "build/*"）；
-/// 不含 '/' 时仅对文件名匹配（如 "*.tmp"、"thumbs.db"）。
+/// 不含 '/' 时对名字做通配匹配（如 "*.tmp"、"thumbs.db"）：命中同名文件排除该文件，
+/// 命中同名文件夹则整个子树一并排除（扫描器对被命中的目录不再递归，v1.7.4 起）。
 /// 匹配一律大小写不敏感。
 /// </summary>
 public sealed partial class ExcludeMatcher

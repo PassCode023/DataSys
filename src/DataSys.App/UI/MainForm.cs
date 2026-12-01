@@ -75,6 +75,19 @@ public sealed class MainForm : Form
         ForeColor = Color.Firebrick,
         Height = 70,
     };
+    // 「重新扫描同步」按钮（v1.7.5）：详情面板跟随的任务本轮有读不出来的目录/失败动作时出现，
+    // 点一下立即重跑一轮完整同步（不等自动重试）。独占一行、紧贴红色提示框上方；整行随可见性塌缩，
+    // 没有问题时不占高度。不与详情头部同行：头部是单行定高标签，再让出按钮宽度文字只会更早省略
+    private readonly Button _btnRescan = new() { Text = "重新扫描同步", AutoSize = true, Margin = new Padding(0, 3, 3, 3) };
+    private readonly FlowLayoutPanel _rescanRow = new()
+    {
+        Dock = DockStyle.Top,
+        AutoSize = true,
+        WrapContents = false,
+        Padding = new Padding(10, 0, 0, 0),   // 与详情头部文字左对齐（头部 Padding.Left = 10）
+        Margin = new Padding(3, 0, 3, 0),
+        Visible = false,
+    };
     private readonly DataGridView _conflictGrid = new()
     {
         Dock = DockStyle.Fill,
@@ -103,8 +116,10 @@ public sealed class MainForm : Form
         _checkedNames = LoadCheckedNames();
 
         Text = $"DataSys 文件同步 v{AppInfo.DisplayVersion}";
-        MinimumSize = new Size(760, 700);
-        Size = new Size(960, 840);
+        // v1.7.4：默认与最小尺寸收窄到 1080p@150%（逻辑工作区 1280×688）内——
+        // 旧默认 960×840 / 最小 760×700 在 1366×768@100% 与 1080p@150% 下都放不下
+        MinimumSize = new Size(720, 620);
+        Size = new Size(960, 680);
         StartPosition = FormStartPosition.CenterScreen;
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96F, 96F);   // 96 DPI 设计基准：高 DPI 按比例缩放，详情面板固定行高不再截字（v1.6.0）
@@ -159,17 +174,19 @@ public sealed class MainForm : Form
         var status = new StatusStrip();
         status.Items.Add(_statusLabel);
 
-        // 实时进度详情面板（Dock Bottom，选中任务即显示；行序：标题→进度条→当前项→最近操作→失败）
-        // 实时进度详情面板（Dock Bottom，选中任务即显示；行序：标题→进度条→当前项→冲突表→最近操作→失败）
+        // 实时进度详情面板（Dock Bottom，选中任务即显示；行序：标题→进度条→当前项→冲突表→最近操作→重新扫描同步→失败）
+        // 实时进度详情面板（Dock Bottom，选中任务即显示；行序：标题→进度条→当前项→冲突表→最近操作→重新扫描同步→失败）
         var detailPanel = new TableLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, ColumnCount = 1 };
         detailPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (var i = 0; i < 6; i++) detailPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (var i = 0; i < 7; i++) detailPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _rescanRow.Controls.Add(_btnRescan);
         detailPanel.Controls.Add(_detailHeader, 0, 0);
         detailPanel.Controls.Add(_detailBar, 0, 1);
         detailPanel.Controls.Add(_detailCurrent, 0, 2);
         detailPanel.Controls.Add(_conflictGrid, 0, 3);
         detailPanel.Controls.Add(_detailLog, 0, 4);
-        detailPanel.Controls.Add(_detailFailures, 0, 5);
+        detailPanel.Controls.Add(_rescanRow, 0, 5);
+        detailPanel.Controls.Add(_detailFailures, 0, 6);
 
         Controls.Add(_list);
         Controls.Add(detailPanel);
@@ -183,6 +200,7 @@ public sealed class MainForm : Form
         _btnPauseResume.Click += (_, _) => PauseResumeSelected();
         _btnLog.Click += (_, _) => ShowLog();
         _btnResults.Click += (_, _) => ShowResults();
+        _btnRescan.Click += (_, _) => ClickRescan();
         _autostart.Click += (_, _) =>
         {
             try
@@ -243,7 +261,7 @@ public sealed class MainForm : Form
         return SelectedRunner();
     }
 
-    private void AddTask()
+    private async void AddTask()
     {
         using var dialog = new TaskEditDialog();
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
@@ -252,7 +270,7 @@ public sealed class MainForm : Form
             configs.Add(dialog.Config);
             return true;
         });
-        ReloadOrWarn();
+        await ReloadOrWarnAsync();
         RefreshRows();
         // 新任务自动勾选+选中：列表里立即可见「已选定」，「立即同步」无需再手动勾选
         foreach (ListViewItem item in _list.Items)
@@ -264,22 +282,42 @@ public sealed class MainForm : Form
         }
     }
 
-    /// <summary>配置变更后重载编排器。启动失败绝不能静默：任务行会照常显示（来自配置文件），
-    /// 用户会误以为任务在跑——必须当场弹窗报真因。</summary>
-    private void ReloadOrWarn()
+    private static Task _reloadChain = Task.CompletedTask;   // 连续保存的重载按链串行：后一次覆盖前一次的最终状态
+    private int _reloadUiBusy;
+
+    /// <summary>配置变更后重载编排器。v1.7.4 起在后台线程执行：重载要先取消进行中的通道再 Join（最长 10 秒），
+    /// 在 UI 线程上同步等会卡死主窗体（大文件通道取消前甚至要等整个文件传完）。启动失败绝不能静默：
+    /// 任务行会照常显示（来自配置文件），用户会误以为任务在跑——必须当场弹窗报真因。</summary>
+    private async Task ReloadOrWarnAsync()
     {
+        if (_orchestrator is null) return;
+        var orchestrator = _orchestrator;
+        var prev = _reloadChain;
+        var reload = Task.Run(async () =>
+        {
+            try { await prev.ConfigureAwait(false); } catch { /* 前一次的报错已在它自己的 await 处弹窗 */ }
+            orchestrator.Reload();
+        });
+        _reloadChain = reload;
+        if (Interlocked.Increment(ref _reloadUiBusy) == 1)
+            UseWaitCursor = true;
         try
         {
-            _orchestrator?.Reload();
+            await reload;
         }
         catch (Exception ex)
         {
             MessageBox.Show(this, FailureText.Notice("任务已保存，但启动失败", ex) + "\n\n请点顶部「查看日志」查看详情。",
                 "启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
+        finally
+        {
+            if (Interlocked.Decrement(ref _reloadUiBusy) == 0)
+                UseWaitCursor = false;
+        }
     }
 
-    private void EditSelected()
+    private async void EditSelected()
     {
         var name = SelectedTaskName();
         if (name is null) { Info("请先选中一个任务。"); return; }
@@ -297,11 +335,11 @@ public sealed class MainForm : Form
             configs[idx] = edited;
             return true;
         });
-        ReloadOrWarn();
+        await ReloadOrWarnAsync();
         RefreshRows();
     }
 
-    private void DeleteSelected()
+    private async void DeleteSelected()
     {
         var name = SelectedTaskName();
         if (name is null) { Info("请先选中一个任务。"); return; }
@@ -316,21 +354,15 @@ public sealed class MainForm : Form
             configs.RemoveAt(idx);
             return true;
         });
-        ReloadOrWarn();
+        await ReloadOrWarnAsync();
         RefreshRows();
     }
 
     private void SyncNowSelected()
     {
-        var runner = SelectedRunner();
-        if (runner is not null)
+        if (SelectedRunner() is { } runner)
         {
-            if (runner.Status.State == SyncTaskState.Paused)
-            {
-                Info(PausedSyncHint(runner.Name));
-                return;
-            }
-            runner.TriggerNow();
+            SyncNow(runner);
             return;
         }
         var name = SelectedTaskName();
@@ -346,6 +378,25 @@ public sealed class MainForm : Form
         Info(config is not null && !config.Enabled
             ? $"任务「{name}」当前是禁用状态，请点「编辑」勾选「启用任务」后再同步。"
             : $"任务「{name}」已保存但未能启动，请点顶部「查看日志」查看失败原因。");
+    }
+
+    /// <summary>对一个任务立即触发一轮同步：「立即同步」与详情面板的「重新扫描同步」共用（暂停中给出提示，同一口径）。</summary>
+    private void SyncNow(SyncTaskRunner runner)
+    {
+        if (runner.Status.State == SyncTaskState.Paused)
+        {
+            Info(PausedSyncHint(runner.Name));
+            return;
+        }
+        runner.TriggerNow();
+    }
+
+    /// <summary>详情面板的「重新扫描同步」：对面板跟随的任务立即重跑一轮完整同步——重新扫描、
+    /// 重新比对、补上读不出来的目录里落下的文件（跳过防抖，不等自动重试）。</summary>
+    internal void ClickRescan()
+    {
+        if (TrackedRunner() is { } runner)
+            SyncNow(runner);
     }
 
     private void PauseResumeSelected()
@@ -520,6 +571,12 @@ public sealed class MainForm : Form
     internal bool DetailLogVisible => _detailLog.Visible;
 
     internal bool DetailFailuresVisible => _detailFailures.Visible;
+
+    /// <summary>失败提示框文本（测试断言读不出来的目录清单）。</summary>
+    internal string DetailFailuresText => _detailFailures.Text;
+
+    /// <summary>「重新扫描同步」按钮可见性：有读不出来的目录/失败动作、且当前不在同步中。</summary>
+    internal bool RescanButtonVisible => _rescanRow.Visible;
 
     /// <summary>详情面板头部文本（测试断言占位符/摘要切换）。</summary>
     internal string DetailHeaderText => _detailHeader.Text;
@@ -742,6 +799,7 @@ public sealed class MainForm : Form
             _detailCurrent.Text = "";
             _detailBar.Visible = false;
             _detailLog.Visible = false;      // 空块折叠：不占面板高度（对齐冲突表做法）
+            _rescanRow.Visible = false;
             _detailFailures.Visible = false;
             return;
         }
@@ -838,15 +896,34 @@ public sealed class MainForm : Form
         }
         if (conflicts.Count == 0) _boundConflicts = null;
 
-        var failLines = live.Failures.Select(f => $"{f.Action.RelPath} — {f.Reason}").ToList();
-        if (failLines.Count > 0)
-        {
-            failLines.Insert(0, "以下动作暂未完成，已自动重试（5秒→15秒→45秒→5分钟封顶）：" + live.NextRetryHint);
-        }
-        var failText = string.Join(Environment.NewLine, failLines);
-        _detailFailures.Visible = failLines.Count > 0;   // 空块折叠
+        var failText = FailureBoxText(live);
+        _detailFailures.Visible = failText.Length > 0;   // 空块折叠
         if (_detailFailures.Text != failText)
             _detailFailures.Text = failText;
+        // 同步进行中不显示：通道进行中的点击只会排到收尾之后，按钮看着像没反应；
+        // 本轮清单在通道开始时已清空，有问题的话收尾后按钮会再出现
+        _rescanRow.Visible = failText.Length > 0 && status.State != SyncTaskState.Syncing;
+    }
+
+    /// <summary>红色提示框的文本：读不出来的目录在前（整段子树本轮没处理，比单个动作失败面更大），失败动作在后；
+    /// 都没有时返回空串（空块折叠）。WinForms 文本框内换行必须是 CRLF（裸 LF 不换行）。</summary>
+    internal static string FailureBoxText(LiveProgress live)
+    {
+        var lines = new List<string>();
+        var scanErrors = live.ScanErrors ?? [];
+        if (scanErrors.Count > 0)
+        {
+            var hint = string.IsNullOrEmpty(live.NextRetryHint) ? "" : live.NextRetryHint + "。";
+            lines.Add($"以下 {scanErrors.Count} 个目录读不出来，已跳过（它们下面的文件这一轮没有同步，其余文件不受影响）。" +
+                      $"{hint}问题解决后也可以点「重新扫描同步」立即重来：");
+            lines.AddRange(scanErrors.Select(e => $"【{(e.OnLocalSide ? "本地" : "远程")}】{e.RelPath} — {e.Reason}"));
+        }
+        if (live.Failures.Count > 0)
+        {
+            lines.Add("以下动作暂未完成，已自动重试（5秒→15秒→45秒→5分钟封顶）：" + live.NextRetryHint);
+            lines.AddRange(live.Failures.Select(f => $"{f.Action.RelPath} — {f.Reason}"));
+        }
+        return string.Join(Environment.NewLine, lines);
     }
 
     /// <summary>把一批冲突填进冲突表。每轮同步最多绑定一次（引用不变不重绑，见 UpdateDetailsCore）。</summary>

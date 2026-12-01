@@ -1,8 +1,10 @@
 using DataSys.Core.Exec;
+using DataSys.Core.Model;
 
 namespace DataSys.Core.Runtime;
 
-/// <summary>通道实时进度快照（UI 轮询读取；不可变，整份替换保证线程安全）。空闲后保留最近一轮的计数/字节/起止时间与冲突表。</summary>
+/// <summary>通道实时进度快照（UI 轮询读取；不可变，整份替换保证线程安全）。空闲后保留最近一轮的计数/字节/起止时间与冲突表。
+/// ScanErrors=本轮扫描时读不出来的目录（其下路径未处理、已跳过；恢复可读后的下一轮清空）。</summary>
 public sealed record LiveProgress(
     SyncProgressPhase Phase,
     int Total,
@@ -21,7 +23,8 @@ public sealed record LiveProgress(
     IReadOnlyList<Exec.SyncActionRecord>? LastActions = null,
     Exec.CumulativeStats? Totals = null,
     long BytesUp = 0,
-    long BytesDown = 0)
+    long BytesDown = 0,
+    IReadOnlyList<ScanError>? ScanErrors = null)
 {
     public static LiveProgress Empty { get; } = new(SyncProgressPhase.Idle, 0, 0, null, [], []);
 }
@@ -44,9 +47,10 @@ public sealed record SyncPassSummary(
     int Failed,
     IReadOnlyList<string> LogEntries)
 {
+    /// <summary>失败数 = 失败动作 + 扫描时读不出来的目录（两者都要重试，界面上同为「N 项待重试」）。</summary>
     public static SyncPassSummary From(DateTime completedAtUtc, SyncPassResult result)
         => new(completedAtUtc, result.Copied, result.Deleted, result.Conflicts, result.Renamed,
-            result.Failures.Count, result.LogEntries);
+            result.Failures.Count + result.ScanErrors.Count, result.LogEntries);
 }
 
 /// <summary>任务当前状态快照（UI 轮询用）。Live=通道进行中/最近一轮的实时进度。

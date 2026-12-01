@@ -55,9 +55,11 @@ public sealed class TaskEditDialog : Form
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
-        MinimumSize = new Size(620, 690);   // 固定尺寸对话框：最小=自身（门禁按最小尺寸渲染时不变）
+        // v1.7.4：压缩到 1080p@150%（逻辑工作区高 688）放得下——旧 690 高时底部按钮行被挤出屏幕。
+        // 压缩点：排除规则框 88→64 行高、行内边距收紧
+        MinimumSize = new Size(620, 648);   // 固定尺寸对话框：最小=自身（外框 687 ≤ 1080p@150% 预算 688）
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(620, 690);
+        ClientSize = new Size(620, 648);
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96F, 96F);   // 96 DPI 设计基准（v1.6.0 高 DPI 适配）
 
@@ -144,10 +146,10 @@ public sealed class TaskEditDialog : Form
             Text = label,
             AutoSize = true,
             Anchor = AnchorStyles.Left | AnchorStyles.Top,
-            Margin = new Padding(3, 9, 12, 3),
+            Margin = new Padding(3, 6, 12, 3),
         };
         grid.Controls.Add(labelControl, 0, row);
-        input.Margin = new Padding(3, 6, 3, 6);
+        input.Margin = new Padding(3, 4, 3, 4);
         grid.Controls.Add(input, 1, row);
     }
 
@@ -196,7 +198,7 @@ public sealed class TaskEditDialog : Form
             ColumnCount = 1,
             AutoSize = true,
         };
-        cell.RowStyles.Add(new RowStyle(SizeType.Absolute, 88));   // 规则框
+        cell.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));   // 规则框（v1.7.4：88→64，小屏高度预算）
         cell.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 按钮行
         _exclude.Dock = DockStyle.Fill;
         cell.Controls.Add(_exclude, 0, 0);

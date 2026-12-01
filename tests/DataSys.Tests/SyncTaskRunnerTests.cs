@@ -1,6 +1,7 @@
 using DataSys.Core;
 using DataSys.Core.Config;
 using DataSys.Core.Exec;
+using DataSys.Core.Logging;
 using DataSys.Core.Model;
 using DataSys.Core.Runtime;
 using DataSys.Core.Scan;
@@ -51,6 +52,151 @@ public class SyncTaskRunnerTests : IDisposable
     {
         try { Directory.Delete(_local, true); } catch { }
         try { Directory.Delete(_remote, true); } catch { }
+    }
+
+    /// <summary>v1.7.4：任务配置里的限速必须接到通道（旧版 SyncPassOptions 没传 SpeedLimitBytesPerSecond，设置无效）。</summary>
+    [Fact]
+    public void 任务配置的限速_接线到通道选项()
+    {
+        SyncPassOptions? captured = null;
+        using var runner = new SyncTaskRunner(
+            new SyncTaskConfig("t", SyncMode.ToRemote, _local, _remote)
+            {
+                DebounceMs = 200,
+                PollIntervalSec = 3600,
+                SpeedLimitKBps = 2048,
+            },
+            DbPath(), null, null, options =>
+            {
+                captured = options;
+                return new SyncPassResult(0, 0, 0, 0, [], []);
+            });
+
+        runner.Start();
+        Assert.True(WaitUntil(() => captured is not null), "首轮通道应执行");
+        Assert.Equal(2048L * 1024, captured!.SpeedLimitBytesPerSecond);
+        runner.Stop();
+    }
+
+    /// <summary>v1.7.4：限速为 0（不限速）时通道选项不带限速值。</summary>
+    [Fact]
+    public void 限速为零_通道不限速()
+    {
+        SyncPassOptions? captured = null;
+        using var runner = new SyncTaskRunner(
+            new SyncTaskConfig("t", SyncMode.ToRemote, _local, _remote)
+            {
+                DebounceMs = 200,
+                PollIntervalSec = 3600,
+                SpeedLimitKBps = 0,
+            },
+            DbPath(), null, null, options =>
+            {
+                captured = options;
+                return new SyncPassResult(0, 0, 0, 0, [], []);
+            });
+
+        runner.Start();
+        Assert.True(WaitUntil(() => captured is not null), "首轮通道应执行");
+        Assert.Null(captured!.SpeedLimitBytesPerSecond);
+        runner.Stop();
+    }
+
+    /// <summary>v1.7.4：真实引擎复制写的是「tmp + 改名」，tmp 的监听事件必须被回声抑制——
+    /// 否则每个复制轮之后必跟一轮空扫描（真实引擎回归；v1.7.0 的替身测试没有临时文件，拦不住）。</summary>
+    [Fact]
+    public void 复制轮之后_临时文件回声被抑制_不再补跑空扫描()
+    {
+        using var runner = new SyncTaskRunner(
+            new SyncTaskConfig("t", SyncMode.ToRemote, _local, _remote)
+            {
+                DebounceMs = 200,
+                PollIntervalSec = 3600,
+            },
+            DbPath());
+        var passCount = 0;
+        runner.PassCompleted += (_, _) => Interlocked.Increment(ref passCount);
+
+        runner.Start();
+        Assert.True(WaitUntil(() => Volatile.Read(ref passCount) >= 1), "首轮完成");
+
+        File.WriteAllText(Path.Combine(_local, "a.txt"), "data");
+        Assert.True(WaitUntil(() => File.Exists(Path.Combine(_remote, "a.txt"))), "复制应完成");
+
+        Thread.Sleep(2500);   // 覆盖防抖窗 + watcher 事件投递延迟；有 bug 时这里会跑出回声空轮
+
+        Assert.True(Volatile.Read(ref passCount) <= 2,
+            $"复制轮后不应补跑空扫描：3.5 秒内跑了 {passCount} 轮（首轮+复制轮为正常）");
+    }
+
+    /// <summary>v1.7.4：用户随后删除引擎刚写入的文件——事件按路径命中回声索引，但元数据已对不上
+    /// （文件没了），必须按真实改动触发通道。旧实现按路径直接吞掉，删除永远不传播
+    /// （v1.7.3 及以前靠「回声空轮清空索引」意外自愈）。</summary>
+    [Fact]
+    public void 用户删除刚同步的文件_事件不被回声吞掉_删除照常传播()
+    {
+        using var runner = new SyncTaskRunner(
+            new SyncTaskConfig("t", SyncMode.Bidirectional, _local, _remote)
+            {
+                DebounceMs = 200,
+                PollIntervalSec = 3600,
+            },
+            DbPath());
+
+        runner.Start();
+        File.WriteAllText(Path.Combine(_local, "a.txt"), "data");
+        Assert.True(WaitUntil(() => File.Exists(Path.Combine(_remote, "a.txt"))), "先同步落位");
+        Thread.Sleep(1200);   // 越过回声收尾窗口
+
+        File.Delete(Path.Combine(_remote, "a.txt"));   // 在引擎刚写入的一侧删除
+        Assert.True(WaitUntil(() => !File.Exists(Path.Combine(_local, "a.txt")), timeoutMs: 5000),
+            "删除刚同步的文件应照常传播到对端");
+    }
+
+    /// <summary>v1.7.4：用户随后修改引擎刚写入的文件（长度变化）——不被回声吞掉，照常传回对端。</summary>
+    [Fact]
+    public void 用户修改刚同步的文件_事件不被回声吞掉_修改照常传播()
+    {
+        using var runner = new SyncTaskRunner(
+            new SyncTaskConfig("t", SyncMode.Bidirectional, _local, _remote)
+            {
+                DebounceMs = 200,
+                PollIntervalSec = 3600,
+            },
+            DbPath());
+
+        runner.Start();
+        File.WriteAllText(Path.Combine(_local, "a.txt"), "v1");
+        Assert.True(WaitUntil(() => File.Exists(Path.Combine(_remote, "a.txt")) && File.ReadAllText(Path.Combine(_remote, "a.txt")) == "v1"), "先同步落位");
+        Thread.Sleep(1200);
+
+        File.WriteAllText(Path.Combine(_remote, "a.txt"), "v2-edited-longer");
+        Assert.True(WaitUntil(() => File.ReadAllText(Path.Combine(_local, "a.txt")) == "v2-edited-longer", timeoutMs: 5000),
+            "修改刚同步的文件应照常传回对端");
+    }
+
+    /// <summary>v1.7.4：用户在引擎刚同步的目录里新建文件——路径按「受影响目录的子项」命中索引，
+    /// 但该路径引擎没写过且现在存在 → 用户新建，照常触发通道（旧实现按祖先关系直接吞掉）。</summary>
+    [Fact]
+    public void 用户在刚同步的目录里新建文件_照常传播()
+    {
+        using var runner = new SyncTaskRunner(
+            new SyncTaskConfig("t", SyncMode.Bidirectional, _local, _remote)
+            {
+                DebounceMs = 200,
+                PollIntervalSec = 3600,
+            },
+            DbPath());
+
+        runner.Start();
+        Directory.CreateDirectory(Path.Combine(_local, "d"));
+        File.WriteAllText(Path.Combine(_local, "d", "old.txt"), "old");
+        Assert.True(WaitUntil(() => File.Exists(Path.Combine(_remote, "d", "old.txt"))), "先同步落位");
+        Thread.Sleep(1200);
+
+        File.WriteAllText(Path.Combine(_remote, "d", "new.txt"), "brand-new");   // 在引擎刚写入的目录里新建
+        Assert.True(WaitUntil(() => File.Exists(Path.Combine(_local, "d", "new.txt")), timeoutMs: 5000),
+            "刚同步目录里的用户新建文件应照常同步");
     }
 
     [Fact]
@@ -324,4 +470,200 @@ public class SyncTaskRunnerTests : IDisposable
         Assert.True(nextStart - gapStart >= TimeSpan.FromMilliseconds(800),
             $"长通道结束后应至少空出一个轮询间隔（≥0.8s），实际间隔 {(nextStart - gapStart).TotalMilliseconds:F0}ms");
     }
+
+    // ---------- v1.7.5：扫描错误（读不出来的目录）不阻塞同步 ----------
+
+    private sealed class CollectingLogger : ISyncLogger
+    {
+        public readonly List<string> Lines = [];
+
+        public void Info(string message) => Lines.Add("INFO " + message);
+        public void Warn(string message) => Lines.Add("WARN " + message);
+        public void Error(string message) => Lines.Add("ERROR " + message);
+    }
+
+    /// <summary>现场（v1.7.4）：一个目录读不出来 → 通道异常 → Error 状态 → 5 秒后从头重扫，一个文件都同步不了。
+    /// 现在通道带着扫描错误正常完成：不置错误状态，读不出来的目录进清单与日志，并按既有退避节奏自动重试。</summary>
+    [Fact]
+    public void 通道带扫描错误完成_不置错误状态_清单与日志上行_并进重试节奏()
+    {
+        var log = new CollectingLogger();
+        var passes = 0;
+        var scanError = new ScanError("vault", OnLocalSide: false, Reason: @"没有访问权限：D:\vault");
+        using var runner = new SyncTaskRunner(Config(SyncMode.ToRemote, _local, _remote), DbPath(), log,
+            retryDelays: [TimeSpan.FromHours(1)],   // 重试定时器只验证「已武装」（提示文案），不等它触发
+            passOverride: _ =>
+            {
+                Interlocked.Increment(ref passes);
+                return new SyncPassResult(1, 0, 0, 0, [], ["复制 new.txt"]) { ScanErrors = [scanError] };
+            });
+        runner.Start();
+
+        Assert.True(WaitUntil(() => runner.Status.State == SyncTaskState.Idle && runner.Status.LastPassAtUtc is not null),
+            "带扫描错误的通道应正常完成（不置错误状态）");
+
+        var status = runner.Status;
+        Assert.Equal(SyncTaskState.Idle, status.State);
+        Assert.Null(status.LastError);
+        Assert.Equal(1, status.LastSummary!.Failed);                     // 待重试计数含扫描错误 → 任务行橙色「1 项待重试」
+        Assert.Equal(scanError, Assert.Single(status.Live!.ScanErrors));  // 清单上行给详情面板
+        Assert.Contains("自动重试", status.Live.NextRetryHint);            // 已进入重试节奏
+        Assert.Equal(1, Volatile.Read(ref passes));                        // 没有反复重扫
+        Assert.Contains(log.Lines, l => l.StartsWith("WARN") && l.Contains("1 个目录读不了"));
+        Assert.Contains(log.Lines, l => l.StartsWith("WARN") && l.Contains("远程") && l.Contains("vault") && l.Contains(@"D:\vault"));
+        Assert.DoesNotContain(log.Lines, l => l.StartsWith("ERROR"));     // 不再是「通道异常」
+    }
+
+    /// <summary>目录恢复可读后的重试轮往往没有任何动作（空轮）。空轮不得把「待重试」标记与清单留在界面上——
+    /// 已解决的问题一直挂着，用户分不清哪些还没处理。</summary>
+    [Fact]
+    public void 扫描错误在后续轮次解决后_清单与待重试标记清零_哪怕那一轮没有任何动作()
+    {
+        var passCount = 0;
+        using var runner = new SyncTaskRunner(Config(SyncMode.ToRemote, _local, _remote), DbPath(), null,
+            retryDelays: [TimeSpan.FromMilliseconds(150)],
+            passOverride: _ => Interlocked.Increment(ref passCount) == 1
+                ? new SyncPassResult(0, 0, 0, 0, [], []) { ScanErrors = [new ScanError("vault", false, "网络错误")] }
+                : new SyncPassResult(0, 0, 0, 0, [], []));
+        runner.Start();
+
+        Assert.True(WaitUntil(() => runner.Status.LastSummary?.Failed == 1 && runner.Status.Live is { ScanErrors.Count: 1 }),
+            "首轮：扫描错误应上行");
+
+        Assert.True(WaitUntil(() => Volatile.Read(ref passCount) >= 2), "退避后应自动重试");
+        Assert.True(WaitUntil(() => runner.Status.LastSummary?.Failed == 0), "空轮解决后待重试计数应清零");
+        Assert.Empty(runner.Status.Live!.ScanErrors);
+    }
+
+    /// <summary>真实引擎端到端：远程有目录读不出来，本地其余文件必须照常落到远程（旧实现整轮作废，一个都过不去）；
+    /// 目录恢复可读后，退避重试自动把落下的补齐。</summary>
+    [Fact]
+    public void 真实引擎_远程目录读不出来_其余文件照常同步_目录恢复后自动补齐()
+    {
+        Directory.CreateDirectory(R("locked"));
+        File.WriteAllText(L("new.txt"), "new");
+        Directory.CreateDirectory(L("locked"));
+        File.WriteAllText(L("locked/x.txt"), "x");
+        using var runner = new SyncTaskRunner(Config(SyncMode.ToRemote, _local, _remote), DbPath(), null,
+            retryDelays: [TimeSpan.FromMilliseconds(300)]);
+        var deny = AclDeny.List(R("locked"));
+        try
+        {
+            runner.Start();
+
+            Assert.True(WaitUntil(() => File.Exists(R("new.txt")), timeoutMs: 15000),
+                "远程有目录读不出来，其余文件也必须照常同步");
+            Assert.True(WaitUntil(() => runner.Status.Live is { ScanErrors.Count: 1 }), "读不出来的目录应进清单");
+        }
+        finally
+        {
+            deny.Dispose();   // 目录恢复可读
+        }
+
+        Assert.True(WaitUntil(() => File.Exists(R("locked/x.txt")), timeoutMs: 15000), "目录恢复后自动重试应补齐");
+        Assert.True(WaitUntil(() => runner.Status.Live is { ScanErrors.Count: 0 }), "补齐后清单应清空");
+    }
+
+    // ---------- v1.7.5 增量复查：等待目录恢复期间不再整树重扫 ----------
+
+    /// <summary>核心断言：目录持续读不了时，退避重试只做毫秒级复查（不动 passOverride 里的全量通道），
+    /// 不再每 5秒→15秒→45秒 把整棵树重扫一遍。</summary>
+    [Fact]
+    public void 重试只复查读不出来的目录_等待期间不再整树重扫()
+    {
+        Directory.CreateDirectory(R("locked"));
+        using var deny = AclDeny.List(R("locked"));
+        var passes = 0;
+        using var runner = new SyncTaskRunner(Config(SyncMode.ToRemote, _local, _remote, debounceMs: 100, pollIntervalSec: 3600),
+            DbPath(), null,
+            retryDelays: [TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(200)],
+            passOverride: _ =>
+            {
+                Interlocked.Increment(ref passes);
+                return new SyncPassResult(0, 0, 0, 0, [], []) { ScanErrors = [new ScanError("locked", false, "读不了")] };
+            });
+        try
+        {
+            runner.Start();
+
+            Assert.True(WaitUntil(() => runner.Status.Live is { ScanErrors.Count: 1 }), "首轮应报告读不出来的目录");
+            Assert.True(WaitUntil(() => runner.Status.Live?.LastLog is { Count: > 0 } logs && logs.Any(l => l.Contains("复查"))),
+                "重试应走增量复查（而不是整树重扫）");
+
+            Thread.Sleep(700);   // 再等几个复查节拍（200ms 退避）
+            // 等待期间零全量通道——「不再从头重扫」的核心断言
+            Assert.True(Volatile.Read(ref passes) == 1, $"等待期间跑了 {Volatile.Read(ref passes)} 轮全量通道（应为 1）");
+            Assert.Equal(1, runner.Status.Live!.ScanErrors.Count);   // 待处理清单仍在，原因已刷新
+        }
+        finally
+        {
+            deny.Dispose();
+        }
+    }
+
+    /// <summary>复查发现目录恢复可读（或已被删除）→ 立即接一轮全量通道补齐，待处理清单清空。</summary>
+    [Fact]
+    public void 复查发现目录恢复后_立即接一轮全量并清掉待重试()
+    {
+        Directory.CreateDirectory(R("locked"));
+        var deny = AclDeny.List(R("locked"));
+        var passes = 0;
+        using var runner = new SyncTaskRunner(Config(SyncMode.ToRemote, _local, _remote, debounceMs: 100, pollIntervalSec: 3600),
+            DbPath(), null, retryDelays: [TimeSpan.FromMilliseconds(200)],
+            passOverride: _ =>
+            {
+                var n = Interlocked.Increment(ref passes);
+                return n == 1
+                    ? new SyncPassResult(0, 0, 0, 0, [], []) { ScanErrors = [new ScanError("locked", false, "读不了")] }
+                    : new SyncPassResult(0, 0, 0, 0, [], []);   // 恢复后的全量通道：一切正常
+            });
+        try
+        {
+            runner.Start();
+            Assert.True(WaitUntil(() => runner.Status.Live is { ScanErrors.Count: 1 }), "首轮应报告读不出来的目录");
+        }
+        finally
+        {
+            deny.Dispose();   // 目录恢复可读
+        }
+
+        Assert.True(WaitUntil(() => Volatile.Read(ref passes) >= 2, timeoutMs: 8000), "恢复后应立即接一轮全量通道");
+        Assert.True(WaitUntil(() => runner.Status.Live is { ScanErrors.Count: 0 }, timeoutMs: 8000), "全量完成后待处理清单应清空");
+    }
+
+    /// <summary>「重新扫描同步」/「立即同步」是用户显式要求完整重跑：即使有待复查目录也走全量通道。</summary>
+    [Fact]
+    public void 手动立即同步_有待复查目录时仍走全量通道()
+    {
+        Directory.CreateDirectory(R("locked"));
+        using var deny = AclDeny.List(R("locked"));
+        var passes = 0;
+        using var runner = new SyncTaskRunner(Config(SyncMode.ToRemote, _local, _remote, debounceMs: 100, pollIntervalSec: 3600),
+            DbPath(), null, retryDelays: [TimeSpan.FromHours(1)],   // 自动重试不参与：只验证手动触发
+            passOverride: _ =>
+            {
+                Interlocked.Increment(ref passes);
+                return new SyncPassResult(0, 0, 0, 0, [], []) { ScanErrors = [new ScanError("locked", false, "读不了")] };
+            });
+        runner.Start();
+
+        Assert.True(WaitUntil(() => runner.Status.Live is { ScanErrors.Count: 1 }), "首轮应报告读不出来的目录");
+        Assert.Equal(1, Volatile.Read(ref passes));
+
+        runner.TriggerNow();   // 「重新扫描同步」按钮走的就是这条路径
+
+        Assert.True(WaitUntil(() => Volatile.Read(ref passes) == 2, timeoutMs: 3000), "手动触发必须走全量通道");
+    }
+
+    /// <summary>增量复查的准入条件（纯函数锁定）：重试只为扫描错误而武装、且没有失败动作——
+    /// 失败动作的重试需要重新比对，必须全量；根目录不可达等通道级错误武装的重试也必须全量。</summary>
+    [Theory]
+    [InlineData(0, 0, false, false)]
+    [InlineData(1, 0, true, true)]
+    [InlineData(3, 0, true, true)]
+    [InlineData(1, 2, true, false)]    // 还有失败动作待重试：全量
+    [InlineData(1, 0, false, false)]   // 重试是通道级错误（根目录不可达等）武装的：全量
+    [InlineData(0, 0, true, false)]    // 没有待复查目录：无从复查
+    public void 增量复查条件_仅当重试只为扫描错误且无失败动作(int pendingDirs, int failures, bool armedScanOnly, bool expected)
+        => Assert.Equal(expected, SyncTaskRunner.ShouldProbeRetry(pendingDirs, failures, armedScanOnly));
 }

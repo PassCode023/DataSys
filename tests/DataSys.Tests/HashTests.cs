@@ -108,4 +108,39 @@ public class HashTests : IDisposable
         Assert.Equal(1, pass.Copied);
         Assert.Equal("v2x", File.ReadAllText(L("a.txt")));
     }
+
+    /// <summary>慢速流：每次 Read 最多给 1KB 并停 30 毫秒（模拟网络盘慢读）。</summary>
+    private sealed class SlowStream(byte[] data) : Stream
+    {
+        private int _pos;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => data.Length;
+        public override long Position { get => _pos; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            Thread.Sleep(30);
+            var n = Math.Min(count, 1024);
+            n = Math.Min(n, data.Length - _pos);
+            Array.Copy(data, _pos, buffer, offset, n);
+            _pos += n;
+            return n;
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    /// <summary>v1.7.4：大文件哈希必须可被取消——读一整份文件期间不能对停止/编辑任务毫无响应。</summary>
+    [Fact]
+    public void 哈希读取中途取消_抛出取消异常()
+    {
+        var data = new byte[64 * 1024];
+        new Random(7).NextBytes(data);
+        using var cts = new CancellationTokenSource(300);   // 64KB / 1KB 每 30ms ≈ 2s，300ms 时取消
+
+        Assert.Throws<OperationCanceledException>(() => FileHasher.HashStream(new SlowStream(data), cts.Token));
+    }
 }

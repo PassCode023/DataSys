@@ -37,6 +37,34 @@ public class SyncPassTests : IDisposable
     private string L(string rel) => Path.Combine(_local, rel.Replace('/', Path.DirectorySeparatorChar));
     private string R(string rel) => Path.Combine(_remote, rel.Replace('/', Path.DirectorySeparatorChar));
 
+    /// <summary>v1.7.4：文件与同名文件夹冲突的整通道语义——目录树逐文件进历史库、
+    /// 冗余删除被跳过、当轮对端落位为文件；下一轮不得再有任何动作。</summary>
+    [Fact]
+    public void 类型冲突_文件顶替同名文件夹_历史完整且当轮落位()
+    {
+        File.WriteAllText(L("foo"), "local-file-content");
+        Directory.CreateDirectory(R("foo/sub"));
+        File.WriteAllText(R("foo/a.txt"), "remote-a");
+        File.WriteAllText(R("foo/sub/b.txt"), "remote-b");
+        var histDir = TempDir("history");
+        using var store = new SqliteStateStore(_db);
+        var history = new DataSys.Core.History.HistoryStore(histDir, "t", 10, TimeSpan.FromDays(90));
+
+        var pass1 = SyncPass.Run(SyncMode.ToRemote, _local, _remote, store, ExcludeMatcher.None,
+            new DataSys.Core.SyncPassOptions { History = history });
+
+        Assert.Equal(1, pass1.Copied);
+        Assert.Equal(0, pass1.Deleted);
+        Assert.Equal("local-file-content", File.ReadAllText(R("foo")));   // 当轮落位为文件
+        var archived = Directory.GetFiles(histDir, "*", SearchOption.AllDirectories);
+        Assert.Contains(archived, f => Path.GetFileName(f).StartsWith("a."));
+        Assert.Contains(archived, f => Path.GetFileName(f).StartsWith("b."));   // 子目录里的文件也在历史库
+
+        var pass2 = SyncPass.Run(SyncMode.ToRemote, _local, _remote, store, ExcludeMatcher.None,
+            new DataSys.Core.SyncPassOptions { History = history });
+        Assert.Equal(0, pass2.Copied + pass2.Deleted + pass2.Renamed);   // 已一致，零动作
+    }
+
     private SyncPassResult Pass(SyncMode mode)
         => SyncPass.Run(mode, _local, _remote, _store, ExcludeMatcher.None);
 
@@ -83,6 +111,7 @@ public class SyncPassTests : IDisposable
         var second = Pass(SyncMode.Bidirectional);
         Assert.Equal(0, second.Copied + second.Deleted + second.Conflicts);
         Assert.Empty(second.Failures);
+        Assert.Empty(second.ScanErrors);   // 正常同步不产生扫描错误
     }
 
     [Fact]
@@ -199,5 +228,225 @@ public class SyncPassTests : IDisposable
         Directory.Delete(_remote, true);
 
         Assert.Throws<DirectoryNotFoundException>(() => Pass(SyncMode.Bidirectional));
+    }
+
+    /// <summary>写文件，连同父目录一起建。</summary>
+    private void PutL(string rel, string content) => Put(L(rel), content);
+
+    private void PutR(string rel, string content) => Put(R(rel), content);
+
+    private static void Put(string path, string content)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, content);
+    }
+
+    // ---------- 扫描错误隔离（v1.7.5）：读不出来的目录，其下路径本轮「不拷、不删、基线不动」 ----------
+    // 现场（v1.7.4）：映射盘上一个目录报「意外的网络错误」，整轮作废、从头重扫，一个文件都同步不了。
+    // 现在扫描器跳过读不出来的目录；但快照里缺了一棵子树，比对器会当成「这一端已删除」并向对端传播——
+    // 单向模式下目标端的文件被源端「删除」带走，双向模式下两端互相删。通道必须把这些路径整段保护起来。
+
+    /// <summary>现场场景（ToRemote）：远程端一个目录读不出来，其余新文件照常同步；该目录下一个字节不动——
+    /// 哪怕是首次同步、两端内容不同：看不到目标现状就不能覆盖（正常流程要先给目标自改的版本存冲突副本）。</summary>
+    [Fact]
+    public void 远程同步_远程目录读不出来_其余文件照常同步_该目录下不动_恢复后按冲突规则处理()
+    {
+        PutL("new/a.jpg", "local-new");
+        PutL("locked/v.txt", "local-ver");
+        Directory.CreateDirectory(R("locked"));
+        PutR("locked/v.txt", "remote-edited");
+
+        using (AclDeny.List(R("locked")))
+        {
+            var pass = Pass(SyncMode.ToRemote);
+
+            Assert.Equal(1, pass.Copied);
+            Assert.True(File.Exists(R("new/a.jpg")));       // 其余文件照常同步
+            Assert.Empty(pass.Failures);                     // 受保护路径根本不产生动作，不是「动作失败」
+            var error = Assert.Single(pass.ScanErrors);
+            Assert.Equal("locked", error.RelPath);
+            Assert.False(error.OnLocalSide);
+            Assert.Contains(R("locked"), error.Reason);      // 原因里带完整路径：用户得知道是哪个目录
+        }
+
+        Assert.Equal("remote-edited", File.ReadAllText(R("locked/v.txt")));   // 目标自改的版本没被覆盖
+        Assert.Empty(Directory.GetFiles(R("locked"), "*.conflict-*"));
+
+        // 目录恢复可读后下一轮照常处理：目标自改过 → 先存冲突副本再覆盖
+        Pass(SyncMode.ToRemote);
+
+        Assert.Equal("local-ver", File.ReadAllText(R("locked/v.txt")));
+        var conflictCopy = Assert.Single(Directory.GetFiles(R("locked"), "*.conflict-*"));
+        Assert.Equal("remote-edited", File.ReadAllText(conflictCopy));
+    }
+
+    /// <summary>双向：本地目录读不出来，快照里缺了它——不能被当成「本地已删除」去删远程副本。</summary>
+    [Fact]
+    public void 双向同步_本地目录读不出来_不把本地文件当成已删除去删远程_其余照常()
+    {
+        PutL("vault/a.txt", "v1");
+        PutL("keep.txt", "v1");
+        PutR("vault/a.txt", "v1");
+        PutR("keep.txt", "v1");
+        Pass(SyncMode.Bidirectional);
+
+        PutL("keep.txt", "v2-local-edit");
+        using (AclDeny.List(L("vault")))
+        {
+            var pass = Pass(SyncMode.Bidirectional);
+
+            Assert.Equal(1, pass.Copied);
+            Assert.Equal(0, pass.Deleted);
+            Assert.Equal("v2-local-edit", File.ReadAllText(R("keep.txt")));   // 其余文件照常同步
+            var error = Assert.Single(pass.ScanErrors);
+            Assert.Equal("vault", error.RelPath);
+            Assert.True(error.OnLocalSide);
+        }
+
+        Assert.Equal("v1", File.ReadAllText(R("vault/a.txt")));   // 远程副本没被「本地已删除」带走
+    }
+
+    /// <summary>单向：源端目录读不出来 → 源端「看不见」≠ 源端已删除，目标副本不能删。</summary>
+    [Fact]
+    public void 远程同步_本地源目录读不出来_不把远程副本当成该删()
+    {
+        PutL("vault/a.txt", "v1");
+        PutR("vault/a.txt", "v1");
+        Pass(SyncMode.ToRemote);
+
+        using (AclDeny.List(L("vault")))
+        {
+            var pass = Pass(SyncMode.ToRemote);
+
+            Assert.Equal(0, pass.Copied + pass.Deleted + pass.Renamed);
+            Assert.True(Assert.Single(pass.ScanErrors).OnLocalSide);
+        }
+
+        Assert.Equal("v1", File.ReadAllText(R("vault/a.txt")));
+    }
+
+    [Fact]
+    public void 本地同步_远程源目录读不出来_不把本地副本当成该删()
+    {
+        PutL("vault/a.txt", "v1");
+        PutR("vault/a.txt", "v1");
+        Pass(SyncMode.ToLocal);
+
+        using (AclDeny.List(R("vault")))
+        {
+            var pass = Pass(SyncMode.ToLocal);
+
+            Assert.Equal(0, pass.Copied + pass.Deleted + pass.Renamed);
+            Assert.False(Assert.Single(pass.ScanErrors).OnLocalSide);
+        }
+
+        Assert.Equal("v1", File.ReadAllText(L("vault/a.txt")));
+    }
+
+    /// <summary>目标端目录读不出来：其下基线条目在快照里「缺失」，不能被当成遗留清掉——
+    /// 基线丢了，目录恢复后两端本已一致的文件会被当成目标自建，白存一份冲突副本再重拷。</summary>
+    [Theory]
+    [InlineData(SyncMode.ToRemote)]
+    [InlineData(SyncMode.ToLocal)]
+    public void 目标端目录读不出来_其下基线条目保留_不当成遗留清掉(SyncMode mode)
+    {
+        PutL("vault/a.txt", "v1");
+        PutR("vault/a.txt", "v1");
+        Pass(mode);
+        Assert.True(_store.LoadBaseline().ContainsKey("vault/a.txt"));
+        var target = mode == SyncMode.ToRemote ? R("vault") : L("vault");
+
+        using (AclDeny.List(target))
+            Assert.Single(Pass(mode).ScanErrors);
+
+        Assert.True(_store.LoadBaseline().ContainsKey("vault/a.txt"));
+    }
+
+    /// <summary>改名配对的判据是「旧路径消失 + 新路径出现且大小时间吻合」：目录读不出来造成的「消失」不能触发改名，
+    /// 否则对端的文件被凭空挪走。</summary>
+    [Fact]
+    public void 双向同步_本地目录读不出来_其下文件不参与改名配对()
+    {
+        var t = new DateTime(2026, 11, 1, 8, 0, 0, DateTimeKind.Utc);
+        PutL("old/a.txt", "same-size");
+        File.SetLastWriteTimeUtc(L("old/a.txt"), t);
+        PutR("old/a.txt", "same-size");
+        File.SetLastWriteTimeUtc(R("old/a.txt"), t);
+        Pass(SyncMode.Bidirectional);
+
+        // 假象：「本地把 old/a.txt 改名成了 new/a.txt」——old 读不出来（像被删了），
+        // new 处恰好有个大小、时间都一样的新文件
+        PutL("new/a.txt", "same-size");
+        File.SetLastWriteTimeUtc(L("new/a.txt"), t);
+
+        using (AclDeny.List(L("old")))
+        {
+            var pass = Pass(SyncMode.Bidirectional);
+
+            Assert.Equal(0, pass.Renamed + pass.Deleted + pass.Copied);
+        }
+
+        Assert.Equal("same-size", File.ReadAllText(R("old/a.txt")));   // 远程的文件没被改名带走
+    }
+
+    /// <summary>未知子树的路径判定：目录本身与所有后代命中；同前缀的兄弟目录、上级目录不命中。</summary>
+    [Fact]
+    public void 未知子树判定_目录本身与后代命中_同前缀的兄弟目录不命中()
+    {
+        var scope = new UnreadableScope(["vault", "202506/28/15-19993"]);
+
+        Assert.True(scope.Covers("vault"));
+        Assert.True(scope.Covers("vault/a.txt"));
+        Assert.True(scope.Covers("vault/deep/deeper/a.txt"));
+        Assert.True(scope.Covers("VAULT/A.TXT"));                                 // 路径比较不分大小写（与快照字典同口径）
+        Assert.True(scope.Covers("202506/28/15-19993/IMG_0001.JPG"));
+        Assert.False(scope.Covers("vault2/a.txt"));                               // 同前缀的兄弟目录不是后代
+        Assert.False(scope.Covers("202506/28/15-1999/a.txt"));
+        Assert.False(scope.Covers("202506/28"));                                  // 上级目录不在未知子树里
+        Assert.False(scope.Covers("a.txt"));
+        Assert.False(new UnreadableScope([]).Covers("a.txt"));                    // 没有读不出来的目录：一律不命中
+    }
+
+    // ---------- 增量复查（v1.7.5）：重试只探测读不出来的目录是否恢复，不再整树重扫 ----------
+
+    [Fact]
+    public void 复查_目录仍读不出来_原路径原侧别_原因更新为本次探测结果()
+    {
+        PutR("locked/v.txt", "x");
+        using var deny = AclDeny.List(R("locked"));
+
+        var still = SyncPass.ProbeUnreadable(_local, _remote,
+            [new ScanError("locked", OnLocalSide: false, Reason: "旧原因")], CancellationToken.None);
+
+        var only = Assert.Single(still);
+        Assert.Equal("locked", only.RelPath);
+        Assert.False(only.OnLocalSide);
+        Assert.NotEqual("旧原因", only.Reason);          // 原因是本次探测到的，不是上一轮的旧话
+        Assert.Contains("没有访问权限", only.Reason);
+    }
+
+    [Fact]
+    public void 复查_目录恢复可读或已被删除_返回空_交给全量通道处理()
+    {
+        PutR("back/v.txt", "x");                          // 已恢复可读
+        PutL("gone/a.txt", "x");
+        File.Delete(L("gone/a.txt"));
+        Directory.Delete(L("gone"));                      // 读不出来期间被用户删掉了
+
+        var still = SyncPass.ProbeUnreadable(_local, _remote,
+            [new ScanError("back", OnLocalSide: false, Reason: "旧"),
+             new ScanError("gone", OnLocalSide: true, Reason: "旧")], CancellationToken.None);
+
+        Assert.Empty(still);   // 两种情况都交给全量通道：恢复的补同步，删除的按语义传播
+    }
+
+    [Fact]
+    public void 复查_取消令牌生效()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        Assert.Throws<OperationCanceledException>(() =>
+            SyncPass.ProbeUnreadable(_local, _remote, [new ScanError("x", false, "r")], cts.Token));
     }
 }

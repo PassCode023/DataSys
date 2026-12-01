@@ -94,6 +94,84 @@ public class SyncResultFormTests : IDisposable
         });
     }
 
+    /// <summary>网格单元格只在空格与汉字之间折行：放不进列宽的路径长串必须被插入折行点（内容一字不少），
+    /// 每个折不动的片段都放得进列宽；短文本原样。宽度按实际渲染度量，不凭估算。</summary>
+    [Fact]
+    public void 网格文本_放不进列宽的长串按宽度插入折行点_短文本原样()
+    {
+        LayoutGateTests.StaRun(() =>
+        {
+            using var font = new Font("微软雅黑", 9F);
+            const int width = 330;
+            const string path = @"C:\Users\CodeCityBlack\AppData\Local\Temp\datasync-ui-scan-bf4fae747cd0466cbb3253ea6799358c\r\locked";
+            var shown = GridText.BreakLongRuns("原因：" + path, width, font);
+
+            Assert.StartsWith(@"原因：C:\ ", shown);                     // 优先在路径分隔符后面折
+            Assert.Equal("原因：" + path, shown.Replace(" ", ""));       // 内容一字不少
+            Assert.Contains("datasync-ui-scan-", shown);                 // 超长文件名被硬折，而不是被切掉
+            foreach (var run in GridText.UnbreakableRuns(shown))
+                Assert.True(TextRenderer.MeasureText(run, font, new Size(int.MaxValue, int.MaxValue),
+                        TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width <= width,
+                    $"「{run}」放不进 {width}px 的列宽");
+
+            Assert.Equal("短文本 原样", GridText.BreakLongRuns("短文本 原样", width, font));
+            Assert.Equal(path, GridText.BreakLongRuns(path, 100000, font));   // 列够宽：不动
+            Assert.Equal("", GridText.BreakLongRuns("", width, font));
+            Assert.Equal("", GridText.BreakLongRuns(null, width, font));
+        });
+    }
+
+    /// <summary>v1.7.5：扫描时读不出来的目录也要进失败明细——哪一端、哪个目录、为什么、怎么处理的
+    /// （旧实现一个目录读不出来就整轮作废，明细里只有一条「通道异常」，其余文件一个都同步不了）。</summary>
+    [Fact]
+    public void 结果明细_读不出来的目录进失败明细_截图留档()
+    {
+        LayoutGateTests.StaRun(() =>
+        {
+            Directory.CreateDirectory(Path.Combine(_l, "locked"));
+            Directory.CreateDirectory(Path.Combine(_r, "locked"));
+            File.WriteAllText(Path.Combine(_l, "locked", "x.txt"), "x");
+            TaskConfigStore.Save(_configPath,
+                [new SyncTaskConfig("t", SyncMode.ToRemote, _l, _r) { PollIntervalSec = 3600 }]);
+            using var orchestrator = new SyncOrchestrator(_configPath, _stateDir);
+            using var deny = AclDeny.List(Path.Combine(_r, "locked"));
+            orchestrator.StartAll();
+
+            using var owner = new Form { StartPosition = FormStartPosition.Manual, Location = new Point(-20000, -20000) };
+            owner.Show();
+            using var form = new SyncResultForm(orchestrator);
+            form.Show(owner);
+
+            Assert.True(WaitUntil(() => form.FailGrid.Rows.Count >= 1, "失败明细应出现读不出来的目录"));
+            var failText = string.Join("|", form.FailGrid.Rows[0].Cells.Cast<DataGridViewCell>()
+                .Select(c => c.FormattedValue?.ToString()));
+            Assert.Contains("远程", failText);   // 哪一端
+            Assert.Contains("locked", failText); // 哪个目录
+            Assert.Contains("没有访问权限", failText);
+            Assert.Contains("跳过", failText);   // 处理方式：已跳过，其余照常
+
+            // 原因里带完整路径——没有空格的长串，网格单元格不会在长串中间折行，会被列边缘切掉
+            // （v1.7.5 截图复核发现；布局门禁的截断扫描也量不出来）。显示文本必须被插入了折行点，
+            // 且每个「折不动」的片段都放得进列宽（按实际渲染宽度量，不凭估算）
+            var reason = orchestrator.Tasks[0].Status.Live!.ScanErrors![0].Reason;
+            var shown = form.FailGrid.Rows[0].Cells["reason"].FormattedValue!.ToString()!;
+            Assert.NotEqual(reason, shown);
+            Assert.True(shown.Replace(" ", "") == reason, "插入折行点不得改动内容本身");
+            var columnWidth = form.FailGrid.Columns["reason"].Width;
+            foreach (var run in GridText.UnbreakableRuns(shown))
+                Assert.True(TextRenderer.MeasureText(run, form.FailGrid.Font, new Size(int.MaxValue, int.MaxValue),
+                        TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width <= columnWidth,
+                    $"「{run}」仍放不进 {columnWidth}px 的原因列，会被切掉");
+
+            var truncated = LayoutOverlapScanner.ScanTruncations(form)
+                .Select(t => $"{t.Control}：「{t.Text}」需 {t.NeededPx}px / 有 {t.HavePx}px");
+            Assert.Empty(truncated);
+
+            if (TestBootstrap.ScreenshotPath("result-form-scan-error.png") is { } shot)
+                form.CaptureScreenshot(shot);
+        });
+    }
+
     [Fact]
     public void 界面自检_勾选恢复与上轮同步摘要展示()
     {

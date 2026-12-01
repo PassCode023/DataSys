@@ -285,6 +285,134 @@ public class MainFormRefreshTests
         }
     }
 
+    // ---------- v1.7.5：扫描错误（读不出来的目录）不阻塞同步 + 「重新扫描同步」 ----------
+
+    /// <summary>提示框是用户判断「出了什么事、哪些没同步、接下来怎么办」的唯一入口：
+    /// 第一行给总数与处置方式（已跳过、其余照常、会自动重试、可手动重来），逐条写明哪一端、哪个目录、什么原因。</summary>
+    [Fact]
+    public void 提示框文本_读不出来的目录在前_失败动作在后_都没有则为空()
+    {
+        var scan = new LiveProgress(SyncProgressPhase.Idle, 0, 0, null, [],
+            [], NextRetryHint: "失败动作将于 5 秒后自动重试（退避节奏 5秒→15秒→45秒→5分钟）",
+            ScanErrors:
+            [
+                new ScanError("vault", OnLocalSide: false, Reason: @"没有访问权限：Z:\vault"),
+                new ScanError("本地库", OnLocalSide: true, Reason: @"网络错误：C:\本地库"),
+            ]);
+
+        var lines = MainForm.FailureBoxText(scan).Split(Environment.NewLine);
+        Assert.StartsWith("以下 2 个目录读不出来，已跳过", lines[0]);   // 总数与处置方式在第一行
+        Assert.Contains("其余文件", lines[0]);
+        Assert.Contains("重新扫描同步", lines[0]);                     // 告诉用户可以手动重来
+        Assert.Contains(@"【远程】vault — 没有访问权限：Z:\vault", lines);
+        Assert.Contains(@"【本地】本地库 — 网络错误：C:\本地库", lines);  // 哪一端、哪个目录、什么原因
+        Assert.DoesNotContain("以下动作暂未完成", lines);              // 没有失败动作时不出现那一段
+
+        var both = MainForm.FailureBoxText(scan with
+        {
+            Failures = [new FailedAction(new ActionItem(ActionKind.CopyToRemote, "a.txt", null), "被占用")],
+        }).Split(Environment.NewLine);
+        Assert.True(Array.FindIndex(both, l => l.Contains("目录读不出来"))
+                    < Array.FindIndex(both, l => l.StartsWith("以下动作暂未完成")));   // 整段子树未处理的排在前面
+        Assert.Contains("a.txt — 被占用", both);
+
+        Assert.Equal("", MainForm.FailureBoxText(LiveProgress.Empty));                 // 没有问题 → 空块折叠
+        Assert.Equal("", MainForm.FailureBoxText(scan with { ScanErrors = [], NextRetryHint = "" }));
+    }
+
+    /// <summary>现场闭环（v1.7.4：一个目录读不出来 → 整轮作废、从头重扫，一个文件都同步不了）：
+    /// 读不出来的目录进提示框、按钮出现，其余文件照常落位；点按钮立即重跑；目录恢复后自动补齐、提示收起。</summary>
+    [Fact]
+    public void 读不出来的目录_其余文件照常同步_提示框与重新扫描按钮出现_点按钮立即重跑_解决后收起()
+    {
+        var stateDir = Path.Combine(Path.GetTempPath(), $"datasync-ui-scan-{Guid.NewGuid():N}");
+        var local = Path.Combine(stateDir, "l");
+        var remote = Path.Combine(stateDir, "r");
+        Directory.CreateDirectory(Path.Combine(local, "locked"));
+        Directory.CreateDirectory(Path.Combine(remote, "locked"));
+        try
+        {
+            LayoutGateTests.StaRun(() =>
+            {
+                ResetUiState();
+                File.WriteAllText(Path.Combine(local, "new.txt"), "new");
+                File.WriteAllText(Path.Combine(local, "locked", "x.txt"), "x");
+                var configs = new List<SyncTaskConfig>
+                {
+                    new("任务A", SyncMode.ToRemote, local, remote) { DebounceMs = 100, PollIntervalSec = 3600 },
+                };
+                var configPath = Path.Combine(stateDir, "tasks.json");
+                TaskConfigStore.Save(configPath, configs);
+                using var orch = new SyncOrchestrator(configPath, Path.Combine(stateDir, "db"));
+                using var main = new MainForm(orch);
+                ShowOffscreen(main);
+                // 先让远程目录读不出来，再启动任务：首轮通道面对的才是现场场景（目录已经在那儿、读不了）。
+                // 顺序反过来的话，改权限本身会触发一轮正常的文件变动同步，验证不到「首轮扫不到也照常同步」
+                var deny = AclDeny.List(Path.Combine(remote, "locked"));
+                SyncTaskRunner runner = null!;
+                try
+                {
+                    orch.StartAll();
+                    runner = orch.Find("任务A")!;
+                    main.RefreshRows(configs);
+                    main.TaskList.Items[0].Checked = true;
+
+                    // 远程有目录读不出来：首轮就照常把其余文件落位，读不出来的目录进提示框，按钮出现
+                    Assert.True(WaitUntil(() => File.Exists(Path.Combine(remote, "new.txt"))
+                                               && runner.Status.Live is { ScanErrors.Count: 1 }),
+                        "远程有目录读不出来，其余文件也应照常同步");
+                    Assert.Equal(1, runner.Status.LastSummary!.Copied);   // 是首轮通道同步的，不是后面哪一轮补的
+                    main.RefreshRows(configs);
+                    main.UpdateDetails();
+
+                    Assert.True(main.DetailFailuresVisible);
+                    Assert.Contains("1 个目录读不出来", main.DetailFailuresText);
+                    Assert.Contains("【远程】locked", main.DetailFailuresText);
+                    Assert.True(main.RescanButtonVisible, "有问题时应给出「重新扫描同步」按钮");
+                    Assert.Equal("等待文件变化（1 项待重试）", main.TaskList.Items[0].SubItems[4].Text);
+                    Assert.Equal(MainForm.RetryOrange, main.TaskList.Items[0].ForeColor);
+
+                    // 按钮可见的状态下截图留档（交付前人工目检），常规与最小窗口尺寸各一张；布局门禁的两个扫描照样要过
+                    var normalSize = main.Size;
+                    foreach (var (size, suffix) in new[] { (normalSize, ""), (main.MinimumSize, "-min") })
+                    {
+                        main.Size = size;
+                        Application.DoEvents();
+                        main.UpdateDetails();
+                        if (TestBootstrap.ScreenshotPath($"main-scan-error-rescan{suffix}.png") is { } shot)
+                            main.CaptureScreenshot(shot);
+                        Assert.Empty(LayoutOverlapScanner.Scan(main));
+                        Assert.Empty(LayoutOverlapScanner.ScanTruncations(main));
+                    }
+                }
+                finally
+                {
+                    deny.Dispose();   // 目录恢复可读
+                }
+
+                // 目录恢复后点「重新扫描同步」：立即重跑一轮，落下的文件马上补齐（不等自动重试——退避节奏可能已经
+                // 走到几十秒甚至几分钟；自动重试补齐另有运行时层测试覆盖），提示框与按钮随之收起
+                var startedBefore = runner.Status.Live!.PassStartedUtc;
+                main.UpdateDetails();
+                Assert.True(main.RescanButtonVisible, "还没重扫之前问题清单与按钮应该还在");
+                main.ClickRescan();
+                Assert.True(WaitUntil(() => runner.Status.Live?.PassStartedUtc != startedBefore, timeoutMs: 1500),
+                    "点按钮应立即重跑一轮同步");
+                Assert.True(WaitUntil(() => File.Exists(Path.Combine(remote, "locked", "x.txt"))
+                                           && runner.Status.Live is { ScanErrors.Count: 0 }, timeoutMs: 15000),
+                    "目录恢复后点按钮应立即补齐落下的文件");
+
+                main.UpdateDetails();
+                Assert.False(main.RescanButtonVisible, "问题解决后按钮应收起");
+                Assert.False(main.DetailFailuresVisible);
+            });
+        }
+        finally
+        {
+            try { Directory.Delete(stateDir, true); } catch { }
+        }
+    }
+
     // ---------- v1.5.0 P0-4：按钮跟随点选行、勾选仅驱动详情面板 ----------
 
     [Fact]

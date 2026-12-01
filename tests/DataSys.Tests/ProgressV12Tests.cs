@@ -137,8 +137,10 @@ public class ProgressV12Tests : IDisposable
                     Thread.Sleep(100);   // 保持通道存活：回声事件必须在本轮结束前到达并武装防抖定时器
                 }
                 firstDone.Set();
+                // 与真实执行一致：受影响记录带上写入时的实际元数据（收尾时据此核实回声）
+                var fi = new FileInfo(R("echo.txt"));
                 return new SyncPassResult(1, 0, 0, 0, [], ["复制 本地→远程 echo.txt"],
-                    AffectedFiles: [R("echo.txt")]);   // 与真实执行一致：受影响路径在收尾时发布
+                    AffectedFiles: [new AffectedWrite(fi.FullName, ExpectsExist: true, IsDir: false, fi.Length, fi.LastWriteTimeUtc)]);
             });
 
         runner.Start();

@@ -7,7 +7,29 @@ namespace DataSys.Core.Exec;
 /// <summary>单条动作执行失败信息。</summary>
 public sealed record FailedAction(ActionItem Action, string Reason);
 
-/// <summary>一次同步通道的执行结果。AffectedFiles=本轮成功写入/删除的对端绝对路径（供回声抑制）；ScannedEntries=本轮两端扫描到的条目总数（-1=未知）。</summary>
+/// <summary>
+/// 一条「引擎亲手写入/删除」的记录（回声抑制用）：除路径外还带期望的落盘元数据。
+/// 监听事件按路径命中回声清单后，再用它核实磁盘现状——元数据仍吻合才是自身写入的回声，
+/// 对不上（用户随后修改/删除/新建）必须按真实改动触发通道，绝不能按路径一刀切吞掉
+/// （旧实现只记路径：用户改/删刚同步的文件会被无限吞掉，v1.7.3 及以前靠「回声空轮清空索引」意外自愈）。
+/// Size &lt; 0 = 元数据未知（只能按路径判定）。
+/// </summary>
+public sealed record AffectedWrite(string Path, bool ExpectsExist, bool IsDir, long Size, DateTime MtimeUtc)
+{
+    /// <summary>引擎写入的文件（复制/改名落位）。</summary>
+    public static AffectedWrite Written(string path, long size, DateTime mtimeUtc) => new(path, true, false, size, mtimeUtc);
+
+    /// <summary>引擎创建的目录。</summary>
+    public static AffectedWrite Dir(string path) => new(path, true, true, 0, DateTime.MinValue);
+
+    /// <summary>引擎删除的路径（tmp 改名离开 / 目标文件删除）：应当已不存在。</summary>
+    public static AffectedWrite Gone(string path) => new(path, false, false, 0, DateTime.MinValue);
+
+    /// <summary>只记路径、不核元数据（旧语义回退）。</summary>
+    public static AffectedWrite PathOnly(string path) => new(path, true, false, -1, DateTime.MinValue);
+}
+
+/// <summary>一次同步通道的执行结果。AffectedFiles=本轮引擎亲手写入/删除的对端记录（供回声抑制核实）；ScannedEntries=本轮两端扫描到的条目总数（-1=未知）。</summary>
 public sealed record SyncPassResult(
     int Copied,
     int Deleted,
@@ -15,12 +37,16 @@ public sealed record SyncPassResult(
     int Renamed,
     IReadOnlyList<FailedAction> Failures,
     IReadOnlyList<string> LogEntries,
-    IReadOnlyList<string>? AffectedFiles = null,
+    IReadOnlyList<AffectedWrite>? AffectedFiles = null,
     int ScannedEntries = -1,
     IReadOnlyList<ConflictResult> ConflictDetails = null!,
     IReadOnlyList<SyncActionRecord> Actions = null!,
     long UpBytes = 0,
-    long DownBytes = 0);
+    long DownBytes = 0)
+{
+    /// <summary>扫描时读不出来的目录：其下路径本轮未处理（不拷不删、基线不动），其余照常同步。</summary>
+    public IReadOnlyList<ScanError> ScanErrors { get; init; } = [];
+}
 
 /// <summary>一条文件级同步动作记录（供 UI「最近同步文件」表展示）。</summary>
 public sealed record SyncActionRecord(
@@ -90,7 +116,7 @@ public static class SyncExecutor
         var records = new List<SyncActionRecord>();
         var failures = new List<FailedAction>();
         var log = new List<string>();
-        var affected = new List<string>();   // 本轮成功写入/删除的对端路径（回声抑制用）
+        var affected = new List<AffectedWrite>();   // 本轮引擎亲手写入/删除的对端记录（回声抑制 + 元数据核实用）
         var progress = options.Progress;
         BandwidthPacer? pacer = options.SpeedLimitBytesPerSecond is > 0
             ? new BandwidthPacer(options.SpeedLimitBytesPerSecond.Value)
@@ -101,6 +127,10 @@ public static class SyncExecutor
         var done = 0;
         long bytesDone = 0;
         var startedUtc = DateTime.UtcNow;
+        // 本轮复制已写入的对端路径（含并行段）：类型冲突的「删除 + 复制」配对里，
+        // 删除段晚于复制段执行——再删一次会把刚同步过去的文件当成「旧目录」删掉，
+        // 同步内容当轮在对端消失、下一轮对账才补回（v1.7.4 前的实际行为）
+        var writtenThisPass = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         int ReadDone() => Interlocked.CompareExchange(ref done, 0, 0);
 
@@ -126,7 +156,7 @@ public static class SyncExecutor
 
         // 小文件复制分流：≤4MB 的纯复制动作进并行桶，其余（目录/冲突/改名/补记/大文件）走串行段
         var degree = ParallelCopyDegreeOverride ?? DefaultParallelCopyDegree;
-        var parallelSlots = new (string? Log, SyncActionRecord? Record, string? Affected, long Bytes, bool Up)[nonDeletes.Count];
+        var parallelSlots = new (string? Log, SyncActionRecord? Record, AffectedWrite? Affected, AffectedWrite? AffectedTmp, long Bytes, bool Up)[nonDeletes.Count];
         var parallelIndexes = new List<int>();
         var sequentialIndexes = new List<int>();
         var parallelEnabled = degree > 1;
@@ -153,7 +183,7 @@ public static class SyncExecutor
                 try
                 {
                     ExecuteNonDelete(action, i, parallelSlots, localRoot, remoteRoot, baseline, log, records,
-                        failures, affected, conflictResults, options, pacer,
+                        failures, affected, conflictResults, options, pacer, writtenThisPass,
                         ref copied, ref deleted, ref renamed, ref bytesDone, ref upBytes, ref downBytes);
                     done++;   // 成功才算完成（失败在异常路径记录，不计入）
                     Report(logLine: log[^1]);
@@ -186,7 +216,7 @@ public static class SyncExecutor
                             {
                                 BeforeParallelCopyDelay?.Invoke();   // 测试接缝（模拟逐文件网络往返）
                                 ExecuteNonDelete(action, i, parallelSlots, localRoot, remoteRoot, baseline, log,
-                                    records, failures, affected, conflictResults, options, pacer,
+                                    records, failures, affected, conflictResults, options, pacer, writtenThisPass,
                                     ref copied, ref deleted, ref renamed, ref bytesDone, ref upBytes, ref downBytes,
                                     parallel: true);
                                 // 完成即递增 done 并上报：取消（CancelAtDone 类）可在并行段中途生效，
@@ -205,7 +235,7 @@ public static class SyncExecutor
                                 {
                                     failures.Add(failed);
                                 }
-                                parallelSlots[i] = (FailureLine(action, ex), FailureRecord(action, ex), null, 0, false);
+                                parallelSlots[i] = (FailureLine(action, ex), FailureRecord(action, ex), null, null, 0, false);
                                 Report(logLine: FailureLine(action, ex), failure: failed);
                             }
                         });
@@ -230,6 +260,9 @@ public static class SyncExecutor
                         bytesDone += slot.Bytes;
                         if (slot.Up) upBytes += slot.Bytes; else downBytes += slot.Bytes;
                         affected.Add(slot.Affected!);
+                        writtenThisPass.Add(slot.Affected!.Path);
+                        if (slot.AffectedTmp is not null)
+                            affected.Add(slot.AffectedTmp);   // tmp 事件必须同样纳入回声抑制
                     }
                 }
             }
@@ -240,6 +273,17 @@ public static class SyncExecutor
                          .ThenByDescending(a => a.RelPath.Count(c => c == '/')))
             {
                 options.Cancel.ThrowIfCancellationRequested();
+                // 类型冲突的「删除 + 复制」配对：复制段已把同名目录顶替成本轮写入的文件，
+                // 这里的删除是冗余的——真删会把刚同步的内容删掉、下一轮对账才补回（v1.7.4）
+                var targetPath = action.Kind == ActionKind.DeleteLocal
+                    ? FullPath(localRoot, action.RelPath)
+                    : FullPath(remoteRoot, action.RelPath);
+                if (File.Exists(targetPath) && writtenThisPass.Contains(targetPath))
+                {
+                    log.Add($"跳过删除 {SideName(action.Kind)} {action.RelPath}（目标已由本轮复制顶替）");
+                    Report(logLine: log[^1]);
+                    continue;
+                }
                 Report(current: $"[{SideName(action.Kind)}] {action.RelPath}");
                 try
                 {
@@ -249,8 +293,8 @@ public static class SyncExecutor
                     deleted++;
                     records.Add(new SyncActionRecord(DateTime.UtcNow, "删除", SideName(action.Kind), action.RelPath, 0, true, null,
                         Summary: SideName(action.Kind) == "本地→远程" ? "删除了远程的文件" : "删除了本地的文件"));
-                    affected.Add(FullPath(
-                        action.Kind == ActionKind.DeleteLocal ? localRoot : remoteRoot, action.RelPath));
+                    affected.Add(AffectedWrite.Gone(FullPath(
+                        action.Kind == ActionKind.DeleteLocal ? localRoot : remoteRoot, action.RelPath)));
                 }
                 catch (OperationCanceledException)
                 {
@@ -294,11 +338,11 @@ public static class SyncExecutor
     // ---------- 非 delete 动作的执行（串行段与并行段共用；并行段只会传入纯文件复制） ----------
 
     private static void ExecuteNonDelete(ActionItem action, int slotIndex,
-        (string? Log, SyncActionRecord? Record, string? Affected, long Bytes, bool Up)[] parallelSlots,
+        (string? Log, SyncActionRecord? Record, AffectedWrite? Affected, AffectedWrite? AffectedTmp, long Bytes, bool Up)[] parallelSlots,
         string localRoot, string remoteRoot, BaselineRecorder baseline,
-        List<string> log, List<SyncActionRecord> records, List<FailedAction> failures, List<string> affected,
+        List<string> log, List<SyncActionRecord> records, List<FailedAction> failures, List<AffectedWrite> affected,
         List<ConflictResult> conflictResults,
-        SyncPassOptions options, BandwidthPacer? pacer,
+        SyncPassOptions options, BandwidthPacer? pacer, HashSet<string> writtenThisPass,
         ref int copied, ref int deleted, ref int renamed, ref long bytesDone, ref long upBytes, ref long downBytes,
         bool parallel = false)
     {
@@ -310,18 +354,27 @@ public static class SyncExecutor
                 var len = 0L;
                 var record = (SyncActionRecord?)null;
                 var affectedPath = FullPath(remoteRoot, action.RelPath);
+                AffectedWrite affectedWrite;
+                AffectedWrite? affectedTmp = null;
                 if (!action.Source!.IsDir)
                 {
                     len = new FileInfo(FullPath(localRoot, action.RelPath)).Length;
                     record = new SyncActionRecord(DateTime.UtcNow, "复制", "本地→远程", action.RelPath, len, true, null, Summary: "复制到远程");
+                    affectedWrite = AffectedWrite.Written(affectedPath, len, action.Source.MtimeUtc);
+                    affectedTmp = AffectedWrite.Gone(affectedPath + TmpSuffix);   // tmp 已改名离开：回声核实按「应当不存在」处理
                     if (!parallel)
                     {
                         copied++;   // 目录创建不计入复制数（并行段的计数在合并时统一累加，避免双重记账）
                         bytesDone += len;
                         upBytes += len;
+                        writtenThisPass.Add(affectedPath);   // 并行段由合并段单线程登记（HashSet 非线程安全）
                     }
                 }
-                Commit(slotIndex, parallelSlots, line, record, affectedPath, len, true, log, records, affected, parallel);
+                else
+                {
+                    affectedWrite = AffectedWrite.Dir(affectedPath);
+                }
+                Commit(slotIndex, parallelSlots, line, record, affectedWrite, affectedTmp, len, true, log, records, affected, parallel);
                 break;
             }
             case ActionKind.CopyToLocal:
@@ -330,18 +383,27 @@ public static class SyncExecutor
                 var len = 0L;
                 SyncActionRecord? record = null;
                 var affectedPath = FullPath(localRoot, action.RelPath);
+                AffectedWrite affectedWrite;
+                AffectedWrite? affectedTmp = null;
                 if (!action.Source!.IsDir)
                 {
                     len = new FileInfo(FullPath(remoteRoot, action.RelPath)).Length;
                     record = new SyncActionRecord(DateTime.UtcNow, "复制", "远程→本地", action.RelPath, len, true, null, Summary: "复制到本地");
+                    affectedWrite = AffectedWrite.Written(affectedPath, len, action.Source.MtimeUtc);
+                    affectedTmp = AffectedWrite.Gone(affectedPath + TmpSuffix);
                     if (!parallel)
                     {
                         copied++;
                         bytesDone += len;
                         downBytes += len;
+                        writtenThisPass.Add(affectedPath);   // 并行段由合并段单线程登记（HashSet 非线程安全）
                     }
                 }
-                Commit(slotIndex, parallelSlots, line, record, affectedPath, len, false, log, records, affected, parallel);
+                else
+                {
+                    affectedWrite = AffectedWrite.Dir(affectedPath);
+                }
+                Commit(slotIndex, parallelSlots, line, record, affectedWrite, affectedTmp, len, false, log, records, affected, parallel);
                 break;
             }
             case ActionKind.ConflictLocalWins:
@@ -350,8 +412,7 @@ public static class SyncExecutor
                 var c = ResolveConflict(localRoot, remoteRoot, "本地", "远程", action, baseline, log, options, pacer);
                 conflictResults.Add(c);
                 records.Add(new SyncActionRecord(DateTime.UtcNow, "冲突", "本地→远程", c.RelPath, 0, true, c.ConflictCopy, Summary: "解决冲突：采用了本地的版本"));
-                if (c.ConflictCopy is not null)
-                    affected.Add(FullPath(remoteRoot, c.ConflictCopy));   // 副本创建事件同样纳入回声抑制
+                AddConflictAffected(action, c, remoteRoot, "远程", affected);
                 break;
             }
             case ActionKind.ConflictRemoteWins:
@@ -359,21 +420,20 @@ public static class SyncExecutor
                 var c = ResolveConflict(remoteRoot, localRoot, "远程", "本地", action, baseline, log, options, pacer);
                 conflictResults.Add(c);
                 records.Add(new SyncActionRecord(DateTime.UtcNow, "冲突", "远程→本地", c.RelPath, 0, true, c.ConflictCopy, Summary: "解决冲突：采用了远程的版本"));
-                if (c.ConflictCopy is not null)
-                    affected.Add(FullPath(localRoot, c.ConflictCopy));
+                AddConflictAffected(action, c, localRoot, "本地", affected);
                 break;
             }
             case ActionKind.RenameRemote:
                 Rename(remoteRoot, action, baseline, log);
                 renamed++;
                 records.Add(new SyncActionRecord(DateTime.UtcNow, "重命名", "本地→远程", $"{action.RelPath} → {action.ToPath}", 0, true, null, Summary: "重命名远程的文件"));
-                affected.Add(FullPath(remoteRoot, action.ToPath!));
+                affected.Add(AffectedWrite.Written(FullPath(remoteRoot, action.ToPath!), action.Source!.Size, action.Source.MtimeUtc));
                 break;
             case ActionKind.RenameLocal:
                 Rename(localRoot, action, baseline, log);
                 renamed++;
                 records.Add(new SyncActionRecord(DateTime.UtcNow, "重命名", "远程→本地", $"{action.RelPath} → {action.ToPath}", 0, true, null, Summary: "重命名本地的文件"));
-                affected.Add(FullPath(localRoot, action.ToPath!));
+                affected.Add(AffectedWrite.Written(FullPath(localRoot, action.ToPath!), action.Source!.Size, action.Source.MtimeUtc));
                 break;
             case ActionKind.MarkSynced:
                 baseline.Upsert(action.Source!);   // 仅补记基线，无文件操作
@@ -382,22 +442,52 @@ public static class SyncExecutor
         }
     }
 
-    /// <summary>成功动作的日志/记录/受影响路径落地：串行段直接进列表，并行段写结果槽（段后按原序合并）。</summary>
+    /// <summary>冲突动作的回声记录：落位文件（胜方元数据）+ 被替换旧版的副本文件。
+    /// 此前落位路径不在清单里，每个冲突之后必跟一轮空扫描（v1.7.4 补上）。</summary>
+    private static void AddConflictAffected(ActionItem action, ConflictResult c,
+        string loserRoot, string loserSideName, List<AffectedWrite> affected)
+    {
+        affected.Add(AffectedWrite.Written(FullPath(loserRoot, c.RelPath), action.Source!.Size, action.Source.MtimeUtc));
+        if (c.ConflictCopy is not null)
+            affected.Add(AffectedFromFile(FullPath(loserRoot, c.ConflictCopy)));   // 副本是移动落位的：按实际磁盘元数据记
+    }
+
+    /// <summary>按磁盘现状给已存在的文件造一条回声记录；读不到就退回「只记路径」的旧语义。</summary>
+    private static AffectedWrite AffectedFromFile(string path)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            if (fi.Exists)
+                return AffectedWrite.Written(path, fi.Length, fi.LastWriteTimeUtc);
+        }
+        catch
+        {
+            // 元数据读不到：退回只记路径
+        }
+        return AffectedWrite.PathOnly(path);
+    }
+
+    /// <summary>成功动作的日志/记录/受影响记录落地：串行段直接进列表，并行段写结果槽（段后按原序合并）。
+    /// tmp 与最终路径一样进受影响清单（tmp 按「应当已不存在」记录）——引擎自己创建的临时文件触发的
+    /// 监听事件必须被回声抑制，否则每个复制轮之后必跟一轮空扫描（v1.7.4）。</summary>
     private static void Commit(int slotIndex,
-        (string? Log, SyncActionRecord? Record, string? Affected, long Bytes, bool Up)[] parallelSlots,
-        string line, SyncActionRecord? record, string affectedPath, long bytes, bool up,
-        List<string> log, List<SyncActionRecord> records, List<string> affected, bool parallel)
+        (string? Log, SyncActionRecord? Record, AffectedWrite? Affected, AffectedWrite? AffectedTmp, long Bytes, bool Up)[] parallelSlots,
+        string line, SyncActionRecord? record, AffectedWrite affectedWrite, AffectedWrite? affectedTmp, long bytes, bool up,
+        List<string> log, List<SyncActionRecord> records, List<AffectedWrite> affected, bool parallel)
     {
         if (!parallel)
         {
             log.Add(line);
             if (record is not null)
                 records.Add(record);
-            affected.Add(affectedPath);
+            affected.Add(affectedWrite);
+            if (affectedTmp is not null)
+                affected.Add(affectedTmp);
         }
         else
         {
-            parallelSlots[slotIndex] = (line, record, affectedPath, bytes, up);
+            parallelSlots[slotIndex] = (line, record, affectedWrite, affectedTmp, bytes, up);
         }
     }
 
@@ -415,6 +505,8 @@ public static class SyncExecutor
     private const int BadNetPath = unchecked((int)0x80070035);
     private const int NetNameDeleted = unchecked((int)0x80070040);
     private const int FileCorrupt = unchecked((int)0x80070570);
+    /// <summary>ERROR_UNEXP_NET_ERR：映射盘上单个目录偶发读失败（现场 v1.7.4：Z 盘一个目录报此错）。</summary>
+    private const int UnexpectedNetworkError = unchecked((int)0x8007003B);
 
     /// <summary>
     /// 失败原因的面向用户文本（结果明细「失败原因」列、详情面板、日志行共用）：系统常见错误翻译成直白中文；
@@ -438,6 +530,7 @@ public static class SyncExecutor
             NotReady => "设备未就绪（移动盘或网络盘没有连接）",
             BadNetPath => "网络路径不可用（网络盘或共享文件夹无法访问）",
             NetNameDeleted => "网络连接已中断（网络盘连接被断开）",
+            UnexpectedNetworkError => "出现了意外的网络错误（网络盘或共享文件夹的连接不稳定）",
             FileCorrupt => "文件或目录已损坏，无法读取",
             _ => null,
         };
@@ -541,7 +634,10 @@ public static class SyncExecutor
         }
 
         if (Directory.Exists(dst))
-            Directory.Delete(dst, recursive: true);          // 目标处是同名目录 → 让位（类型冲突场景）
+        {
+            ArchiveTree(dstRoot, rel, options);               // 顶替前整树存档：整树删除不得绕过历史库（v1.7.4）
+            Directory.Delete(dst, recursive: true);           // 目标处是同名目录 → 让位（类型冲突场景）
+        }
         if (File.Exists(dst))
             options.History?.Archive(dstRoot, rel);          // 覆盖前存旧版
         Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
@@ -554,12 +650,14 @@ public static class SyncExecutor
             using (var inStream = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.Read))
             using (var outStream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
             {
-                // 边拷边算源端 SHA-256（不产生额外读取）
+                // 边拷边算源端 SHA-256（不产生额外读取）；逐块检查取消令牌：
+                // 大文件传输中途也要能响应停止/编辑任务（v1.7.4 前整个循环没有检查点）
                 using var sha = System.Security.Cryptography.SHA256.Create();
                 var buffer = new byte[1024 * 1024];
                 int read;
                 while ((read = inStream.Read(buffer, 0, buffer.Length)) > 0)
                 {
+                    options.Cancel.ThrowIfCancellationRequested();
                     sha.TransformBlock(buffer, 0, read, buffer, 0);
                     outStream.Write(buffer, 0, read);
                     pacer?.WaitPermitted(read);   // 限速：按配额休眠补齐
@@ -571,7 +669,8 @@ public static class SyncExecutor
             // 复制后校验：回读目标临时文件比对哈希，防传输/网盘写损坏
             if (options.VerifyAfterCopy)
             {
-                var writtenHash = FileHasher.HashFile(tmp);
+                options.Cancel.ThrowIfCancellationRequested();
+                var writtenHash = FileHasher.HashFile(tmp, options.Cancel);
                 if (writtenHash != sourceHash)
                     throw new IOException($"复制校验失败：目标哈希 {writtenHash ?? "<读取失败>"} ≠ 源哈希 {sourceHash}");
             }
@@ -615,6 +714,7 @@ public static class SyncExecutor
         }
         else if (Directory.Exists(loserPath))
         {
+            ArchiveTree(loserRoot, rel, options);             // 防御路径同样先存档再删（v1.7.4）
             Directory.Delete(loserPath, recursive: true);     // 理论上不会出现（比对器已按类型分流），防御处理
         }
 
@@ -645,6 +745,30 @@ public static class SyncExecutor
                 : $"{name}.conflict-{stamp}-{i}{ext}");
             if (!File.Exists(candidate))
                 return candidate;
+        }
+    }
+
+    /// <summary>把 sideRoot 下 relDir 目录树里的现存文件逐个存入历史库（整树顶替/删除前的兜底，
+    /// v1.7.4：此前 Directory.Delete(recursive) 整树删除完全不进历史库，目录内容直接丢失）。
+    /// 尽力而为：单个文件存档失败不阻塞主流程（HistoryStore.Archive 内部已吞异常记日志）。</summary>
+    private static void ArchiveTree(string sideRoot, string relDir, SyncPassOptions options)
+    {
+        if (options.History is null)
+            return;
+        var root = FullPath(sideRoot, relDir);
+        List<string> files;
+        try
+        {
+            files = [.. Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)];
+        }
+        catch
+        {
+            return;   // 枚举失败（目录正被删/占用）：让位删除照常进行，历史库尽力而为
+        }
+        foreach (var file in files)
+        {
+            var rel = Path.GetRelativePath(sideRoot, file).Replace('\\', '/');
+            try { options.History.Archive(sideRoot, rel); } catch { /* 单文件失败不影响让位 */ }
         }
     }
 

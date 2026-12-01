@@ -11,7 +11,7 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationIcon>Resources\app-icon.ico</ApplicationIcon>
-    <Version>1.7.3</Version>
+    <Version>1.7.5</Version>
   </PropertyGroup>
 
   <ItemGroup>

@@ -43,7 +43,7 @@ public sealed class SyncResultForm : Form
         });
         InitGrid(_failGrid, new[]
         {
-            ("task", "任务", 100), ("file", "失败文件", 200), ("reason", "失败原因", 260), ("handling", "处理方式", 200),
+            ("task", "任务", 100), ("file", "失败文件/目录", 200), ("reason", "失败原因", 260), ("handling", "处理方式", 200),
         });
 
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3 };
@@ -56,8 +56,19 @@ public sealed class SyncResultForm : Form
         layout.Controls.Add(_failGrid, 0, 2);
         Controls.Add(layout);
 
+        // 路径这类没有空格的长串不会在单元格中间折行、会被列边缘切掉：显示时按列宽插入折行点（见 GridText）
+        foreach (var grid in new[] { _fileGrid, _failGrid })
+            grid.CellFormatting += OnGridCellFormatting;
+
         _refreshTimer.Tick += (_, _) => RefreshAll();
         RefreshAll();
+    }
+
+    private void OnGridCellFormatting(object? sender, DataGridViewCellFormattingEventArgs e)
+    {
+        if (sender is not DataGridView grid || e.Value is not string text || e.DesiredType != typeof(string))
+            return;
+        e.Value = GridText.BreakLongRuns(text, grid.Columns[e.ColumnIndex].Width, grid.Font);
     }
 
     /// <summary>隐藏（托盘/关闭按钮）期间停表：不可见的窗口每秒重绑三张网格纯属浪费；
@@ -120,6 +131,17 @@ public sealed class SyncResultForm : Form
                     (totals?.Failed ?? 0).ToString(),
                 ]);
                 var hint = status.Live?.NextRetryHint;
+                // 读不出来的目录（v1.7.5）：整段子树本轮没同步，与失败动作一样要重试，一样进这张表
+                foreach (var e in status.Live?.ScanErrors ?? [])
+                {
+                    failRows.Add(
+                        [
+                            runner.Name,
+                            $"{(e.OnLocalSide ? "本地" : "远程")}：{e.RelPath}",
+                            e.Reason,
+                            "目录读不出来，已跳过（其下文件本轮未同步，其余照常）" + hint,
+                        ]);
+                }
                 foreach (var f in status.Live?.Failures ?? [])
                 {
                     failRows.Add(

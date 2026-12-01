@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.RegularExpressions;
 using DataSys.Core.Exec;
 using DataSys.Core.Model;
@@ -151,6 +152,108 @@ public partial class SyncExecutorTests : IDisposable
         Assert.Single(result.Failures, f => f.Action.RelPath == "locked.txt");
         Assert.False(_store.LoadBaseline().ContainsKey("locked.txt"));
         Assert.Empty(Directory.GetFiles(_remoteRoot, "*datasync-tmp*", SearchOption.AllDirectories));
+    }
+
+    /// <summary>v1.7.4：引擎复制走「临时文件 + 改名」，tmp 触发的监听事件必须纳入回声抑制清单，
+    /// 否则每轮有复制的同步后必跟一轮空扫描（v1.7.0 的修复只覆盖直接写入路径）。</summary>
+    [Fact]
+    public void 复制动作_受影响清单同时含最终路径与临时文件路径()
+    {
+        File.WriteAllText(LocalPath("a.txt"), "data");
+
+        var result = Execute(new ActionItem(ActionKind.CopyToRemote, "a.txt", Entry("a.txt", 4)));
+
+        Assert.Contains(result.AffectedFiles!, w => w.Path == Path.Combine(_remoteRoot, "a.txt"));
+        Assert.Contains(result.AffectedFiles!, w => w.Path == Path.Combine(_remoteRoot, "a.txt") + SyncExecutor.TmpSuffix);
+    }
+
+    /// <summary>v1.7.4：复制顶替同名目录时，整棵旧目录树的文件必须逐个存入历史库——
+    /// 旧实现 Directory.Delete(recursive) 整树删除绕过历史库，目录里的内容全部丢失。</summary>
+    [Fact]
+    public void 复制顶替同名目录_目录树文件逐个存档历史()
+    {
+        var histDir = TempDir("history");
+        var history = new DataSys.Core.History.HistoryStore(histDir, "t", 10, TimeSpan.FromDays(90));
+        File.WriteAllText(LocalPath("x"), "file");
+        Directory.CreateDirectory(RemotePath("x/sub"));
+        File.WriteAllText(RemotePath("x/sub/inner.txt"), "inner");
+        File.WriteAllText(RemotePath("x/top.txt"), "top");
+
+        var result = SyncExecutor.Execute(
+            [new ActionItem(ActionKind.CopyToRemote, "x", Entry("x", 4))],
+            _localRoot, _remoteRoot, _store,
+            new DataSys.Core.SyncPassOptions { History = history });
+
+        Assert.Equal(1, result.Copied);
+        Assert.Equal("file", File.ReadAllText(RemotePath("x")));   // x 现在是文件
+        var archived = Directory.GetFiles(histDir, "*", SearchOption.AllDirectories);
+        Assert.Contains(archived, f => Path.GetFileName(f).StartsWith("inner.") && Path.GetFileName(f).EndsWith(".txt"));
+        Assert.Contains(archived, f => Path.GetFileName(f).StartsWith("top.") && Path.GetFileName(f).EndsWith(".txt"));
+    }
+
+    /// <summary>v1.7.4：类型冲突的配对删除不得误删本轮刚复制过去的文件——
+    /// 旧执行顺序（复制段在前、删除段在后）会把刚写入的文件当成「待删除的旧目录」删掉，
+    /// 同步内容当轮在对端消失、下一轮对账才补回。</summary>
+    [Fact]
+    public void 类型冲突_复制顶替后同轮跳过冗余删除()
+    {
+        File.WriteAllText(LocalPath("x"), "file");
+        Directory.CreateDirectory(RemotePath("x/sub"));
+        File.WriteAllText(RemotePath("x/sub/inner.txt"), "inner");
+
+        // 比对器对类型冲突产出「删除 + 复制」配对（目录让位），这里按同一顺序交给执行器
+        var result = Execute(
+            new ActionItem(ActionKind.DeleteRemote, "x"),
+            new ActionItem(ActionKind.CopyToRemote, "x", Entry("x", 4)));
+
+        Assert.Equal(1, result.Copied);
+        Assert.Equal(0, result.Deleted);   // 冗余删除被跳过
+        Assert.Equal("file", File.ReadAllText(RemotePath("x")));   // 刚同步的文件仍在
+        Assert.True(_store.LoadBaseline().ContainsKey("x"));
+    }
+
+    /// <summary>v1.7.4：单个大文件的复制中途必须可取消（旧实现整个 Copy 循环没有检查点，
+    /// 停止/编辑任务要等大文件传完才能返回，Stop 的 Join 10 秒超时后旧通道在后台继续跑）。</summary>
+    [Fact]
+    public async Task 大文件复制中途取消_秒级返回_不留临时文件()
+    {
+        var src = LocalPath("big.bin");
+        var bytes = new byte[32 * 1024 * 1024];
+        new Random(9).NextBytes(bytes);
+        File.WriteAllBytes(src, bytes);
+
+        using var cts = new CancellationTokenSource();
+        var tmp = RemotePath("big.bin") + SyncExecutor.TmpSuffix;
+        var caught = (Exception?)null;
+        var sw = Stopwatch.StartNew();
+        var task = Task.Run(() =>
+        {
+            try
+            {
+                SyncExecutor.Execute(
+                    [new ActionItem(ActionKind.CopyToRemote, "big.bin", Entry("big.bin", bytes.Length))],
+                    _localRoot, _remoteRoot, _store,
+                    new DataSys.Core.SyncPassOptions
+                    {
+                        VerifyAfterCopy = false,
+                        SpeedLimitBytesPerSecond = 4L << 20,   // 4MB/s：32MB ≈ 8 秒，保证取消落在复制中途
+                        Cancel = cts.Token,
+                    });
+            }
+            catch (Exception ex) { caught = ex; }
+        });
+
+        var deadline = Stopwatch.StartNew();
+        while (!File.Exists(tmp) && deadline.ElapsedMilliseconds < 8000)
+            await Task.Delay(20);
+        Assert.True(File.Exists(tmp), "复制应已开始（tmp 已落盘）");
+        cts.Cancel();
+        task.Wait(15000);
+        sw.Stop();
+
+        Assert.IsType<OperationCanceledException>(caught);
+        Assert.True(sw.Elapsed.TotalSeconds < 8, $"取消后应秒级返回，实际 {sw.Elapsed.TotalSeconds:F1}s（含 8 秒限速全程则说明检查点未生效）");
+        Assert.False(File.Exists(tmp), "取消后不得留下临时文件");
     }
 
     [Fact]
@@ -404,6 +507,8 @@ public partial class SyncExecutorTests : IDisposable
         // 网络盘 / 移动盘常见错误
         { new IOException("The network path was not found.", unchecked((int)0x80070035)), "网络路径不可用（网络盘或共享文件夹无法访问）" },
         { new IOException("The specified network name is no longer available.", unchecked((int)0x80070040)), "网络连接已中断（网络盘连接被断开）" },
+        // 现场（v1.7.4）：映射盘上单个目录读失败报的就是这一条（Win32 错误 59）
+        { new IOException("Unexpected network error.", unchecked((int)0x8007003B)), "出现了意外的网络错误（网络盘或共享文件夹的连接不稳定）" },
         { new IOException("The device is not ready.", unchecked((int)0x80070015)), "设备未就绪（移动盘或网络盘没有连接）" },
         { new IOException("The drive cannot find the drive requested.", unchecked((int)0x80070013)), "盘符无效（移动盘或网络盘已断开）" },
         { new IOException("The file or directory is corrupted and unreadable.", unchecked((int)0x80070570)), "文件或目录已损坏，无法读取" },

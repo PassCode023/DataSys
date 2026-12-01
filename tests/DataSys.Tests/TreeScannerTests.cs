@@ -3,6 +3,8 @@ using DataSys.Core.Scan;
 
 namespace DataSys.Tests;
 
+/// <summary>使用静态测试接缝（TreeScanner.OpenFailureOverride）——归入 ui-serial，与其他接缝使用方串行。</summary>
+[Collection("ui-serial")]
 public class TreeScannerTests : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), $"datasync-scan-{Guid.NewGuid():N}");
@@ -37,6 +39,32 @@ public class TreeScannerTests : IDisposable
         Assert.True(tree["sub"].IsDir);
     }
 
+    /// <summary>相对路径直接由「所在目录的相对路径 + 条目名」拼出，不对每个条目调用 Path.GetRelativePath：
+    /// 后者内部对两端各做一次 GetFullPath，路径里带「~」（用户目录的 8.3 短名、名字含 ~ 的文件夹、
+    /// Office 锁文件 ~$ 所在目录）时每次都会去磁盘尝试展开短名——基准实测每次调用 0.7~2 毫秒，
+    /// 比拼接慢三个数量级。结果必须与系统算法（Path.GetRelativePath 换正斜杠）一字不差，根目录几种常见写法都一样。</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("\\")]
+    [InlineData("/")]
+    public void 相对路径等于系统算法的结果_根目录带或不带末尾分隔符都一致(string rootSuffix)
+    {
+        CreateFile("a.txt", "aaa");
+        CreateFile("sub/b.txt", "bb");
+        CreateFile("sub/deep/c.txt", "ccc");
+        CreateFile("sub/空 目录/文件 名.txt", "x");
+        var root = _root + rootSuffix;
+
+        var tree = TreeScanner.Scan(root, ExcludeMatcher.None);
+
+        Assert.Equal(7, tree.Count);
+        foreach (var rel in tree.Keys)
+        {
+            var full = Path.Combine(_root, rel.Replace('/', Path.DirectorySeparatorChar));
+            Assert.Equal(Path.GetRelativePath(root, full).Replace('\\', '/'), rel);
+        }
+    }
+
     [Fact]
     public void 扫描记录大小与修改时间()
     {
@@ -63,6 +91,42 @@ public class TreeScannerTests : IDisposable
         Assert.DoesNotContain("skip.tmp", tree.Keys);
         Assert.DoesNotContain("sub", tree.Keys);                 // 子目录整体被排除后不再出现
         Assert.DoesNotContain("sub/inner.log", tree.Keys);
+    }
+
+    /// <summary>v1.7.4：裸名字（不含 /）命中文件夹时，整个子树一并排除。
+    /// 旧实现只丢文件夹条目、子项照常收录并被同步到对端（ShouldRecurseIntoEntry 不看排除规则）。</summary>
+    [Fact]
+    public void 裸名字排除文件夹_整个子树不出现()
+    {
+        CreateFile("skipme/a.txt");
+        CreateFile("skipme/sub/b.txt");
+        CreateFile("keep/c.txt");
+        CreateFile("top.txt");
+
+        var tree = TreeScanner.Scan(_root, new ExcludeMatcher(["skipme"]));
+
+        Assert.DoesNotContain("skipme", tree.Keys);
+        Assert.DoesNotContain("skipme/a.txt", tree.Keys);
+        Assert.DoesNotContain("skipme/sub", tree.Keys);
+        Assert.DoesNotContain("skipme/sub/b.txt", tree.Keys);
+        Assert.Contains("keep/c.txt", tree.Keys);
+        Assert.Contains("top.txt", tree.Keys);
+    }
+
+    /// <summary>裸名字对深层同名文件夹同样生效（匹配任意层级），且同名文件排除语义不变。</summary>
+    [Fact]
+    public void 裸名字排除_深层同名文件夹一并排除_同名文件语义不变()
+    {
+        CreateFile("outer/skipme/inner.txt");
+        CreateFile("outer/keep.txt");
+        CreateFile("skipme.txt");
+
+        var tree = TreeScanner.Scan(_root, new ExcludeMatcher(["skipme"]));
+
+        Assert.DoesNotContain("outer/skipme", tree.Keys);
+        Assert.DoesNotContain("outer/skipme/inner.txt", tree.Keys);
+        Assert.Contains("skipme.txt", tree.Keys);   // 裸名字是精确匹配：skipme ≠ skipme.txt（通配请写 skipme*）
+        Assert.Contains("outer/keep.txt", tree.Keys);
     }
 
     [Fact]
@@ -133,10 +197,12 @@ public class TreeScannerTests : IDisposable
     public void 真空目录_保留()
     {
         Directory.CreateDirectory(Path.Combine(_root, "empty"));
+        var unreadable = new List<string>();
 
-        var tree = TreeScanner.Scan(_root, ExcludeMatcher.None);
+        var tree = TreeScanner.Scan(_root, ExcludeMatcher.None, onUnreadable: (rel, _) => unreadable.Add(rel));
 
         Assert.Contains("empty", tree.Keys);   // 真空目录参与同步（需建到对端）
+        Assert.Empty(unreadable);              // 真空目录是正常的零条目，不是「读不出来」
     }
 
     [Fact]
@@ -190,49 +256,156 @@ public class TreeScannerTests : IDisposable
     }
 
     [Fact]
-    public void 扫描完整性复核_计划递归却没读到内容_目录里现在确有文件_判定扫描不完整()
-    {
-        CreateFile("skipped/a.txt");
-
-        var ex = Assert.Throws<IOException>(() =>
-            TreeScanner.VerifyScanComplete(_root, [Path.Combine(_root, "skipped")], new HashSet<string>()));
-
-        Assert.Contains("skipped", ex.Message);
-    }
-
-    [Fact]
-    public void 扫描完整性复核_空目录_扫描期间被删除的目录_读到过内容的目录_都不算残缺()
-    {
-        Directory.CreateDirectory(Path.Combine(_root, "empty"));
-
-        var ex = Record.Exception(() => TreeScanner.VerifyScanComplete(_root,
-            [
-                Path.Combine(_root, "empty"),
-                Path.Combine(_root, "deleted-during-scan"),        // 从未创建 = 扫描期间被用户删掉
-                Path.Combine(_root, "observed-but-gone-now"),      // 读到过内容：不必再看磁盘
-            ],
-            new HashSet<string> { Path.Combine(_root, "observed-but-gone-now") }));
-
-        Assert.Null(ex);
-    }
-
-    [Fact]
-    public void 扫描期间子目录被用户删除_不出现快照里_也不被完整性复核误判为残缺()
+    public void 扫描期间子目录被用户删除_不出现快照里_也不被误记为读不出来()
     {
         CreateFile("doomed/a.txt");
         CreateFile("doomed/b.txt");
         CreateFile("keep/k.txt");
+        var unreadable = new List<string>();
 
         var tree = TreeScanner.Scan(_root, ExcludeMatcher.None, onDirectory: dir =>
         {
-            // 此刻该目录已排队、尚未被打开：模拟它在扫描中途被删除（枚举器对这种情况静默跳过）
+            // 此刻该目录已排队、尚未被打开：模拟它在扫描中途被删除（枚举器报「找不到路径」，不算读不出来）
             if (Path.GetFileName(dir) == "doomed") Directory.Delete(dir, recursive: true);
-        });
+        }, onUnreadable: (rel, _) => unreadable.Add(rel));
 
         // 目录条目本身在列出时已进快照（下一轮自然清掉）；里面的文件没读到，也不该被当成残缺快照
         Assert.DoesNotContain("doomed/a.txt", tree.Keys);
         Assert.DoesNotContain("doomed/b.txt", tree.Keys);
         Assert.Contains("keep/k.txt", tree.Keys);
+        Assert.Empty(unreadable);   // 「扫描期间被删」不是「读不出来」：不得报成错误
+    }
+
+    // ---------- 单目录读错隔离（v1.7.5）：一个目录读不出来不再作废整轮扫描 ----------
+    // 现场（v1.7.4）：映射盘上单个目录报「意外的网络错误」，整轮作废、5 秒后从头重扫——
+    // 目录持续读不了就一个文件都同步不了。现在读不出来的目录只记录它自己，其余目录照常扫完；
+    // 读不出来的子树由通道按「未知」保护（不拷不删、基线不动），见 SyncPassTests。
+
+    /// <summary>现场复现：映射盘上单个目录读失败（Win32 错误 59）。本机造不出网络错误，经测试接缝注入。</summary>
+    [Fact]
+    public void 子目录读不出来_只记录该目录_其余目录照常扫描()
+    {
+        CreateFile("flaky/a.txt");
+        CreateFile("flaky/deep/b.txt");
+        CreateFile("keep/c.txt");
+        CreateFile("top.txt");
+        using var _ = InjectOpenFailure(dir => dir == Path.Combine(_root, "flaky")
+            ? new IOException("出现了意外的网络错误。", unchecked((int)0x8007003B))
+            : null);
+
+        var unreadable = new List<(string Rel, Exception Ex)>();
+        var tree = TreeScanner.Scan(_root, ExcludeMatcher.None,
+            onUnreadable: (rel, ex) => unreadable.Add((rel, ex)));
+
+        var only = Assert.Single(unreadable);
+        Assert.Equal("flaky", only.Rel);
+        Assert.IsType<IOException>(only.Ex);
+        Assert.Contains("keep/c.txt", tree.Keys);        // 其余目录照常扫完
+        Assert.Contains("top.txt", tree.Keys);
+        Assert.DoesNotContain("flaky/a.txt", tree.Keys);   // 读不出来的子树不在快照里
+    }
+
+    /// <summary>真实的系统拒绝（当前用户被 ACL 禁止列目录）：不抛出、记录后继续。</summary>
+    [Fact]
+    public void 子目录无访问权限_真实的系统拒绝_记录后继续扫描()
+    {
+        CreateFile("locked/a.txt");
+        CreateFile("locked/deep/b.txt");
+        CreateFile("keep/c.txt");
+        var locked = Path.Combine(_root, "locked");
+        using var deny = AclDeny.List(locked);   // Dispose 时还原权限（否则测试类的 Dispose 删不掉临时目录）
+        var unreadable = new List<(string Rel, Exception Ex)>();
+        var tree = TreeScanner.Scan(_root, ExcludeMatcher.None,
+            onUnreadable: (rel, ex) => unreadable.Add((rel, ex)));
+
+        var only = Assert.Single(unreadable);
+        Assert.Equal("locked", only.Rel);
+        Assert.IsType<UnauthorizedAccessException>(only.Ex);
+        Assert.Contains("keep/c.txt", tree.Keys);
+        Assert.DoesNotContain("locked/a.txt", tree.Keys);
+    }
+
+    /// <summary>根目录自己读不出来 = 没有任何可同步的东西：仍然整轮失败，交上层退避重试。</summary>
+    [Fact]
+    public void 根目录自身读不出来_整轮失败_交上层退避重试()
+    {
+        CreateFile("a.txt");
+        using var _ = InjectOpenFailure(dir => dir == _root
+            ? new IOException("出现了意外的网络错误。", unchecked((int)0x8007003B))
+            : null);
+
+        Assert.Throws<IOException>(() => TreeScanner.Scan(_root, ExcludeMatcher.None));
+    }
+
+    /// <summary>失联判定看的是「连续」而不是「总数」：零散的读不出来目录再多也要把其余目录扫完。</summary>
+    [Fact]
+    public void 零散多个目录读不出来_总数超过失联阈值_照样全部记录并扫完()
+    {
+        var pairs = TreeScanner.MaxConsecutiveUnreadable + 4;
+        for (var i = 0; i < pairs; i++)
+        {
+            CreateFile($"d{i:00}-bad/a.txt");
+            CreateFile($"d{i:00}-good/b.txt");
+        }
+        using var _ = InjectOpenFailure(dir => Path.GetFileName(dir)!.EndsWith("-bad")
+            ? new IOException("读不出来")
+            : null);
+
+        var unreadable = new List<string>();
+        var tree = TreeScanner.Scan(_root, ExcludeMatcher.None, onUnreadable: (rel, _) => unreadable.Add(rel));
+
+        // 目录按字母序列出、后进先出地读：good 与 bad 交替，连续读不出来的数目始终是 1
+        Assert.Equal(pairs, unreadable.Count);
+        Assert.Equal(pairs, tree.Keys.Count(k => k.EndsWith("-good/b.txt")));
+    }
+
+    /// <summary>盘中途失联（映射盘断线/被拔）后再扫下去只是逐目录干等超时：连续读不出来达到阈值即整轮失败。</summary>
+    [Fact]
+    public void 连续大量目录读不出来_疑似磁盘或网络盘断开_整轮失败而不是逐目录硬扫()
+    {
+        for (var i = 0; i < TreeScanner.MaxConsecutiveUnreadable; i++)
+            CreateFile($"dead{i:00}/a.txt");
+        using var _ = InjectOpenFailure(dir => Path.GetFileName(dir)!.StartsWith("dead")
+            ? new IOException("出现了意外的网络错误。")
+            : null);
+
+        var ex = Assert.Throws<IOException>(() => TreeScanner.Scan(_root, ExcludeMatcher.None,
+            onUnreadable: (_, _) => { }));
+
+        Assert.Contains("断开", ex.Message);
+    }
+
+    /// <summary>目录在扫描期间被删除时枚举器报的是「找不到路径」（DirectoryNotFoundException，.NET 10 实测）。
+    /// 映射盘也可能把「读不了」报成「找不到」：必须回头再看一眼磁盘——目录还在而且里面有东西，就算读不出来。
+    /// 不复核的话，这棵子树会被比对器当成「这一端已删除」并向对端传播（v1.7.2 完整性复核的逐目录版）。</summary>
+    [Fact]
+    public void 报找不到路径但目录仍在且确有文件_记为读不出来()
+    {
+        CreateFile("ghost/a.txt");
+        using var _ = InjectOpenFailure(dir => dir == Path.Combine(_root, "ghost")
+            ? new DirectoryNotFoundException()
+            : null);
+
+        var unreadable = new List<(string Rel, Exception Ex)>();
+        var tree = TreeScanner.Scan(_root, ExcludeMatcher.None,
+            onUnreadable: (rel, ex) => unreadable.Add((rel, ex)));
+
+        var only = Assert.Single(unreadable);
+        Assert.Equal("ghost", only.Rel);
+        Assert.Contains("ghost", only.Ex.Message);   // 原因里带得出问题的目录
+        Assert.DoesNotContain("ghost/a.txt", tree.Keys);
+    }
+
+    /// <summary>测试接缝：让指定目录的打开失败（本机造不出网络错误 59 这类故障）。Dispose 时复位。</summary>
+    private static IDisposable InjectOpenFailure(Func<string, Exception?> decide)
+    {
+        TreeScanner.OpenFailureOverride = decide;
+        return new ResetSeam(() => TreeScanner.OpenFailureOverride = null);
+    }
+
+    private sealed class ResetSeam(Action reset) : IDisposable
+    {
+        public void Dispose() => reset();
     }
 
     private static void RunMkLinkJunction(string linkPath, string targetPath)

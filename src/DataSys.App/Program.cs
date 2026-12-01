@@ -53,6 +53,11 @@ static class Program
         var outDir = args.Length > 1 ? args[1] : "screenshots";
         Directory.CreateDirectory(outDir);
 
+        // 小屏红线（v1.7.4）：默认与最小尺寸都必须放进 1080p@150% 的逻辑工作区（1280x688）——
+        // 旧主窗体 960x840/最小 760x700、编辑对话框 690 高，在 1366x768@100%（工作区高 728）
+        // 与 1080p@150%（折算高 688）两类常见环境下窗体放不下、底部按钮被挤出屏幕
+        const int MaxFitWidth = 1280, MaxFitHeight = 688;
+
         using var main = new MainForm();
         using var edit = new TaskEditDialog();
         using var log = new LogForm();
@@ -73,6 +78,7 @@ static class Program
         var report = new Dictionary<string, object>();
         var totalOverlaps = 0;
         var totalTruncations = 0;
+        var totalSizeOverflows = 0;
         foreach (var (name, form) in forms)
         {
             form.PerformLayout();
@@ -81,26 +87,36 @@ static class Program
             var truncations = LayoutOverlapScanner.ScanTruncations(form);
             totalTruncations += truncations.Count;
 
+            var sizeIssues = new List<string>();
+            if (form.Size.Width > MaxFitWidth || form.Size.Height > MaxFitHeight)
+                sizeIssues.Add($"默认尺寸 {form.Size.Width}x{form.Size.Height} 超出小屏预算 {MaxFitWidth}x{MaxFitHeight}");
+            var min = form.MinimumSize;
+            if (min.Width > MaxFitWidth || min.Height > MaxFitHeight)
+                sizeIssues.Add($"最小尺寸 {min.Width}x{min.Height} 超出小屏预算 {MaxFitWidth}x{MaxFitHeight}");
+            totalSizeOverflows += sizeIssues.Count;
+
             Shot(form, Path.Combine(outDir, $"{name}.png"));          // 常规尺寸
             form.Size = form.MinimumSize;
             form.PerformLayout();
             Shot(form, Path.Combine(outDir, $"{name}-min.png"));      // 最小尺寸（红线要求目检）
 
-            report[name] = overlaps.Count == 0 && truncations.Count == 0
+            report[name] = overlaps.Count == 0 && truncations.Count == 0 && sizeIssues.Count == 0
                 ? "OK"
                 : string.Join(" | ",
                     overlaps.Select(o =>
                         $"{o.Container}: [{o.ControlA}] × [{o.ControlB}] @ {o.Intersection}")
                     .Concat(truncations.Select(t =>
-                        $"{t.Container}: [{t.Control}] 文字放不下（需 {t.NeededPx}px / 有 {t.HavePx}px）「{t.Text}」")));
+                        $"{t.Container}: [{t.Control}] 文字放不下（需 {t.NeededPx}px / 有 {t.HavePx}px）「{t.Text}」"))
+                    .Concat(sizeIssues));
         }
 
         report["layout_overlap_count"] = totalOverlaps;
         report["text_truncation_count"] = totalTruncations;
+        report["size_overflow_count"] = totalSizeOverflows;
         var json = JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true });
         Console.WriteLine(json);
         File.WriteAllText(Path.Combine(outDir, "layout-report.json"), json);
-        return totalOverlaps == 0 && totalTruncations == 0 ? 0 : 1;
+        return totalOverlaps == 0 && totalTruncations == 0 && totalSizeOverflows == 0 ? 0 : 1;
     }
 
     static void Shot(Form form, string path)

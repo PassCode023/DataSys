@@ -1,4 +1,5 @@
 using System.IO.Enumeration;
+using System.Runtime.ExceptionServices;
 using DataSys.Core.Model;
 
 namespace DataSys.Core.Scan;
@@ -8,35 +9,78 @@ namespace DataSys.Core.Scan;
 /// 相对路径统一用 '/' 分隔；被排除规则命中的文件/目录（及其整个子树）不出现。
 /// 跳过重解析点（junction/symlink），避免循环与意外穿透。
 /// 子内容全被排除的目录（如 "build/*" 排除后只剩空壳）整体丢弃；真正的空目录保留（需参与同步）。
+///
+/// 单目录读错隔离（v1.7.5）：每个目录用自己的单层枚举器打开，读不出来的目录经 onUnreadable 上报后跳过，
+/// 其余目录照常扫完——旧实现是单个递归枚举器，任何一个子目录读失败整轮作废，上层 5 秒后从头重扫，
+/// 映射盘上只要有一个目录持续读不了，一个文件都同步不了（现场 v1.7.4：意外的网络错误）。
+/// 读不出来的子树不进快照，由通道按「未知」保护（其下路径不拷不删、基线不动）——绝不能被当成「这一端已删除」。
 /// </summary>
 public static class TreeScanner
 {
+    /// <summary>连续读不出来的目录达到此数即判定盘整体失联（映射盘断线/被拔），整轮失败：
+    /// 再扫下去只是逐目录干等超时。看「连续」不看「总数」：零散读不出来的目录再多，其余目录也要扫完。</summary>
+    internal const int MaxConsecutiveUnreadable = 16;
+
+    /// <summary>测试接缝：打开目录前调用，返回非 null = 这次打开失败（本机造不出网络错误 59 这类故障）。
+    /// 生产代码不得设置。</summary>
+    internal static Func<string, Exception?>? OpenFailureOverride;
+
+    /// <param name="onUnreadable">读不出来的目录（相对路径 + 原因）；null = 不关心。</param>
     public static Dictionary<string, FileEntry> Scan(string root, ExcludeMatcher filter,
         Action<int>? onScanned = null, Action<string>? onDirectory = null,
-        CancellationToken cancel = default)
+        CancellationToken cancel = default, Action<string, Exception>? onUnreadable = null)
     {
         if (!Directory.Exists(root))
             throw new DirectoryNotFoundException($"目录不存在或暂不可达：{root}");
 
         var result = new Dictionary<string, FileEntry>(StringComparer.OrdinalIgnoreCase);
         var filtered = new List<string>();   // 被排除/跳过的路径，用于判定「空壳目录」
-        onDirectory?.Invoke(root);
+        var state = new ScanState(filter, result, filtered, onScanned, cancel);
+        // 待读目录（深度优先）：完整路径用来打开，相对路径用来产出快照键。每个目录独立打开，
+        // 一个目录读不出来只影响它自己。根目录的相对路径为空串
+        var pending = new Stack<(string Full, string Rel)>();
+        pending.Push((root, ""));
+        var consecutiveUnreadable = 0;
 
-        // 单次枚举（FileSystemEnumerator）：大小/时间戳/属性随目录读取一次取得，
-        // 不再逐条目二次 GetAttributes/FileInfo（旧实现每条目多 2~3 次系统调用，
-        // 实机 21.8 万条目目录 370 秒 → 14 秒；扫描期间文件被删也不再抛异常中断整轮——
-        // 元数据与目录项来自同一次目录读取，无「列出后再 stat 已消失」的竞态窗口）。
-        // IgnoreInaccessible 必须保持 false：无权限子目录按错误处理（整轮失败、上层退避重试）。
-        // 静默跳过会把不可读子树误判为「已删除」→ 对端跟着误删，绝不可以。
-        using var e = new ScanEnumerator(root, filter, result, filtered, onScanned, onDirectory, cancel);
-        while (e.MoveNext())
+        // 读不出来的目录：上报后跳过。连续达到阈值 = 盘整体失联，整轮按失败处理（交上层退避重试），
+        // 否则剩下的每个目录都要干等一次超时
+        void SkipUnreadable((string Full, string Rel) dir, Exception ex)
         {
+            onUnreadable?.Invoke(dir.Rel, ex);
+            if (++consecutiveUnreadable >= MaxConsecutiveUnreadable)
+                throw new IOException(
+                    $"连续 {MaxConsecutiveUnreadable} 个目录无法读取，疑似磁盘或网络盘已断开：{dir.Full}", ex);
         }
 
-        // 完整性复核（v1.7.2）：枚举器对「要进入的子目录已经不存在」是静默跳过的（.NET 10 实测），
-        // 而且根目录一旦打开，靠句柄往往还能读完——盘被拔、映射盘断线时扫描不会自己失败。
+        while (pending.TryPop(out var dir))
+        {
+            cancel.ThrowIfCancellationRequested();
+            onDirectory?.Invoke(dir.Full);   // 进入目录前上报（扫描进度「正在扫描的目录」）
+            try
+            {
+                ReadDirectory(state, dir);
+            }
+            catch (Exception ex) when (IsReadError(ex))
+            {
+                if (dir.Rel.Length == 0) throw;   // 根目录自己读不出来 = 没有任何可同步的东西：整轮失败，上层退避重试
+                // 「找不到路径」多半是目录在扫描期间被删除（用户/采集程序删的，下一轮自然清掉）——那不是读不出来。
+                // 回头再看一眼磁盘：现在里面还有东西才算读不出来（带着复核给的原因）
+                var unreadable = IsNotFound(ex) ? RecheckNotFound(dir.Full) : ex;
+                if (unreadable is not null)
+                {
+                    SkipUnreadable(dir, unreadable);
+                }
+                continue;
+            }
+            consecutiveUnreadable = 0;
+            foreach (var sub in state.Subdirectories)
+                pending.Push(sub);
+        }
+
+        // 完整性复核（v1.7.2）：根目录一旦打开，靠句柄往往还能读完——盘被拔、映射盘断线时扫描不会自己失败。
         // 带着残缺快照去比对，缺掉的子树会被当成这一端已删除并向对端传播，所以读完必须复核
-        VerifyScanComplete(root, e.IntendedDirectories, e.ObservedDirectories);
+        if (!Directory.Exists(root))
+            throw new DirectoryNotFoundException($"目录不存在或暂不可达：{root}");
 
         // 空壳目录清理（单次遍历，自深向浅）：统计每个目录的存活子项数（被收录条目的直接父目录计数），
         // 「无存活子项、但有被排除子项」的目录为空壳，整体丢弃；删除时向上递减父目录计数，
@@ -77,115 +121,127 @@ public static class TreeScanner
     }
 
     /// <summary>
-    /// 扫描完整性复核（v1.7.2）：读完之后根目录必须仍然可达，且每个打算进入的目录都确实读到过内容。
-    /// 没读到内容的目录只可能是「真空目录」或「被静默跳过」——回头再看一眼磁盘：现在里面还有东西，
-    /// 就说明扫描期间它读不出来，整轮按失败处理（上层退避重试），绝不出残缺快照。
+    /// 读一个目录（不递归）：条目进快照，要深入的子目录经 <see cref="ScanState.Subdirectories"/> 交给调用方。
     /// </summary>
-    internal static void VerifyScanComplete(string root, IEnumerable<string> intendedDirectories,
-        IReadOnlySet<string> observedDirectories)
+    private static void ReadDirectory(ScanState state, (string Full, string Rel) dir)
     {
-        if (!Directory.Exists(root))
-            throw new DirectoryNotFoundException($"目录不存在或暂不可达：{root}");
-
-        foreach (var dir in intendedDirectories)
+        state.RelDirectory = dir.Rel;
+        state.Subdirectories.Clear();
+        if (OpenFailureOverride?.Invoke(dir.Full) is { } injected)
+            ExceptionDispatchInfo.Capture(injected).Throw();   // 与真实打开失败走同一条路
+        using var e = new DirectoryEnumerator(state, dir.Full);
+        while (e.MoveNext())
         {
-            if (observedDirectories.Contains(dir)) continue;
-            bool hasChildren;
-            try
-            {
-                hasChildren = Directory.EnumerateFileSystemEntries(dir).Any();
-            }
-            catch (DirectoryNotFoundException)
-            {
-                continue;   // 扫描期间被删除：它本来就不该出现在快照里
-            }
-            if (hasChildren)
-                throw new IOException($"扫描结果不完整：目录在扫描期间无法读取：{dir}");
         }
     }
 
+    /// <summary>枚举器报「找不到路径」的两种异常（.NET 10 实测：目录在扫描期间被删除 → DirectoryNotFoundException）。</summary>
+    private static bool IsNotFound(Exception ex)
+        => ex is DirectoryNotFoundException or FileNotFoundException;
+
     /// <summary>
-    /// 单次枚举器：在 ShouldIncludeEntry 里完成排除/重解析点判定（false = 不收录且不深入），
+    /// 「找不到路径」的复核（v1.7.2 完整性复核的逐目录版）：目录现在还在而且里面有东西，说明刚才其实是读不出来
+    /// （映射盘偶发把「读不了」报成「找不到」）——返回对应异常；目录已消失/真空返回 null，不算错误。
+    /// 不复核的话，读不出来的子树会被比对器当成「这一端已删除」并向对端传播。
+    /// </summary>
+    internal static Exception? RecheckNotFound(string dir)
+    {
+        try
+        {
+            return Directory.EnumerateFileSystemEntries(dir).Any()
+                ? new IOException($"扫描结果不完整：目录在扫描期间无法读取：{dir}")
+                : null;
+        }
+        catch (Exception ex) when (IsNotFound(ex))
+        {
+            return null;   // 扫描期间被删除：它本来就不该出现在快照里
+        }
+        catch (Exception ex) when (IsReadError(ex))
+        {
+            return ex;   // 复核自己也读不了（无权限等）：按读不出来上报，带上真实原因
+        }
+    }
+
+    /// <summary>读目录可能出的错（文件系统/权限类）。其余异常（内存不足等）不属于「这个目录读不了」，照常向上抛。</summary>
+    private static bool IsReadError(Exception ex)
+        => ex is IOException or UnauthorizedAccessException or System.Security.SecurityException;
+
+    /// <summary>一次扫描的共享状态：快照/排除清单/进度计数由各目录的单层枚举器共用。</summary>
+    private sealed class ScanState(ExcludeMatcher filter, Dictionary<string, FileEntry> result,
+        List<string> filtered, Action<int>? onScanned, CancellationToken cancel)
+    {
+        /// <summary>正在读的目录相对根的路径（根目录为空串）。</summary>
+        public string RelDirectory = "";
+
+        /// <summary>当前目录里要深入的子目录（完整路径 + 相对路径；每个目录读之前清空）。</summary>
+        public readonly List<(string Full, string Rel)> Subdirectories = [];
+
+        private int _count;
+        public CancellationToken Cancel => cancel;
+        public ExcludeMatcher Filter => filter;
+        public Dictionary<string, FileEntry> Result => result;
+        public List<string> Filtered => filtered;
+
+        /// <summary>
+        /// 条目的相对路径 = 所在目录的相对路径 + '/' + 条目名。不对每个条目调用 Path.GetRelativePath：
+        /// 它内部对两端各做一次 GetFullPath，路径里带「~」（用户目录的 8.3 短名、名字含 ~ 的文件夹、
+        /// Office 锁文件 ~$ 所在目录）时每次都会去磁盘尝试展开短名，基准实测每次 0.7~2 毫秒，
+        /// 比直接拼接慢三个数量级。两种算法的结果一字不差（见测试）。
+        /// </summary>
+        public string RelOf(ReadOnlySpan<char> fileName)
+            => RelDirectory.Length == 0
+                ? fileName.ToString()
+                : string.Concat(RelDirectory, "/", fileName);
+
+        public void Counted() => onScanned?.Invoke(++_count);
+    }
+
+    /// <summary>
+    /// 单层枚举器：在 ShouldIncludeEntry 里完成排除/重解析点判定（false = 不收录且不深入），
     /// 收录条目的元数据在 TransformEntry 一次成型。AttributesToSkip 必须为 0：
     /// 旧实现把隐藏/系统文件一并同步，这里保持同一口径。
     /// </summary>
-    private sealed class ScanEnumerator : FileSystemEnumerator<FileEntry>
+    private sealed class DirectoryEnumerator : FileSystemEnumerator<FileEntry>
     {
-        private readonly string _root;
-        private readonly ExcludeMatcher _filter;
-        private readonly Dictionary<string, FileEntry> _result;
-        private readonly List<string> _filtered;
-        private readonly Action<int>? _onScanned;
-        private readonly Action<string>? _onDirectory;
-        private readonly CancellationToken _cancel;
-        private int _count;
-        // 完整性复核用的两份清单：打算进入的目录 / 确实读到过内容的目录（见 VerifyScanComplete）
-        private readonly HashSet<string> _intended = new(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<string> _observed = new(StringComparer.OrdinalIgnoreCase);
-        private string _lastObserved = "";
+        private readonly ScanState _state;
+        private string _rel = "";   // 当前条目的相对路径：ShouldIncludeEntry 算一次，TransformEntry 复用
 
-        internal IEnumerable<string> IntendedDirectories => _intended;
-        internal IReadOnlySet<string> ObservedDirectories => _observed;
-
-        public ScanEnumerator(string root, ExcludeMatcher filter,
-            Dictionary<string, FileEntry> result, List<string> filtered,
-            Action<int>? onScanned, Action<string>? onDirectory, CancellationToken cancel)
-            : base(root, new EnumerationOptions
+        public DirectoryEnumerator(ScanState state, string dir)
+            : base(dir, new EnumerationOptions
             {
-                RecurseSubdirectories = true,
-                IgnoreInaccessible = false,   // 不可读子目录 → 整轮失败（详见 Scan 内注释）
+                IgnoreInaccessible = false,   // 不可读子目录 → 抛给 Scan 逐目录处理（记录为读不出来并跳过，子树按未知保护）
                 AttributesToSkip = 0,         // 隐藏/系统文件照常同步（与旧实现一致）
                 MatchCasing = MatchCasing.PlatformDefault,
             })
         {
-            _root = root;
-            _filter = filter;
-            _result = result;
-            _filtered = filtered;
-            _onScanned = onScanned;
-            _onDirectory = onDirectory;
-            _cancel = cancel;
+            _state = state;
         }
 
         protected override bool ShouldIncludeEntry(ref FileSystemEntry entry)
         {
-            _cancel.ThrowIfCancellationRequested();   // 大树扫描可中断（任务停止/重载时不再空转）
-            // 同一目录的条目是连续上报的：只在目录变化时记一次，不为每个条目多分配一个字符串
-            if (!_lastObserved.AsSpan().SequenceEqual(entry.Directory))
+            _state.Cancel.ThrowIfCancellationRequested();   // 大树扫描可中断（任务停止/重载时不再空转）
+            var rel = _state.RelOf(entry.FileName);
+            // 排除或重解析点：不收录也不深入——重解析点若深入会穿透 junction/symlink（实测 .NET 10 会穿透）；
+            // 裸名字（不含 /）命中文件夹时整个子树一并排除（v1.7.4），用户「排除这个文件夹」的意图才落空不了
+            if (_state.Filter.IsExcluded(rel) || entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
             {
-                _lastObserved = entry.Directory.ToString();
-                _observed.Add(_lastObserved);
-            }
-            var rel = Path.GetRelativePath(_root, entry.ToFullPath()).Replace('\\', '/');
-            if (_filter.IsExcluded(rel)
-                || entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
-            {
-                _filtered.Add(rel);
+                _state.Filtered.Add(rel);
                 return false;
             }
+            _rel = rel;
+            if (entry.IsDirectory)
+                _state.Subdirectories.Add((entry.ToFullPath(), rel));
             return true;
         }
 
         protected override FileEntry TransformEntry(ref FileSystemEntry entry)
         {
-            var rel = Path.GetRelativePath(_root, entry.ToFullPath()).Replace('\\', '/');
             var e = entry.IsDirectory
-                ? new FileEntry(rel, 0, entry.LastWriteTimeUtc.UtcDateTime, IsDir: true)
-                : new FileEntry(rel, entry.Length, entry.LastWriteTimeUtc.UtcDateTime, IsDir: false);
-            _result[rel] = e;
-            _onScanned?.Invoke(++_count);
+                ? new FileEntry(_rel, 0, entry.LastWriteTimeUtc.UtcDateTime, IsDir: true)
+                : new FileEntry(_rel, entry.Length, entry.LastWriteTimeUtc.UtcDateTime, IsDir: false);
+            _state.Result[_rel] = e;
+            _state.Counted();
             return e;
-        }
-
-        protected override bool ShouldRecurseIntoEntry(ref FileSystemEntry entry)
-        {
-            // 递归判定与收录判定相互独立：重解析点即使已被 ShouldIncludeEntry 排除，
-            // 这里也必须拦下，否则 junction/symlink 仍会被深入枚举（实测 .NET 10 会穿透）
-            if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
-                return false;
-            _intended.Add(entry.ToFullPath());
-            _onDirectory?.Invoke(entry.ToFullPath());   // 与旧实现一致：进入目录前上报（扫描进度「正在扫描的目录」）
-            return true;
         }
     }
 
