@@ -125,6 +125,77 @@ public class SyncTaskRunnerTests : IDisposable
             $"启动首轮后跑了 {Volatile.Read(ref passCount)} 轮（应为 1：目录的 Changed 不得触发同步）");
     }
 
+    /// <summary>v1.7.5：正斜杠任务路径下手写配置的用户（配置对手写格式宽容）不得让回声抑制失效。
+    /// 实测 FSW 事件路径保留根路径里的正斜杠、自身分隔符用反斜杠（混合写法），与回声索引键的
+    /// 规范化写法字符串比对不上——每轮有写入的同步之后必跟一轮空的全量扫描。双端统一规范化分隔符。</summary>
+    [Fact]
+    public void 正斜杠任务路径_回声抑制不受影响_启动首轮后无多余空扫描()
+    {
+        Directory.CreateDirectory(L("sub"));
+        File.WriteAllText(Path.Combine(L("sub"), "b.txt"), "data");
+        File.WriteAllText(L("a.txt"), "data");
+        using var runner = new SyncTaskRunner(
+            Config(SyncMode.ToRemote, _local.Replace('\\', '/'), _remote.Replace('\\', '/'),
+                debounceMs: 300, pollIntervalSec: 3600), DbPath());
+        var passCount = 0;
+        runner.PassCompleted += (_, _) => Interlocked.Increment(ref passCount);
+
+        runner.Start();
+
+        Assert.True(WaitUntil(() => File.Exists(R("sub/b.txt")) && File.Exists(R("a.txt"))), "首轮应复制落位");
+        Thread.Sleep(1500);   // 覆盖 300ms 防抖窗 + 事件投递延迟
+        Assert.True(Volatile.Read(ref passCount) == 1,
+            $"启动首轮后跑了 {Volatile.Read(ref passCount)} 轮（应为 1：正斜杠路径不得破坏回声抑制）");
+    }
+
+    /// <summary>v1.7.5：配置里手写 8.3 短名路径（从 dir /x、旧对话框复制来的）不得让回声抑制失效：
+    /// FSW 事件按配置原样报短名，引擎 FullPath（内含 GetFullPath）却产出展开后的长名——
+    /// 不在入口统一规范化的话，两边永远对不上，每轮有写入的同步之后必跟一轮空的全量扫描
+    /// （真实 exe 烟测诊断锁定：回声键=长名、事件=短名，逐字节不一致）。</summary>
+    [Fact]
+    public void 八点三短名任务路径_回声抑制不受影响_启动首轮后无多余空扫描()
+    {
+        var localRoot = Path.Combine(_local, "datasync-local-root-with-a-very-long-name-for-short-alias");
+        var remoteRoot = Path.Combine(_remote, "datasync-remote-root-with-a-very-long-name-for-short-alias");
+        Directory.CreateDirectory(localRoot);
+        Directory.CreateDirectory(remoteRoot);
+        Directory.CreateDirectory(Path.Combine(localRoot, "sub"));
+        File.WriteAllText(Path.Combine(localRoot, "plain.txt"), "data");
+        File.WriteAllText(Path.Combine(localRoot, "sub", "b.txt"), "data");
+
+        var localShort = GetShortPath(localRoot);
+        var remoteShort = GetShortPath(remoteRoot);
+        if (localShort is null || remoteShort is null)
+            return;   // 卷禁用了 8.3 短名：场景不成立
+
+        using var runner = new SyncTaskRunner(
+            Config(SyncMode.ToRemote, localShort, remoteShort, debounceMs: 300, pollIntervalSec: 3600),
+            DbPath());
+        var passCount = 0;
+        runner.PassCompleted += (_, _) => Interlocked.Increment(ref passCount);
+
+        runner.Start();
+
+        Assert.True(WaitUntil(() => File.Exists(Path.Combine(remoteRoot, "plain.txt"))
+                               && File.Exists(Path.Combine(remoteRoot, "sub", "b.txt"))), "首轮应复制落位");
+        Thread.Sleep(1500);   // 覆盖 300ms 防抖窗 + 事件投递延迟
+        Assert.True(Volatile.Read(ref passCount) == 1,
+            $"启动首轮后跑了 {Volatile.Read(ref passCount)} 轮（应为 1：短名路径不得破坏回声抑制）");
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern uint GetShortPathNameW(string lpszLongPath, System.Text.StringBuilder lpszShortPath, uint cchBuffer);
+
+    /// <summary>取路径的 8.3 短名形式；取不到（卷禁用 8.3 或无需别名）返回 null。</summary>
+    private static string? GetShortPath(string path)
+    {
+        var sb = new System.Text.StringBuilder(1024);
+        var n = GetShortPathNameW(path, sb, (uint)sb.Capacity);
+        if (n <= 0 || n >= sb.Capacity) return null;
+        var shortForm = sb.ToString(0, (int)n);
+        return string.Equals(shortForm, path, StringComparison.OrdinalIgnoreCase) ? null : shortForm;
+    }
+
     /// <summary>v1.7.4：真实引擎复制写的是「tmp + 改名」，tmp 的监听事件必须被回声抑制——
     /// 否则每个复制轮之后必跟一轮空扫描（真实引擎回归；v1.7.0 的替身测试没有临时文件，拦不住）。</summary>
     [Fact]

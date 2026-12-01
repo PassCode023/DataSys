@@ -33,6 +33,8 @@ public sealed class SyncTaskRunner : IDisposable
         => watchersProvenAlive ? Math.Max(configuredSec, ProvenWatcherPollFloorSec) : configuredSec;
 
     private readonly SyncTaskConfig _config;
+    private readonly string _localRoot;   // 规范化后的任务根（8.3 短名展开、分隔符统一）：监听/扫描/回声键共用
+    private readonly string _remoteRoot;
     private readonly CachedStateStore _store;
     private readonly ExcludeMatcher _filter;
     private readonly History.HistoryStore _history;
@@ -75,6 +77,8 @@ public sealed class SyncTaskRunner : IDisposable
         Func<SyncPassOptions, SyncPassResult>? passOverride = null)
     {
         _config = config;
+        _localRoot = CanonicalRoot(config.LocalPath);
+        _remoteRoot = CanonicalRoot(config.RemotePath);
         // 基线常驻内存：首轮 LoadBaseline 后驻留，此后每轮通道不再全量读库（写穿落库，语义不变）
         _store = new CachedStateStore(new SqliteStateStore(stateDbPath));
         _filter = new ExcludeMatcher(config.ExcludePatterns);
@@ -82,13 +86,20 @@ public sealed class SyncTaskRunner : IDisposable
         _retryDelays = retryDelays ?? DefaultRetryDelays;
         // 通道入口接缝：默认走真实 SyncPass.Run；测试注入以模拟长通道、验证取消语义
         _passRunner = passOverride ?? (options => SyncPass.Run(
-            _config.Mode, _config.LocalPath, _config.RemotePath, _store, _filter, options));
+            _config.Mode, _localRoot, _remoteRoot, _store, _filter, options));
         // 历史版本库与状态库同根（%APPDATA%\DataSys\state\history\任务名\…），测试亦随沙盒目录隔离
         _history = new History.HistoryStore(
             Path.Combine(Path.GetDirectoryName(Path.GetFullPath(stateDbPath))!, "history"),
             config.Name, config.HistoryMaxVersions, TimeSpan.FromDays(config.HistoryRetentionDays), _log);
         _status = new SyncTaskStatus(SyncTaskState.Idle, null, null);
     }
+
+    /// <summary>任务根统一规范化（Path.GetFullPath）：8.3 短名展开成长名、分隔符统一反斜杠。
+    /// 配置里手写短名路径（dir /x、旧对话框复制来的）时，FSW 事件按配置原样报短名，引擎侧
+    /// FullPath（内含 GetFullPath）却产出长名——回声键与事件路径比对不上，每轮有写入的同步
+    /// 之后必跟一轮空的全量扫描（v1.7.5 真实 exe 烟测诊断锁定：键=长名、事件=短名）。
+    /// 规范化一次，监听/扫描/回声键下游天然一致；配置对象保持用户原文（展示与 Reload 比对不受影响）。</summary>
+    private static string CanonicalRoot(string path) => Path.GetFullPath(path);
 
     /// <summary>任务名（来自配置）。</summary>
     public string Name => _config.Name;
@@ -403,7 +414,7 @@ public sealed class SyncTaskRunner : IDisposable
         }
         try
         {
-            var still = SyncPass.ProbeUnreadable(_config.LocalPath, _config.RemotePath, _pendingScanDirs, cts.Token);
+            var still = SyncPass.ProbeUnreadable(_localRoot, _remoteRoot, _pendingScanDirs, cts.Token);
             if (still.Count > 0)
             {
                 var log = new List<string>
@@ -466,8 +477,8 @@ public sealed class SyncTaskRunner : IDisposable
         // （重）挂载时重置「监听被证明可用」：重新挂上的监听在收到事件前不算数
         Volatile.Write(ref _localAlive, 0);
         Volatile.Write(ref _remoteAlive, 0);
-        TryStartWatcher(_config.LocalPath, ref _localWatcher, isLocal: true);
-        TryStartWatcher(_config.RemotePath, ref _remoteWatcher, isLocal: false);
+        TryStartWatcher(_localRoot, ref _localWatcher, isLocal: true);
+        TryStartWatcher(_remoteRoot, ref _remoteWatcher, isLocal: false);
     }
 
     private void TryStartWatcher(string path, ref FileSystemWatcher? watcher, bool isLocal)
@@ -504,13 +515,22 @@ public sealed class SyncTaskRunner : IDisposable
         // 收到任何事件都证明该侧监听可用（对账间隔自适应的依据），回声事件同样算证明
         if (isLocal) Volatile.Write(ref _localAlive, 1);
         else Volatile.Write(ref _remoteAlive, 1);
-        // 目录的 Changed（元数据/内容时间戳）不参与同步：目录只看存在性（与比对器同口径），
-        // 且目录元数据的变化必然伴随 Created/Deleted/Renamed 事件——需要响应的都在那里面。
-        // 实测启用监听时 Windows 会对已存在的子目录补发 Changed（按真实改动处理=带子目录的任务
-        // 启动后必跟一轮空的全量扫描，v1.7.5 诊断锁定）；对已删除路径 stat 不出，照常走后续逻辑
-        if (e.ChangeType == WatcherChangeTypes.Changed && Directory.Exists(e.FullPath))
+        // FSW 事件路径保留任务根里原有的分隔符写法、自身插入的分隔符固定是反斜杠——
+        // 根路径含正斜杠（手写 tasks.json 的常见写法）时事件路径是「C:/dir\name」混合体，
+        // 与回声索引键比对不上 → 每轮有写入的同步之后必跟一轮空扫描。统一规范化成反斜杠再走判定
+        var path = e.FullPath.Replace('/', Path.DirectorySeparatorChar);
+        // Changed 只对「现存的文件」有意义，其余一律忽略：
+        // ① 目录的 Changed（元数据/内容时间戳）不参与同步——目录只看存在性（与比对器同口径），
+        //    其变化必然伴随 Created/Deleted/Renamed 事件，需要响应的都在那里面。实测启用监听时
+        //    Windows 会对已存在的子目录补发 Changed（按真实改动处理=带子目录的任务启动后必跟
+        //    一轮空的全量扫描，v1.7.5 诊断锁定）；
+        // ② 「存在但 stat 不出」的拒绝目录同理（目录元数据无同步意义；实测正斜杠根下 FSW 会对
+        //    它补发 Changed，Directory.Exists 对它返回 false，按「存在才忽略」会漏网）；
+        // ③ 已删除文件的尾随 Changed 不带信息——删除本身由 Deleted 事件裁决（回声元数据核实
+        //    会把「用户删了刚同步的文件」判成真实改动，不在这里补）。
+        if (e.ChangeType == WatcherChangeTypes.Changed && !File.Exists(path))
             return;
-        if (IsEcho(e.FullPath)) return;   // 上一轮自己写入的路径：忽略回声
+        if (IsEcho(path)) return;   // 上一轮自己写入的路径：忽略回声
         if (_inPass)
         {
             // 通道进行中的事件无法当场判回声（受影响清单收尾才发布）：登记路径，
@@ -518,7 +538,7 @@ public sealed class SyncTaskRunner : IDisposable
             // 上限 1 万条：首轮海量自身写入时不再逐条登记（溢出视为无真实改动，靠轮询兜底）
             lock (_pendingGate)
             {
-                if (_pendingFsEvents.Count < 10_000) _pendingFsEvents.Add(e.FullPath);
+                if (_pendingFsEvents.Count < 10_000) _pendingFsEvents.Add(path);
                 else _pendingFsOverflow = true;
             }
             return;

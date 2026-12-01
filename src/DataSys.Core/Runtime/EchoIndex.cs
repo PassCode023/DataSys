@@ -27,9 +27,12 @@ internal sealed class EchoIndex
         {
             if (idx._exact.Count >= MaxEntries)
                 break;
-            idx._exact.Add(w.Path);
-            idx._writes[w.Path] = w;
-            foreach (var ancestor in AncestorsOf(w.Path))
+            // 分隔符统一规范化成反斜杠：任务根含正斜杠（手写 tasks.json）时 FullPath 产物与
+            // FSW 事件路径的写法不一致，不规范化则字符串比对全部落空、回声抑制整轮失效（v1.7.5）
+            var path = w.Path.Replace('/', Path.DirectorySeparatorChar);
+            idx._exact.Add(path);
+            idx._writes[path] = w with { Path = path };
+            foreach (var ancestor in AncestorsOf(path))
                 idx._affectedAncestors.Add(ancestor);
         }
         return idx;
