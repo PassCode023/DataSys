@@ -55,7 +55,7 @@
 ## 开发
 
 ```
-dotnet test                     # 353 项测试（含 D:\E:\ 真实盘 E2E，需双盘符机器；旅程测试在专用子目录进行、
+dotnet test                     # 354 项测试（含 D:\E:\ 真实盘 E2E，需双盘符机器；旅程测试在专用子目录进行、
                                 #   不触碰用户文件；测试沙盒与 %TEMP% 遗留物自动清理）
 verify\verify.cmd               # UI 交付红线门禁：layout_overlap_count=0 + text_truncation_count=0 + 每窗体（含最小尺寸）截图留档；
                                 #   只用临时数据目录，不读写真实配置

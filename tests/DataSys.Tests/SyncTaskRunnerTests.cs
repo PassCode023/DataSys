@@ -102,6 +102,29 @@ public class SyncTaskRunnerTests : IDisposable
         runner.Stop();
     }
 
+    /// <summary>v1.7.5：启动首轮（含复制新建目录）之后不得跟多余空扫描。实测启用监听时 Windows 会对
+    /// 已存在的子目录补发 Changed（目录元数据）事件——按真实改动处理会让每个带子目录的任务
+    /// 启动后必跟一轮空的全量扫描（大树任务=启动多扫一遍整树）。目录只看存在性（与比对器同口径），
+    /// 其元数据变化必然伴随 Created/Deleted/Renamed 事件（需要响应的都在那里面），Changed 一律忽略。</summary>
+    [Fact]
+    public void 启动首轮复制新建目录后_目录的Changed不触发多余空扫描()
+    {
+        Directory.CreateDirectory(L("sub"));
+        File.WriteAllText(Path.Combine(L("sub"), "b.txt"), "data");
+        File.WriteAllText(L("a.txt"), "data");
+        using var runner = new SyncTaskRunner(
+            Config(SyncMode.ToRemote, _local, _remote, debounceMs: 300, pollIntervalSec: 3600), DbPath());
+        var passCount = 0;
+        runner.PassCompleted += (_, _) => Interlocked.Increment(ref passCount);
+
+        runner.Start();
+
+        Assert.True(WaitUntil(() => File.Exists(R("sub/b.txt")) && File.Exists(R("a.txt"))), "首轮应复制落位");
+        Thread.Sleep(1500);   // 覆盖 300ms 防抖窗 + 事件投递延迟
+        Assert.True(Volatile.Read(ref passCount) == 1,
+            $"启动首轮后跑了 {Volatile.Read(ref passCount)} 轮（应为 1：目录的 Changed 不得触发同步）");
+    }
+
     /// <summary>v1.7.4：真实引擎复制写的是「tmp + 改名」，tmp 的监听事件必须被回声抑制——
     /// 否则每个复制轮之后必跟一轮空扫描（真实引擎回归；v1.7.0 的替身测试没有临时文件，拦不住）。</summary>
     [Fact]

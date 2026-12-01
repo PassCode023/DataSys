@@ -504,6 +504,12 @@ public sealed class SyncTaskRunner : IDisposable
         // 收到任何事件都证明该侧监听可用（对账间隔自适应的依据），回声事件同样算证明
         if (isLocal) Volatile.Write(ref _localAlive, 1);
         else Volatile.Write(ref _remoteAlive, 1);
+        // 目录的 Changed（元数据/内容时间戳）不参与同步：目录只看存在性（与比对器同口径），
+        // 且目录元数据的变化必然伴随 Created/Deleted/Renamed 事件——需要响应的都在那里面。
+        // 实测启用监听时 Windows 会对已存在的子目录补发 Changed（按真实改动处理=带子目录的任务
+        // 启动后必跟一轮空的全量扫描，v1.7.5 诊断锁定）；对已删除路径 stat 不出，照常走后续逻辑
+        if (e.ChangeType == WatcherChangeTypes.Changed && Directory.Exists(e.FullPath))
+            return;
         if (IsEcho(e.FullPath)) return;   // 上一轮自己写入的路径：忽略回声
         if (_inPass)
         {
