@@ -15,6 +15,7 @@ namespace DataSys.Tests;
 /// 网络盘哈希是 IO 延迟主导（每文件一次全量读取），两侧并行后墙钟 ≈ 较慢一侧。
 /// 用 FileHasher 测试接缝注入 150ms/文件的慢哈希模拟网络延迟（返回真实哈希，语义不变）。
 /// </summary>
+[Collection("ui-serial")]
 public class ParallelHashV16Tests : IDisposable
 {
     private const int FilesPerSide = 20;

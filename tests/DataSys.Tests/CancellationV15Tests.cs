@@ -12,6 +12,7 @@ namespace DataSys.Tests;
 /// 新任务通道与旧通道并发操作同一目录树（v1.5.0 评估 P0-1）。取消沿通道语义收尾：
 /// 已完成的动作保持落位与基线一致，未开始的动作不再执行，不算失败不进重试。
 /// </summary>
+[Collection("ui-serial")]
 public class CancellationV15Tests : IDisposable
 {
     private readonly string _local = TempDir("local");
@@ -115,12 +116,15 @@ public class CancellationV15Tests : IDisposable
     // 本测试在重构前后都必须成立：取消发生在第 600 个动作完成后 → 基线恰好是这 600 个，
     // 未开始的动作一条不记（「只为成功动作更新基线」在批量粒度下依旧精确）。
 
-    /// <summary>第 done 个动作完成时触发取消（模拟 Stop 落在大批量通道中段）。</summary>
+    /// <summary>第 done 个动作完成时触发取消（模拟 Stop 落在大批量通道中段）。
+    /// 只认带 LogLine 的完成事件：current 上报发生在动作边界检查之后，若在那里触发取消，
+    /// 满负荷下边界与取消之间的时序窗口会让第 N+1 个动作完整执行（实测偶发 601），
+    /// 契约断言「基线恰好等于已完成数」必须钉在确定性的完成事件上。</summary>
     private sealed class CancelAtDone(int targetDone, CancellationTokenSource cts) : IProgress<SyncPassProgress>
     {
         public void Report(SyncPassProgress value)
         {
-            if (value.Phase == SyncProgressPhase.Execute && value.Done >= targetDone)
+            if (value.Phase == SyncProgressPhase.Execute && value.LogLine is not null && value.Done >= targetDone)
                 cts.Cancel();
         }
     }

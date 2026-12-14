@@ -7,6 +7,7 @@ using DataSys.Core.State;
 namespace DataSys.Tests;
 
 /// <summary>动作执行器：真实文件系统上的复制/删除/冲突副本/失败收集。</summary>
+[Collection("ui-serial")]
 public partial class SyncExecutorTests : IDisposable
 {
     private readonly string _localRoot = TempDir("local");
