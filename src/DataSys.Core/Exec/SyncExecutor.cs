@@ -199,6 +199,7 @@ public static class SyncExecutor
                 catch (Exception ex)
                 {
                     RecordFailure(action, ex, log, records, failures, Report);
+                    AddFailedTmpEcho(action, localRoot, remoteRoot, affected);
                 }
             }
 
@@ -241,6 +242,10 @@ public static class SyncExecutor
                                 }
                                 parallelSlots[i] = (FailureLine(action, ex), FailureRecord(action, ex), null, null, 0, false);
                                 Report(logLine: FailureLine(action, ex), failure: failed);
+                                lock (affected)
+                                {
+                                    AddFailedTmpEcho(action, localRoot, remoteRoot, affected);
+                                }
                             }
                         });
                 }
@@ -575,6 +580,7 @@ public static class SyncExecutor
         => new(DateTime.UtcNow, KindText(action.Kind), SideName(action.Kind), action.RelPath, 0, false, DescribeFailure(ex),
             Summary: $"{KindText(action.Kind)}（{SideName(action.Kind)}，未完成）");
 
+    /// <summary>失败动作的进度事件与失败清单落地。</summary>
     private static void RecordFailure(ActionItem action, Exception ex, List<string> log,
         List<SyncActionRecord> records, List<FailedAction> failures, Action<string?, string?, FailedAction?> report)
     {
@@ -583,6 +589,18 @@ public static class SyncExecutor
         log.Add(FailureLine(action, ex));
         records.Add(FailureRecord(action, ex));
         report(log[^1], null, failed);
+    }
+
+    /// <summary>失败的文件复制也要把 tmp 的回声记录带走（清理已把它删掉 →「应当不存在」）：
+    /// 否则 tmp 的创建/删除事件每轮都算真实改动，防抖一轮接一轮，完全无视退避节奏
+    /// （真实 exe 烟测实锤：锁定目标时 2Hz 重试风暴、3 秒白存 8 份历史归档）。</summary>
+    private static void AddFailedTmpEcho(ActionItem action, string localRoot, string remoteRoot,
+        List<AffectedWrite> affected)
+    {
+        if (action.Source is null || action.Source.IsDir)
+            return;   // 目录复制/删除动作没有 tmp
+        var dstRoot = action.Kind == ActionKind.CopyToRemote ? remoteRoot : localRoot;
+        affected.Add(AffectedWrite.Gone(FullPath(dstRoot, action.RelPath) + TmpSuffix));
     }
 
     // ---------- 重命名 ----------
@@ -694,10 +712,18 @@ public static class SyncExecutor
                     throw new IOException($"复制校验失败：目标哈希 {writtenHash ?? "<读取失败>"} ≠ 源哈希 {sourceHash}");
             }
 
-            // 旧版存档挪到落位前一刻：到这里内容已稳定、校验已通过，之后只剩「改名落位」
-            // 这一步可能失败——占用类失败不再产生任何历史存档
+            // 落位预检 + 旧版存档，都只发生在即将改名落位之前。预检=独占写打开目标一次：
+            // 目标被占用（打开中的文档/杀软锁定）时改名必然失败，那就别白存历史——
+            // 在存档之前就按占用失败交给退避重试（真实 exe 烟测实锤：重试风暴期间 3 秒白存 8 份归档）。
+            // 预检通过后与 Move 之间仍有毫秒级竞争窗口，那一轮的存档是必要代价。
             if (File.Exists(dst))
+            {
+                MakeWritable(dst);
+                using (new FileStream(dst, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                }
                 options.History?.Archive(dstRoot, rel);
+            }
             MakeWritable(dst);                                // 目标可能是只读文件（网盘常见）
             File.Move(tmp, dst, overwrite: true);
             File.SetLastWriteTimeUtc(dst, beforeMtimeUtc);

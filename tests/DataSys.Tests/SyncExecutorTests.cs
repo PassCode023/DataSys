@@ -240,6 +240,82 @@ public partial class SyncExecutorTests : IDisposable
         }
     }
 
+    /// <summary>v1.7.6 收尾（真实 exe 烟测实锤修复）：失败的文件复制必须把 tmp 的回声记录带走
+    /// （Gone：清理已把它删掉、「应当不存在」）。否则 tmp 的创建/删除事件每轮都算真实改动，
+    /// 500ms 防抖一轮接一轮，完全无视退避节奏（真实 exe 实测 2Hz 重试风暴 + 每轮白存一份历史）。</summary>
+    [Fact]
+    public void 复制失败_tmp回声按应当不存在记录()
+    {
+        File.WriteAllText(LocalPath("locked.txt"), "new");
+        File.WriteAllText(RemotePath("locked.txt"), "old");
+        using var lockStream = new FileStream(RemotePath("locked.txt"), FileMode.Open, FileAccess.Read, FileShare.Read);
+
+        var result = Execute(new ActionItem(ActionKind.CopyToRemote, "locked.txt", Entry("locked.txt", 4)));
+
+        Assert.True(result.Failures.Count == 1, "目标被占用必须记为失败");
+        Assert.Contains(result.AffectedFiles!,
+            w => w.Path == Path.Combine(_remoteRoot, "locked.txt") + SyncExecutor.TmpSuffix && !w.ExpectsExist);
+    }
+
+    /// <summary>v1.7.6 收尾（落位预检）：目标被占用时，在历史存档之前就失败——
+    /// 每轮重试都不再白存一份相同旧版（真实 exe 烟测实锤：2Hz 风暴期间 3 秒白存 8 份归档）。</summary>
+    [Fact]
+    public void 目标被占用_历史存档之前就失败_零归档()
+    {
+        File.WriteAllText(LocalPath("busy.txt"), "new");
+        File.WriteAllText(RemotePath("busy.txt"), "old");
+        var histDir = TempDir("hist");
+        var history = new DataSys.Core.History.HistoryStore(histDir, "t", 10, TimeSpan.FromDays(90));
+        using var lockStream = new FileStream(RemotePath("busy.txt"), FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            var result = SyncExecutor.Execute(
+                [new ActionItem(ActionKind.CopyToRemote, "busy.txt", Entry("busy.txt", 4))],
+                _localRoot, _remoteRoot, _store,
+                new DataSys.Core.SyncPassOptions { History = history });
+
+            Assert.True(result.Failures.Count == 1, "目标被占用必须记为失败");
+            Assert.Contains("占用", result.Failures[0].Reason);
+            Assert.Equal("old", File.ReadAllText(RemotePath("busy.txt")));
+            Assert.Empty(Directory.Exists(histDir)
+                ? Directory.GetFiles(histDir, "*", SearchOption.AllDirectories)
+                : []);
+            Assert.False(_store.LoadBaseline().ContainsKey("busy.txt"));
+        }
+        finally
+        {
+            lockStream.Dispose();
+            try { Directory.Delete(histDir, true); } catch { }
+        }
+    }
+
+    /// <summary>并行段的小文件复制失败，同样要携带 tmp 回声记录（并行体内追加需加锁）。</summary>
+    [Fact]
+    public void 并行段复制失败_同样携带tmp回声()
+    {
+        File.WriteAllText(LocalPath("ok.txt"), "fine");
+        File.WriteAllText(LocalPath("bad.txt"), "nope");
+        File.WriteAllText(RemotePath("bad.txt"), "old");
+        using var lockStream = new FileStream(RemotePath("bad.txt"), FileMode.Open, FileAccess.Read, FileShare.Read);
+        SyncExecutor.ParallelCopyDegreeOverride = 4;
+        try
+        {
+            var result = Execute(
+                new ActionItem(ActionKind.CopyToRemote, "ok.txt", Entry("ok.txt", 4)),
+                new ActionItem(ActionKind.CopyToRemote, "bad.txt", Entry("bad.txt", 4)));
+
+            Assert.Equal(1, result.Copied);
+            Assert.Single(result.Failures, f => f.Action.RelPath == "bad.txt");
+            Assert.Contains(result.AffectedFiles!,
+                w => w.Path == Path.Combine(_remoteRoot, "bad.txt") + SyncExecutor.TmpSuffix && !w.ExpectsExist);
+        }
+        finally
+        {
+            SyncExecutor.ParallelCopyDegreeOverride = null;
+            lockStream.Dispose();
+        }
+    }
+
     /// <summary>v1.7.6：复制成功时，回声清单的落位元数据必须取自复制前后取样核实的源端状态
     /// （旧实现落位后对源文件二次 stat，元数据口径与实际拷出的内容脱节）。</summary>
     [Fact]
