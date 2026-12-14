@@ -131,6 +131,101 @@ public class SyncPassTests : IDisposable
         Assert.Equal(0, Pass(SyncMode.Bidirectional).Conflicts);   // 收敛
     }
 
+    /// <summary>v1.7.6（P1 哈希读不了按未知保护）：哈希裁决读不到文件（被占用等）时本轮不动该路径，
+    /// 不按元数据口径硬判「已修改」——旧实现会把占用当成修改去复制（复制又失败进重试风暴），
+    /// 两端都被碰过时还会生成无谓的冲突副本。</summary>
+    [Fact]
+    public void 哈希裁决读不了文件_本轮按未知保护_无动作无失败()
+    {
+        var t0 = new DateTime(2026, 12, 1, 8, 0, 0, DateTimeKind.Utc);
+        File.WriteAllText(L("doc.txt"), "same-content");
+        File.SetLastWriteTimeUtc(L("doc.txt"), t0);
+        Pass(SyncMode.ToRemote);   // 首轮复制：基线带哈希
+
+        File.WriteAllText(L("doc.txt"), "XXXX-content");   // 同长度（12 字节）假变更
+        File.SetLastWriteTimeUtc(L("doc.txt"), t0.AddHours(1));
+        using var lockStream = new FileStream(L("doc.txt"), FileMode.Open, FileAccess.Read, FileShare.None);
+
+        var result = Pass(SyncMode.Bidirectional);
+
+        Assert.Equal(0, result.Copied + result.Deleted + result.Conflicts + result.Renamed);
+        Assert.Empty(result.Failures);                                       // 不按元数据口径去复制占用文件
+        Assert.Equal("same-content", File.ReadAllText(R("doc.txt")));        // 未知内容不外传
+        Assert.Contains(result.LogEntries, l => l.Contains("读不了") && l.Contains("doc.txt"));
+    }
+
+    /// <summary>v1.7.6（P2 假变更写回进回声清单）：哈希裁决发现「内容没变、只是时间戳被碰」后
+    /// 把基线时间戳写回磁盘自愈——写回触发的事件必须在回声清单里（路径 + 写回后的期望元数据），
+    /// 否则每次写回都被当成真实改动，多跑一轮全量。</summary>
+    [Fact]
+    public void 假变更时间戳写回_纳入回声清单且当轮不再重拷()
+    {
+        var t0 = new DateTime(2026, 12, 1, 8, 0, 0, DateTimeKind.Utc);
+        File.WriteAllText(L("doc.txt"), "content");
+        File.SetLastWriteTimeUtc(L("doc.txt"), t0);
+        Pass(SyncMode.ToRemote);   // 首轮复制：基线带哈希 + t0
+
+        File.SetLastWriteTimeUtc(L("doc.txt"), t0.AddMinutes(5));   // 假变更：内容没变，只碰了时间戳
+        var result = Pass(SyncMode.Bidirectional);
+
+        Assert.Equal(0, result.Copied);   // 哈希一致 → 写回时间戳自愈，不重拷
+        Assert.Equal(t0, File.GetLastWriteTimeUtc(L("doc.txt")));
+        var write = result.AffectedFiles!.Single(w => w.Path == L("doc.txt"));
+        Assert.Equal(7, write.Size);
+        Assert.Equal(t0, write.MtimeUtc);   // 回声清单按写回后的期望状态登记
+    }
+
+    /// <summary>v1.7.6（P1 首次同步内容比对）：两端同尺寸、时间戳超出容差、基线没有哈希的候选文件，
+    /// 判冲突前先读内容比对——相同只补记基线（带哈希），不再产生「内容完全相同」的冲突副本。
+    /// 不是「强制全量校验」：只有准备判冲突/覆盖的候选才读，工作量与冲突候选数成正比。</summary>
+    [Fact]
+    public void 首次同步_两端同内容不同时间戳_只补记基线不产生冲突副本()
+    {
+        var data = new string('x', 4096);
+        File.WriteAllText(L("drift.bin"), data);
+        File.WriteAllText(R("drift.bin"), data);
+        File.SetLastWriteTimeUtc(L("drift.bin"), new DateTime(2026, 12, 1, 8, 0, 0, DateTimeKind.Utc));
+        File.SetLastWriteTimeUtc(R("drift.bin"), new DateTime(2026, 11, 1, 8, 0, 0, DateTimeKind.Utc));
+
+        var result = Pass(SyncMode.Bidirectional);
+
+        Assert.Equal(0, result.Conflicts);
+        Assert.Equal(0, result.Copied);
+        Assert.Empty(Directory.GetFiles(_remote, "drift.conflict-*"));
+        var baseline = _store.LoadBaseline();
+        Assert.NotNull(baseline.TryGetValue("drift.bin", out var e) ? e.Hash : null);   // 比对过的内容记入基线
+    }
+
+    [Fact]
+    public void 首次同步单向_源目标同内容不同时间戳_不另存冲突副本()
+    {
+        var data = "identical-bytes";
+        File.WriteAllText(L("f.bin"), data);
+        File.WriteAllText(R("f.bin"), data);
+        File.SetLastWriteTimeUtc(L("f.bin"), new DateTime(2026, 12, 1, 8, 0, 0, DateTimeKind.Utc));
+        File.SetLastWriteTimeUtc(R("f.bin"), new DateTime(2026, 11, 1, 8, 0, 0, DateTimeKind.Utc));
+
+        var result = Pass(SyncMode.ToRemote);
+
+        Assert.Equal(0, result.Conflicts);
+        Assert.Equal(0, result.Copied);
+        Assert.Empty(Directory.GetFiles(_remote, "f.conflict-*"));
+    }
+
+    [Fact]
+    public void 首次同步_两端同尺寸不同内容_仍按冲突处理()
+    {
+        File.WriteAllText(L("same.bin"), new string('a', 1024));
+        File.WriteAllText(R("same.bin"), new string('b', 1024));
+        File.SetLastWriteTimeUtc(L("same.bin"), new DateTime(2026, 12, 1, 8, 0, 0, DateTimeKind.Utc));
+        File.SetLastWriteTimeUtc(R("same.bin"), new DateTime(2026, 11, 1, 8, 0, 0, DateTimeKind.Utc));
+
+        var result = Pass(SyncMode.Bidirectional);
+
+        Assert.Equal(1, result.Conflicts);
+        Assert.Single(Directory.GetFiles(_remote, "same.conflict-*.bin"));
+    }
+
     [Fact]
     public void 双向_本地删远程改_文件以远程修改版复活()
     {

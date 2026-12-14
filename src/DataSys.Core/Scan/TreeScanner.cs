@@ -25,6 +25,13 @@ public static class TreeScanner
     /// 生产代码不得设置。</summary>
     internal static Func<string, Exception?>? OpenFailureOverride;
 
+    /// <summary>测试接缝：覆盖「根目录是否仍可读」的判定（本机造不出真实断线）。生产代码不得设置。</summary>
+    internal static Func<string, bool>? RootReachableOverride;
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static bool RootReachable(string root)
+        => RootReachableOverride?.Invoke(root) ?? Directory.Exists(root);
+
     /// <param name="onUnreadable">读不出来的目录（相对路径 + 原因）；null = 不关心。</param>
     public static Dictionary<string, FileEntry> Scan(string root, ExcludeMatcher filter,
         Action<int>? onScanned = null, Action<string>? onDirectory = null,
@@ -42,14 +49,22 @@ public static class TreeScanner
         pending.Push((root, ""));
         var consecutiveUnreadable = 0;
 
-        // 读不出来的目录：上报后跳过。连续达到阈值 = 盘整体失联，整轮按失败处理（交上层退避重试），
-        // 否则剩下的每个目录都要干等一次超时
+        // 读不出来的目录：上报后跳过。连续达到阈值先复核根目录（v1.7.6）：深度优先下同一父目录里
+        // 连续弹出的读不出来目录，多半是整片无权限（ACL 拒绝的子文件夹），不是盘失联——根还能读到
+        // 就继续把其余目录扫完（重置计数，之后每再攒满一批复核一次）；根也读不到才是真断线，
+        // 整轮按失败处理（交上层退避重试），否则剩下的每个目录都要干等一次超时
         void SkipUnreadable((string Full, string Rel) dir, Exception ex)
         {
             onUnreadable?.Invoke(dir.Rel, ex);
-            if (++consecutiveUnreadable >= MaxConsecutiveUnreadable)
-                throw new IOException(
-                    $"连续 {MaxConsecutiveUnreadable} 个目录无法读取，疑似磁盘或网络盘已断开：{dir.Full}", ex);
+            if (++consecutiveUnreadable < MaxConsecutiveUnreadable)
+                return;
+            if (RootReachable(root))
+            {
+                consecutiveUnreadable = 0;
+                return;
+            }
+            throw new IOException(
+                $"连续 {MaxConsecutiveUnreadable} 个目录无法读取且根目录不可达，疑似磁盘或网络盘已断开：{dir.Full}", ex);
         }
 
         while (pending.TryPop(out var dir))

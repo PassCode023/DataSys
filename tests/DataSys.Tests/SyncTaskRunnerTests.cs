@@ -750,14 +750,316 @@ public class SyncTaskRunnerTests : IDisposable
     }
 
     /// <summary>增量复查的准入条件（纯函数锁定）：重试只为扫描错误而武装、且没有失败动作——
-    /// 失败动作的重试需要重新比对，必须全量；根目录不可达等通道级错误武装的重试也必须全量。</summary>
+    /// 有失败动作时走定点重试；根目录不可达等通道级错误武装的重试也必须全量。</summary>
     [Theory]
     [InlineData(0, 0, false, false)]
     [InlineData(1, 0, true, true)]
     [InlineData(3, 0, true, true)]
-    [InlineData(1, 2, true, false)]    // 还有失败动作待重试：全量
+    [InlineData(1, 2, true, false)]    // 还有失败动作待重试：定点重试/全量，不做复查
     [InlineData(1, 0, false, false)]   // 重试是通道级错误（根目录不可达等）武装的：全量
     [InlineData(0, 0, true, false)]    // 没有待复查目录：无从复查
     public void 增量复查条件_仅当重试只为扫描错误且无失败动作(int pendingDirs, int failures, bool armedScanOnly, bool expected)
         => Assert.Equal(expected, SyncTaskRunner.ShouldProbeRetry(pendingDirs, failures, armedScanOnly));
+
+    // ---------- v1.7.6 定点重试：失败动作只重判那些路径，不再整树重扫 ----------
+
+    /// <summary>定点重试的准入条件（纯函数锁定）：为失败动作武装、有失败动作、数量在上限内、不含改名。</summary>
+    [Theory]
+    [InlineData(0, false, true, false)]     // 没有失败动作：无从定点
+    [InlineData(1, false, true, true)]
+    [InlineData(SyncTaskRunner.MaxTargetedRetryPaths, false, true, true)]
+    [InlineData(SyncTaskRunner.MaxTargetedRetryPaths + 1, false, true, false)]   // 超上限：全量
+    [InlineData(1, true, true, false)]      // 含改名失败：配对需要整树视角，全量
+    [InlineData(1, false, false, false)]    // 通道级错误（根目录不可达等）武装：全量
+    public void 定点重试条件_为失败动作武装且不含改名且不超上限(int failedCount, bool rename, bool armed, bool expected)
+        => Assert.Equal(expected, SyncTaskRunner.ShouldRetryTargeted(failedCount, rename, armed));
+
+    /// <summary>核心集成：首轮全量通道留下一个复制失败 → 退避到点走定点重试（真实 RetryFailed，
+    /// 不再整树重扫），文件补齐、待重试清零、全量通道次数不增加。全量通道是计数桩（不真拷文件），
+    /// locked.txt 只有定点重试能补上——它出现即证明走了定点通道。</summary>
+    [Fact]
+    public void 失败动作_退避到点走定点重试_文件补齐且不再整树全量()
+    {
+        var mtime = new DateTime(2026, 12, 10, 8, 0, 0, DateTimeKind.Utc);
+        File.WriteAllText(L("locked.txt"), "v1");
+        File.SetLastWriteTimeUtc(L("locked.txt"), mtime);
+        var fullPasses = 0;
+        using var runner = new SyncTaskRunner(Config(SyncMode.ToRemote, _local, _remote, debounceMs: 100, pollIntervalSec: 3600),
+            DbPath(), null,
+            retryDelays: [TimeSpan.FromMilliseconds(400)],
+            passOverride: _ =>
+            {
+                var n = Interlocked.Increment(ref fullPasses);
+                // 首轮全量通道把 locked.txt 记成失败（被占用的现场）；之后的全量照常空手而归
+                return n == 1
+                    ? new SyncPassResult(0, 0, 0, 0,
+                        [new FailedAction(new ActionItem(ActionKind.CopyToRemote, "locked.txt",
+                            new FileEntry("locked.txt", 2, mtime, IsDir: false)), "文件正被其他程序占用")], [])
+                    : new SyncPassResult(0, 0, 0, 0, [], []);
+            });
+        runner.Start();
+
+        Assert.True(WaitUntil(() => runner.Status.LastSummary is { Failed: 1 }), "首轮应留下 1 个失败动作");
+        // 定点重试（真实 RetryFailed）：核实两端 → 本地有、远程无、基线无 → 复制补齐
+        Assert.True(WaitUntil(() => File.Exists(R("locked.txt")), timeoutMs: 8000), "定点重试应补齐失败文件");
+        Assert.True(WaitUntil(() => runner.Status.LastSummary is { Failed: 0 }, timeoutMs: 8000), "成功后待重试应清零");
+        Assert.True(WaitUntil(() => Volatile.Read(ref fullPasses) == 1 && runner.Status.State != SyncTaskState.Syncing,
+            timeoutMs: 3000), "重试必须走定点通道，不得再跑全量");
+    }
+
+    /// <summary>改名失败不在定点准入内（配对需要整树视角）：重试回退全量通道，定点通道零调用。</summary>
+    [Fact]
+    public void 改名失败_重试回退全量通道_定点通道不参与()
+    {
+        var fullPasses = 0;
+        var targetedPasses = 0;
+        using var runner = new SyncTaskRunner(Config(SyncMode.ToRemote, _local, _remote, debounceMs: 100, pollIntervalSec: 3600),
+            DbPath(), null,
+            retryDelays: [TimeSpan.FromMilliseconds(300)],
+            passOverride: _ =>
+            {
+                var n = Interlocked.Increment(ref fullPasses);
+                return n == 1
+                    ? new SyncPassResult(0, 0, 0, 0,
+                        [new FailedAction(new ActionItem(ActionKind.RenameRemote, "old.txt",
+                            new FileEntry("old.txt", 2, DateTime.UtcNow, IsDir: false), ToPath: "new.txt"), "重命名源不存在")], [])
+                    : new SyncPassResult(0, 0, 0, 0, [], []);
+            },
+            retryOverride: (_, _, _) =>
+            {
+                Interlocked.Increment(ref targetedPasses);
+                return new SyncPassResult(0, 0, 0, 0, [], []);
+            });
+        runner.Start();
+
+        Assert.True(WaitUntil(() => runner.Status.LastSummary is { Failed: 1 }), "首轮应留下改名失败");
+        Assert.True(WaitUntil(() => Volatile.Read(ref fullPasses) >= 2, timeoutMs: 8000), "改名失败的重试应回退全量通道");
+        Assert.True(WaitUntil(() => runner.Status.State != SyncTaskState.Syncing, timeoutMs: 3000));
+        Assert.Equal(0, Volatile.Read(ref targetedPasses));   // 定点通道不参与
+    }
+
+    /// <summary>失败动作超过上限：定点准入关闭，重试走全量通道（失败风暴=批量语义问题，全量比对是权威口径）。</summary>
+    [Fact]
+    public void 失败动作超上限_重试回退全量通道()
+    {
+        var fullPasses = 0;
+        var targetedPasses = 0;
+        var mtime = DateTime.UtcNow;
+        using var runner = new SyncTaskRunner(Config(SyncMode.ToRemote, _local, _remote, debounceMs: 100, pollIntervalSec: 3600),
+            DbPath(), null,
+            retryDelays: [TimeSpan.FromMilliseconds(300)],
+            passOverride: _ =>
+            {
+                var n = Interlocked.Increment(ref fullPasses);
+                if (n != 1) return new SyncPassResult(0, 0, 0, 0, [], []);
+                var failures = Enumerable.Range(0, SyncTaskRunner.MaxTargetedRetryPaths + 1)
+                    .Select(i => new FailedAction(
+                        new ActionItem(ActionKind.CopyToRemote, $"f{i}.txt",
+                            new FileEntry($"f{i}.txt", 1, mtime, IsDir: false)), "占用"))
+                    .ToList();
+                return new SyncPassResult(0, 0, 0, 0, failures, []);
+            },
+            retryOverride: (_, _, _) =>
+            {
+                Interlocked.Increment(ref targetedPasses);
+                return new SyncPassResult(0, 0, 0, 0, [], []);
+            });
+        runner.Start();
+
+        Assert.True(WaitUntil(() => runner.Status.LastSummary is { Failed: SyncTaskRunner.MaxTargetedRetryPaths + 1 }),
+            "首轮应留下超上限的失败动作");
+        Assert.True(WaitUntil(() => Volatile.Read(ref fullPasses) >= 2, timeoutMs: 8000), "超上限的重试应回退全量通道");
+        Assert.True(WaitUntil(() => runner.Status.State != SyncTaskState.Syncing, timeoutMs: 3000));
+        Assert.Equal(0, Volatile.Read(ref targetedPasses));   // 定点通道不参与
+    }
+
+    /// <summary>定点重试无法解决时：失败留在队列、读不出来的目录清单原样保留，继续按退避节奏武装。</summary>
+    [Fact]
+    public void 定点重试仍有失败_清单保留并继续退避()
+    {
+        var fullPasses = 0;
+        var targetedPasses = 0;
+        var mtime = DateTime.UtcNow;
+        using var runner = new SyncTaskRunner(Config(SyncMode.ToRemote, _local, _remote, debounceMs: 100, pollIntervalSec: 3600),
+            DbPath(), null,
+            retryDelays: [TimeSpan.FromMilliseconds(300), TimeSpan.FromMilliseconds(5000)],
+            passOverride: _ =>
+            {
+                var n = Interlocked.Increment(ref fullPasses);
+                return n == 1
+                    ? new SyncPassResult(0, 0, 0, 0,
+                        [new FailedAction(new ActionItem(ActionKind.CopyToRemote, "stuck.txt",
+                            new FileEntry("stuck.txt", 2, mtime, IsDir: false)), "文件正被其他程序占用")],
+                        [])
+                    { ScanErrors = [new ScanError("locked", OnLocalSide: false, "读不了")] }
+                    : new SyncPassResult(0, 0, 0, 0, [], []);
+            },
+            retryOverride: (options, failed, scanErrors) =>
+            {
+                Interlocked.Increment(ref targetedPasses);
+                // 模拟「仍读不到现状」：失败原样带回（带进度事件，与真实 RetryFailed 同一渠道）+ 目录清单带回
+                options.Progress?.Report(new SyncPassProgress(SyncProgressPhase.Execute,
+                    Total: failed.Count, Done: failed.Count, Current: failed[0].Action.RelPath,
+                    LogLine: $"{failed[0].Action.RelPath} — 仍无法确认该路径的现状", Failure: failed[0]));
+                return new SyncPassResult(0, 0, 0, 0,
+                    [new FailedAction(failed[0].Action, "仍无法确认该路径的现状：…，本轮未动")], [])
+                { ScanErrors = scanErrors };
+            });
+        runner.Start();
+
+        Assert.True(WaitUntil(() => runner.Status.LastSummary is { Failed: 2 }), "首轮应留下失败动作与读不出的目录");
+        Assert.True(WaitUntil(() => runner.Status.Live is { Failures.Count: 1, ScanErrors.Count: 1 }, timeoutMs: 8000),
+            "定点重试后失败与目录清单都应保留");
+        Assert.Equal(1, Volatile.Read(ref targetedPasses));
+        Assert.Equal(1, Volatile.Read(ref fullPasses));   // 未回退全量
+        Assert.False(string.IsNullOrEmpty(runner.Status.Live!.NextRetryHint));   // 继续按退避武装
+    }
+}
+
+/// <summary>v1.7.6 定点重试的补充集成（真实 RetryFailed 语义，独立类避免与计数接缝测试互相干扰）。</summary>
+public class SyncRetryFailedTests : IDisposable
+{
+    private readonly string _local = Path.Combine(Path.GetTempPath(), $"datasync-rf-l-{Guid.NewGuid():N}");
+    private readonly string _remote = Path.Combine(Path.GetTempPath(), $"datasync-rf-r-{Guid.NewGuid():N}");
+    private readonly string _db = Path.Combine(Path.GetTempPath(), $"datasync-rf-{Guid.NewGuid():N}.db");
+    private readonly SqliteStateStore _store;
+
+    public SyncRetryFailedTests()
+    {
+        Directory.CreateDirectory(_local);
+        Directory.CreateDirectory(_remote);
+        _store = new SqliteStateStore(_db);
+    }
+
+    public void Dispose()
+    {
+        _store.Dispose();
+        try { Directory.Delete(_local, true); } catch { }
+        try { Directory.Delete(_remote, true); } catch { }
+        try { File.Delete(_db); } catch { }
+    }
+
+    private string L(string rel) => Path.Combine(_local, rel.Replace('/', Path.DirectorySeparatorChar));
+    private string R(string rel) => Path.Combine(_remote, rel.Replace('/', Path.DirectorySeparatorChar));
+
+    /// <summary>失败路径两端都已删除：定点重试只清理该路径的基线遗留（单向模式目标端仍在 → 补删除传播）。</summary>
+    [Fact]
+    public void 定点重试_源端已删的目标端文件_补上删除传播并清基线()
+    {
+        File.WriteAllText(L("a.txt"), "v1");
+        SyncPass.Run(SyncMode.ToRemote, _local, _remote, _store, ExcludeMatcher.None);   // 基线 + 远程落位
+        File.Delete(L("a.txt"));   // 源端删除；上一轮的删除动作假设被占用失败了
+
+        var result = SyncPass.RetryFailed(SyncMode.ToRemote, _local, _remote, _store, ExcludeMatcher.None,
+            null,
+            [new FailedAction(new ActionItem(ActionKind.DeleteRemote, "a.txt"), "文件正被其他程序占用")],
+            []);
+
+        Assert.Equal(1, result.Deleted);                       // 定点重判：源端删了 → 补删除
+        Assert.False(File.Exists(R("a.txt")));
+        Assert.False(_store.LoadBaseline().ContainsKey("a.txt"));
+        Assert.Empty(result.Failures);
+    }
+
+    /// <summary>失败路径读不到现状（ACL 拒绝）：按「未知」保护——不动文件、基线不动，作为失败留在队列。</summary>
+    [Fact]
+    public void 定点重试_读不到现状的路径_按未知保护不产生动作()
+    {
+        File.WriteAllText(L("a.txt"), "v1");
+        SyncPass.Run(SyncMode.ToRemote, _local, _remote, _store, ExcludeMatcher.None);
+        File.WriteAllText(L("a.txt"), "v2-new-content");   // 源端改了，上一轮复制失败
+
+        using var deny = AclDeny.List(_local);   // 本地整根拒绝：现状核实失败
+        try
+        {
+            var result = SyncPass.RetryFailed(SyncMode.ToRemote, _local, _remote, _store, ExcludeMatcher.None,
+                null,
+                [new FailedAction(new ActionItem(ActionKind.CopyToRemote, "a.txt",
+                    new FileEntry("a.txt", 2, DateTime.UtcNow, IsDir: false)), "文件正被其他程序占用")],
+                []);
+
+            Assert.Equal(0, result.Copied + result.Deleted);
+            Assert.Single(result.Failures);                    // 留在重试队列
+            Assert.Contains("现状", result.Failures[0].Reason);
+            Assert.Equal("v1", File.ReadAllText(R("a.txt")));  // 未知内容不外传
+            Assert.True(_store.LoadBaseline().ContainsKey("a.txt"));   // 基线不动
+            Assert.Contains(result.LogEntries, l => l.Contains("读不到现状"));
+        }
+        finally
+        {
+            deny.Dispose();
+        }
+    }
+
+    /// <summary>上轮读不出来的目录原样带回：目录复查按原有节奏继续，不被定点重试吞掉。</summary>
+    [Fact]
+    public void 定点重试_带回上轮读不出来的目录()
+    {
+        File.WriteAllText(L("a.txt"), "v1");
+        SyncPass.Run(SyncMode.ToRemote, _local, _remote, _store, ExcludeMatcher.None);
+        File.Delete(L("a.txt"));
+
+        var result = SyncPass.RetryFailed(SyncMode.ToRemote, _local, _remote, _store, ExcludeMatcher.None,
+            null,
+            [new FailedAction(new ActionItem(ActionKind.DeleteRemote, "a.txt"), "占用")],
+            [new ScanError("locked", OnLocalSide: false, "读不了")]);
+
+        Assert.Single(result.ScanErrors);
+        Assert.Equal("locked", result.ScanErrors[0].RelPath);
+    }
+
+    /// <summary>StatPath 区分「确认不存在」与「读不到」：缺失路径返回空条目（不报错），供定点重判。</summary>
+    [Fact]
+    public void StatPath_缺失路径与目录与文件_口径正确()
+    {
+        File.WriteAllText(L("file.txt"), "12345");
+        Directory.CreateDirectory(L("dir"));
+
+        var (file, fileErr) = SyncPass.StatPath(_local, "file.txt");
+        Assert.Null(fileErr);
+        Assert.False(file!.IsDir);
+        Assert.Equal(5, file.Size);
+
+        var (dir, dirErr) = SyncPass.StatPath(_local, "dir");
+        Assert.Null(dirErr);
+        Assert.True(dir!.IsDir);
+
+        var (gone, goneErr) = SyncPass.StatPath(_local, "nope.txt");
+        Assert.Null(goneErr);
+        Assert.Null(gone);
+    }
+
+    /// <summary>v1.7.6（P1 防抖最大等待）：持续写入不再饿死触发——写入间隔小于防抖期时，
+    /// 最大等待到点也要触发一轮（旧实现每个事件都重置静默期，只能等周期对账）。</summary>
+    [Fact]
+    public async Task 持续写入_防抖最大等待到点_触发同步()
+    {
+        var passes = 0;
+        using var runner = new SyncTaskRunner(
+            new SyncTaskConfig("t", SyncMode.ToRemote, _local, _remote)
+            {
+                DebounceMs = 1000,
+                PollIntervalSec = 3600,
+            },
+            Path.Combine(Path.GetTempPath(), $"datasync-rf-{Guid.NewGuid():N}.db"), null,
+            retryDelays: [TimeSpan.FromHours(1)],
+            passOverride: _ =>
+            {
+                Interlocked.Increment(ref passes);
+                return new SyncPassResult(0, 0, 0, 0, [], []);
+            })
+        { MaxDebounceWait = TimeSpan.FromSeconds(2) };
+        runner.Start();
+        var baseline = Volatile.Read(ref passes);   // 启动首轮
+
+        // 持续写入：每 300ms 写一个新文件（间隔 < 防抖 1000ms；旧实现永远不会触发第二、三轮）
+        for (var i = 0; i < 30 && Volatile.Read(ref passes) < baseline + 2; i++)
+        {
+            File.WriteAllText(Path.Combine(_local, $"live-{i}.txt"), "x");
+            await Task.Delay(300);
+        }
+
+        Assert.True(Volatile.Read(ref passes) >= baseline + 2,
+            $"持续写入期间防抖未在最大等待内触发（跑了 {Volatile.Read(ref passes) - baseline} 轮）");
+    }
 }

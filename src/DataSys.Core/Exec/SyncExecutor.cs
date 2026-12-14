@@ -107,6 +107,10 @@ public static class SyncExecutor
     /// <summary>测试接缝：每个并行小文件复制前调用（模拟网络往返延迟）。生产代码不得设置。</summary>
     internal static Action? BeforeParallelCopyDelay;
 
+    /// <summary>测试接缝：文件复制完成后、源端稳定性复核前调用（参数=源文件完整路径，
+    /// 测试借它在复制窗口内追加源文件）。生产代码不得设置。</summary>
+    internal static Action<string>? CopyStabilityHook;
+
     public static SyncPassResult Execute(IReadOnlyList<ActionItem> actions,
         string localRoot, string remoteRoot, IStateStore store, SyncPassOptions? options = null)
     {
@@ -350,17 +354,16 @@ public static class SyncExecutor
         {
             case ActionKind.CopyToRemote:
             {
-                var line = Copy(localRoot, remoteRoot, action, baseline, options, pacer);
-                var len = 0L;
+                var (line, len, mtimeUtc) = Copy(localRoot, remoteRoot, action, baseline, options, pacer);
                 var record = (SyncActionRecord?)null;
                 var affectedPath = FullPath(remoteRoot, action.RelPath);
                 AffectedWrite affectedWrite;
                 AffectedWrite? affectedTmp = null;
                 if (!action.Source!.IsDir)
                 {
-                    len = new FileInfo(FullPath(localRoot, action.RelPath)).Length;
                     record = new SyncActionRecord(DateTime.UtcNow, "复制", "本地→远程", action.RelPath, len, true, null, Summary: "复制到远程");
-                    affectedWrite = AffectedWrite.Written(affectedPath, len, action.Source.MtimeUtc);
+                    // 回声元数据用复制前后取样一致的源端状态，不再对源文件二次 stat（v1.7.6）
+                    affectedWrite = AffectedWrite.Written(affectedPath, len, mtimeUtc);
                     affectedTmp = AffectedWrite.Gone(affectedPath + TmpSuffix);   // tmp 已改名离开：回声核实按「应当不存在」处理
                     if (!parallel)
                     {
@@ -379,17 +382,15 @@ public static class SyncExecutor
             }
             case ActionKind.CopyToLocal:
             {
-                var line = Copy(remoteRoot, localRoot, action, baseline, options, pacer);
-                var len = 0L;
+                var (line, len, mtimeUtc) = Copy(remoteRoot, localRoot, action, baseline, options, pacer);
                 SyncActionRecord? record = null;
                 var affectedPath = FullPath(localRoot, action.RelPath);
                 AffectedWrite affectedWrite;
                 AffectedWrite? affectedTmp = null;
                 if (!action.Source!.IsDir)
                 {
-                    len = new FileInfo(FullPath(remoteRoot, action.RelPath)).Length;
                     record = new SyncActionRecord(DateTime.UtcNow, "复制", "远程→本地", action.RelPath, len, true, null, Summary: "复制到本地");
-                    affectedWrite = AffectedWrite.Written(affectedPath, len, action.Source.MtimeUtc);
+                    affectedWrite = AffectedWrite.Written(affectedPath, len, mtimeUtc);
                     affectedTmp = AffectedWrite.Gone(affectedPath + TmpSuffix);
                     if (!parallel)
                     {
@@ -618,9 +619,10 @@ public static class SyncExecutor
 
     // ---------- 复制 ----------
 
-    /// <summary>执行一次复制（临时文件 + 原子改名 + 可选回读校验），返回用户可读日志行。</summary>
-    private static string Copy(string srcRoot, string dstRoot, ActionItem action, BaselineRecorder baseline,
-        SyncPassOptions options, BandwidthPacer? pacer)
+    /// <summary>执行一次复制（临时文件 + 原子改名 + 源端稳定性守卫 + 可选回读校验），
+    /// 返回日志行与落位元数据（长度/修改时间取自复制前后取样一致的源端状态）。</summary>
+    private static (string Line, long Length, DateTime MtimeUtc) Copy(string srcRoot, string dstRoot, ActionItem action,
+        BaselineRecorder baseline, SyncPassOptions options, BandwidthPacer? pacer)
     {
         var rel = action.RelPath;
         var src = FullPath(srcRoot, rel);
@@ -629,8 +631,9 @@ public static class SyncExecutor
         if (action.Source!.IsDir)
         {
             Directory.CreateDirectory(dst);
-            baseline.Upsert(new FileEntry(rel, 0, Directory.GetLastWriteTimeUtc(dst), IsDir: true));
-            return $"目录 {SideName(action.Kind)} {rel}";
+            var dirMtime = Directory.GetLastWriteTimeUtc(dst);
+            baseline.Upsert(new FileEntry(rel, 0, dirMtime, IsDir: true));
+            return ($"目录 {SideName(action.Kind)} {rel}", 0, dirMtime);
         }
 
         if (Directory.Exists(dst))
@@ -638,15 +641,24 @@ public static class SyncExecutor
             ArchiveTree(dstRoot, rel, options);               // 顶替前整树存档：整树删除不得绕过历史库（v1.7.4）
             Directory.Delete(dst, recursive: true);           // 目标处是同名目录 → 让位（类型冲突场景）
         }
-        if (File.Exists(dst))
-            options.History?.Archive(dstRoot, rel);          // 覆盖前存旧版
+
+        // 复制前取样源端元数据（v1.7.6 稳定性守卫）。FileInfo 是惰性的：旧实现第一次真正读它
+        // 是在复制完成之后——基线记的是「复制结束那一刻」的源文件状态，拷出去的却是复制过程中
+        // 读到的内容。源文件在复制期间继续变化（正在录制的视频、增长的日志、没下完的文件）时，
+        // 目标端是截断的却被记成已同步：单向模式目标端永远截断，双向模式下一轮把截断文件
+        // 拷回来覆盖源端。复制前后各取样一次，对不上就放弃本次复制。
+        var srcInfo = new FileInfo(src);
+        var beforeLength = srcInfo.Length;
+        var beforeMtimeUtc = srcInfo.LastWriteTimeUtc;
+
         Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
 
-        var srcInfo = new FileInfo(src);
         var tmp = dst + TmpSuffix;
         string sourceHash;
         try
         {
+            // 源端打不开在这里失败——此时还没动历史库、没动目标（旧实现先存历史再开源文件，
+            // 被占用的源文件每轮重试都白存一份相同旧版，把真正的历史版本挤出份数上限）
             using (var inStream = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.Read))
             using (var outStream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
             {
@@ -666,6 +678,13 @@ public static class SyncExecutor
                 sourceHash = Convert.ToHexString(sha.Hash!).ToLowerInvariant();
             }
 
+            // 稳定性守卫：复制期间源文件还在变 → 拷到的内容不完整。丢弃临时文件不落位、
+            // 不记基线、不存历史，按失败留给下一轮自动重试（到时源端已稳定则正常补上）
+            CopyStabilityHook?.Invoke(src);
+            var afterInfo = new FileInfo(src);
+            if (afterInfo.Length != beforeLength || afterInfo.LastWriteTimeUtc != beforeMtimeUtc)
+                throw new IOException("源文件在复制期间仍在变化（可能正在被写入），本次复制已放弃，稍后自动重试");
+
             // 复制后校验：回读目标临时文件比对哈希，防传输/网盘写损坏
             if (options.VerifyAfterCopy)
             {
@@ -675,9 +694,13 @@ public static class SyncExecutor
                     throw new IOException($"复制校验失败：目标哈希 {writtenHash ?? "<读取失败>"} ≠ 源哈希 {sourceHash}");
             }
 
+            // 旧版存档挪到落位前一刻：到这里内容已稳定、校验已通过，之后只剩「改名落位」
+            // 这一步可能失败——占用类失败不再产生任何历史存档
+            if (File.Exists(dst))
+                options.History?.Archive(dstRoot, rel);
             MakeWritable(dst);                                // 目标可能是只读文件（网盘常见）
             File.Move(tmp, dst, overwrite: true);
-            File.SetLastWriteTimeUtc(dst, srcInfo.LastWriteTimeUtc);
+            File.SetLastWriteTimeUtc(dst, beforeMtimeUtc);
         }
         catch
         {
@@ -685,8 +708,8 @@ public static class SyncExecutor
             throw;
         }
 
-        baseline.Upsert(new FileEntry(rel, srcInfo.Length, srcInfo.LastWriteTimeUtc, IsDir: false, Hash: sourceHash));
-        return $"复制 {SideName(action.Kind)} {rel}（{srcInfo.Length} B）";
+        baseline.Upsert(new FileEntry(rel, beforeLength, beforeMtimeUtc, IsDir: false, Hash: sourceHash));
+        return ($"复制 {SideName(action.Kind)} {rel}（{beforeLength} B）", beforeLength, beforeMtimeUtc);
     }
 
     // ---------- 冲突 ----------
@@ -722,7 +745,7 @@ public static class SyncExecutor
         var copyAction = action.Kind == ActionKind.ConflictLocalWins
             ? action with { Kind = ActionKind.CopyToRemote }
             : action with { Kind = ActionKind.CopyToLocal };
-        log.Add(Copy(winnerRoot, loserRoot, copyAction, baseline, options, pacer));
+        log.Add(Copy(winnerRoot, loserRoot, copyAction, baseline, options, pacer).Line);
 
         // 日志只留一行摘要；表格化详情由 UI 冲突表呈现
         log.Add(conflictName is null

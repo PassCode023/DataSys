@@ -107,13 +107,21 @@ public static class SyncPass
             ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff,
                 ScannedItems: hashed, Current: path));
         }
-        ResolveHashes(baseline, local, remote, localRoot, remoteRoot, OnHashed, options.Cancel);
+        var (hashWrites, hashUnreadable) = ResolveHashes(baseline, local, remote, localRoot, remoteRoot, OnHashed, options.Cancel);
+
+        // 首次同步内容比对（v1.7.6）：两端同尺寸、时间戳超出容差、基线没有哈希的候选文件，
+        // 判冲突前先读内容——相同只补记基线（带哈希），不再产生「内容完全相同」的冲突副本。
+        // 不是强制全量校验：只读准备判冲突/覆盖的候选，工作量与候选数成正比。
+        var candidateUnreadable = ResolveContentCandidates(baseline, local, remote, localRoot, remoteRoot, OnHashed, options.Cancel);
 
         // 读不出来的目录（v1.7.5）：其下路径本轮「未知」。快照里缺了一棵子树，比对器会把它当成「这一端已删除」
         // 并向对端传播——单向模式下目标端的文件被源端「删除」带走，双向模式下两端互相删。所以这些路径
-        // 不参与基线清理、不产生任何动作（不拷不删、基线不动），其余目录照常同步；目录恢复可读后下一轮自然补齐
+        // 不参与基线清理、不产生任何动作（不拷不删、基线不动），其余目录照常同步；目录恢复可读后下一轮自然补齐。
+        // 哈希/内容裁决读不到的文件（v1.7.6）同理按「未知」保护：占用读不到就硬判「已修改」会复制占用文件
+        // （再失败进重试风暴），两端都被碰过时还会产生无谓的冲突副本。下一轮自然重试。
         scanErrors.Sort((a, b) => string.Compare(a.RelPath, b.RelPath, StringComparison.OrdinalIgnoreCase));
-        var unreadable = new UnreadableScope(scanErrors.Select(e => e.RelPath));
+        var unknownFiles = hashUnreadable.Concat(candidateUnreadable).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var unreadable = new UnreadableScope(scanErrors.Select(e => e.RelPath).Concat(unknownFiles));
 
         // 先清理基线遗留，再比对：单向模式下目标端被删的条目当轮移除，
         // 比对时源端即为「新建」，同轮完成复活（真镜像），无需等下一轮。
@@ -122,10 +130,23 @@ public static class SyncPass
         var actions = SyncDiffer.Diff(mode, baseline, local, remote);
         actions.RemoveAll(a => unreadable.Covers(a.RelPath)
                               || (a.ToPath is not null && unreadable.Covers(a.ToPath)));   // 改名：旧路径与新路径都不许碰未知子树
-        return SyncExecutor.Execute(actions, localRoot, remoteRoot, store, options) with
+        var executed = SyncExecutor.Execute(actions, localRoot, remoteRoot, store, options) with
         {
             ScannedEntries = scanned,
             ScanErrors = scanErrors,
+        };
+        var log = executed.LogEntries.ToList();
+        if (unknownFiles.Count > 0)
+        {
+            var preview = string.Join("、", unknownFiles.Take(5));
+            log.Insert(0, $"{unknownFiles.Count} 个文件暂时读不了（被占用等），本轮未同步、基线未动，稍后自动重试：{preview}{(unknownFiles.Count > 5 ? " 等" : "")}");
+        }
+        // 假变更自愈的时间戳写回（v1.7.6）进回声清单：写回触发的事件按「引擎亲手写入」抑制，
+        // 不再被当成真实改动多跑一轮全量
+        return executed with
+        {
+            LogEntries = log,
+            AffectedFiles = (executed.AffectedFiles ?? []).Concat(hashWrites).ToList(),
         };
     }
 
@@ -174,12 +195,130 @@ public static class SyncPass
     }
 
     /// <summary>
+    /// 单路径两端现状核实（v1.7.6 定点重试用）。返回（条目, null=确认不存在, 异常=读不到现状）。
+    /// 不能用 FileInfo.Exists 区分「不存在」和「读不到」——它把访问拒绝等一切错误都报成 false，
+    /// 误判成「已删除」会把删除传播到对端（数据丢失）。用 File.GetAttributes 的异常类型区分：
+    /// 缺失抛 FileNotFound/DirectoryNotFound，读不到抛 IOException/UnauthorizedAccess 等。
+    /// </summary>
+    internal static (FileEntry? Entry, Exception? Error) StatPath(string root, string rel)
+    {
+        var full = Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar));
+        try
+        {
+            var attrs = File.GetAttributes(full);
+            if (attrs.HasFlag(FileAttributes.ReparsePoint))
+                return (null, null);   // 与整树扫描同口径：重解析点不进快照
+            if (attrs.HasFlag(FileAttributes.Directory))
+            {
+                var dir = new DirectoryInfo(full);
+                return (new FileEntry(rel, 0, dir.LastWriteTimeUtc, IsDir: true), null);
+            }
+            var file = new FileInfo(full);
+            return (new FileEntry(rel, file.Length, file.LastWriteTimeUtc, IsDir: false), null);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return (null, null);   // 确认不存在
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return (null, ex);   // 读不到现状：未知，本轮不动
+        }
+    }
+
+    /// <summary>
+    /// 定点重试通道（v1.7.6）：上一轮失败的动作只重新核实这些路径的两端现状，并按与全量完全一致的
+    /// 三方语义（按需哈希 + 内容比对 + 逐路径状态机 + 基线清理）重判重执行。单个文件被占用不再拖整棵树：
+    /// 旧实现任何失败动作都让下一次自动重试走全量扫描+比对（退避期内每 5秒/15秒/45秒 把整棵树重扫一遍）。
+    /// 读不到现状的路径本轮按「未知」保护（不拷不删、基线不动），作为失败继续留在重试队列。
+    /// <paramref name="previousScanErrors"/> 原样带回：读不出来的目录按原有增量复查节奏另行恢复。
+    /// </summary>
+    public static SyncPassResult RetryFailed(SyncMode mode, string localRoot, string remoteRoot,
+        IStateStore store, ExcludeMatcher filter, SyncPassOptions? options,
+        IReadOnlyList<Exec.FailedAction> failedActions, IReadOnlyList<Model.ScanError> previousScanErrors)
+    {
+        options ??= new SyncPassOptions();
+        var progress = options.Progress;
+        var progressGate = new object();
+        void ReportProgress(Exec.SyncPassProgress e)
+        {
+            lock (progressGate)
+            {
+                progress?.Report(e);
+            }
+        }
+
+        // 同一路径可能有多条失败动作（删除+复制配对都失败等）：按路径去重，取第一条作为代表
+        var byPath = new Dictionary<string, Exec.FailedAction>(StringComparer.OrdinalIgnoreCase);
+        foreach (var f in failedActions)
+            byPath.TryAdd(f.Action.RelPath, f);
+
+        ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: 0));
+        var local = new Dictionary<string, FileEntry>(StringComparer.OrdinalIgnoreCase);
+        var remote = new Dictionary<string, FileEntry>(StringComparer.OrdinalIgnoreCase);
+        var carried = new List<Exec.FailedAction>();
+        var statOk = new List<string>();
+        var n = 0;
+        foreach (var (path, first) in byPath)
+        {
+            options.Cancel.ThrowIfCancellationRequested();
+            var (le, lerr) = StatPath(localRoot, path);
+            var (re, rerr) = StatPath(remoteRoot, path);
+            ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: ++n, Current: path));
+            if (lerr is not null || rerr is not null)
+            {
+                var err = lerr ?? rerr;
+                carried.Add(new Exec.FailedAction(first.Action,
+                    $"仍无法确认该路径的现状：{SyncExecutor.DescribeFailure(err!, includePath: true)}，本轮未动，稍后自动重试"));
+                continue;   // 读不到现状 = 未知：不拷不删、基线不动（与整树扫描的未知子树同一口径）
+            }
+            if (le is not null) local[path] = le;
+            if (re is not null) remote[path] = re;
+            statOk.Add(path);
+        }
+
+        var baseline = store.LoadBaseline();
+
+        // 与全量通道同一套裁决：按需哈希 + 首次同步同尺寸候选内容比对（读不到的按未知保护）
+        var (retryWrites, retryUnreadable) = ResolveHashes(baseline, local, remote, localRoot, remoteRoot, null, options.Cancel);
+        retryUnreadable.AddRange(ResolveContentCandidates(baseline, local, remote, localRoot, remoteRoot, null, options.Cancel));
+        var unknown = new UnreadableScope(retryUnreadable);
+        var diffCandidates = statOk.Where(p => !unknown.Covers(p)).ToList();
+
+        // 只允许清理自己核实过的路径：不传 candidatePaths 会把「不在子集里」的全部基线当成遗留误删
+        CleanupBaseline(mode, store, baseline, local.Keys, remote.Keys, unknown, diffCandidates);
+        var actions = SyncDiffer.DiffPaths(mode, baseline, local, remote, diffCandidates);
+        var executed = SyncExecutor.Execute(actions, localRoot, remoteRoot, store, options);
+
+        var log = new List<string>();
+        if (carried.Count > 0)
+            log.Add($"{carried.Count} 个路径仍读不到现状，保持不动，稍后自动重试");
+        log.Add($"定点重试：核实 {byPath.Count} 个失败路径，剩余 {executed.Failures.Count + carried.Count} 个待重试");
+        log.AddRange(executed.LogEntries);
+        // 带回来的失败也要走进度事件：UI 的失败清单来自 Progress（与 SyncExecutor 同一渠道），不走这里就不显示
+        foreach (var c in carried)
+            ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Execute,
+                Total: byPath.Count, Done: byPath.Count, Current: c.Action.RelPath,
+                LogLine: $"{c.Action.RelPath} — {c.Reason}", Failure: c));
+        return executed with
+        {
+            Failures = executed.Failures.Concat(carried).ToList(),
+            LogEntries = log,
+            ScannedEntries = -1,               // 不动「上轮扫描总数」（UI 外推口径）
+            ScanErrors = previousScanErrors,   // 目录复查按原有节奏继续
+            AffectedFiles = (executed.AffectedFiles ?? []).Concat(retryWrites).ToList(),
+        };
+    }
+
+    /// <summary>
     /// 按需哈希裁决：仅当「基线有哈希 + 当前文件 size 相同 + mtime 超出容差」才读文件计算。
-    /// 哈希与基线一致（假变更，网盘常见）→ 把基线里的原时间戳写回被碰的一侧，自愈收敛；
+    /// 哈希与基线一致（假变更，网盘常见）→ 把「正」时间戳写回被碰的一侧，自愈收敛；
     /// 写不回（只读共享等）→ 维持现状，下一轮继续按需裁决。
     /// 哈希不一致（真变更）→ 哈希附到当前条目上供比对判等。
+    /// 读不到的文件（v1.7.6）经 onUnreadable 上报，按「未知」保护，不再退回元数据口径。
+    /// 返回（时间戳写回的路径记录——进回声清单, 读不到的文件清单）。
     /// </summary>
-    private static void ResolveHashes(Dictionary<string, FileEntry> baseline,
+    private static (List<Exec.AffectedWrite> Writes, List<string> Unreadable) ResolveHashes(Dictionary<string, FileEntry> baseline,
         Dictionary<string, FileEntry> local, Dictionary<string, FileEntry> remote,
         string localRoot, string remoteRoot, Action<string>? onHashed, CancellationToken cancel)
     {
@@ -194,11 +333,20 @@ public static class SyncPass
         {
             throw ex.InnerExceptions[0];
         }
+        var writes = new List<Exec.AffectedWrite>(tLocal.Result.Writes.Count + tRemote.Result.Writes.Count);
+        writes.AddRange(tLocal.Result.Writes);
+        writes.AddRange(tRemote.Result.Writes);
+        var unreadable = new List<string>(tLocal.Result.Unreadable.Count + tRemote.Result.Unreadable.Count);
+        unreadable.AddRange(tLocal.Result.Unreadable);
+        unreadable.AddRange(tRemote.Result.Unreadable);
+        return (writes, unreadable);
     }
 
-    private static void ResolveSide(Dictionary<string, FileEntry> baseline,
+    private static (List<Exec.AffectedWrite> Writes, List<string> Unreadable) ResolveSide(Dictionary<string, FileEntry> baseline,
         Dictionary<string, FileEntry> side, string sideRoot, Action<string>? onHashed, CancellationToken cancel)
     {
+        var writebacks = new List<Exec.AffectedWrite>();
+        var unreadable = new List<string>();
         foreach (var (path, entry) in side.ToList())
         {
             if (entry.IsDir || entry.Hash is not null)
@@ -209,18 +357,23 @@ public static class SyncPass
                 continue;   // 尺寸不同必为真变更；时间戳容差内本来就不算变更
 
             onHashed?.Invoke(path);
-            var hash = FileHasher.HashFile(Path.Combine(sideRoot, path.Replace('/', Path.DirectorySeparatorChar)), cancel);
+            var fullPath = Path.Combine(sideRoot, path.Replace('/', Path.DirectorySeparatorChar));
+            var hash = FileHasher.HashFile(fullPath, cancel);
             if (hash is null)
-                continue;   // 读不了（被占用等）→ 退回元数据口径
+            {
+                unreadable.Add(path);   // v1.7.6：读不了按未知保护（不退回元数据口径，见 Run）
+                continue;
+            }
 
             if (hash == b.Hash)
             {
                 // 假变更：把「正」时间戳写回被碰的一侧（基线不动，避免另一侧被误判为已修改）
                 try
                 {
-                    File.SetLastWriteTimeUtc(
-                        Path.Combine(sideRoot, path.Replace('/', Path.DirectorySeparatorChar)), b.MtimeUtc);
+                    File.SetLastWriteTimeUtc(fullPath, b.MtimeUtc);
                     side[path] = entry with { MtimeUtc = b.MtimeUtc, Hash = hash };
+                    // 写回是引擎亲手改磁盘：进回声清单（按写回后的期望元数据核实），事件不再被当成真实改动（v1.7.6）
+                    writebacks.Add(Exec.AffectedWrite.Written(fullPath, entry.Size, b.MtimeUtc));
                 }
                 catch
                 {
@@ -232,6 +385,50 @@ public static class SyncPass
                 side[path] = entry with { Hash = hash };   // 真变更：带上哈希供比对判等
             }
         }
+        return (writebacks, unreadable);
+    }
+
+    /// <summary>
+    /// 首次同步内容比对（v1.7.6）：两端都存在、同尺寸、时间戳超出容差、且基线没有哈希的候选文件，
+    /// 在比对器把它们判成冲突/覆盖之前先读内容。相同 → 哈希附到两端条目上（比对器按已一致处理，
+    /// MarkSynced 带哈希落基线，此后无需重读）；不同 → 哈希照常附上（冲突/复制的判定更准）。
+    /// 读不到的文件按「未知」保护。返回读不到的文件清单。
+    /// </summary>
+    private static List<string> ResolveContentCandidates(Dictionary<string, FileEntry> baseline,
+        Dictionary<string, FileEntry> local, Dictionary<string, FileEntry> remote,
+        string localRoot, string remoteRoot, Action<string>? onHashed, CancellationToken cancel)
+    {
+        var unreadable = new List<string>();
+        foreach (var (path, l) in local.ToList())
+        {
+            if (l.IsDir || !remote.TryGetValue(path, out var r) || r.IsDir)
+                continue;
+            if (l.Size != r.Size)
+                continue;   // 尺寸不同必为真差异，无需读内容
+            if (l.Hash is not null && r.Hash is not null)
+                continue;   // 哈希已在手，比对器自己能判
+            if (baseline.TryGetValue(path, out var b) && b.Hash is not null)
+                continue;   // 基线有哈希：ResolveHashes 已裁决过这条路径
+            if (Math.Abs((l.MtimeUtc - r.MtimeUtc).Ticks) <= MtimeTolerance.Ticks)
+                continue;   // 两端时间戳在容差内：比对器本来就不判变更，无需读内容
+
+            onHashed?.Invoke(path);
+            var lh = FileHasher.HashFile(Path.Combine(localRoot, path.Replace('/', Path.DirectorySeparatorChar)), cancel);
+            if (lh is null)
+            {
+                unreadable.Add(path);
+                continue;
+            }
+            var rh = FileHasher.HashFile(Path.Combine(remoteRoot, path.Replace('/', Path.DirectorySeparatorChar)), cancel);
+            if (rh is null)
+            {
+                unreadable.Add(path);
+                continue;
+            }
+            local[path] = l with { Hash = lh };
+            remote[path] = r with { Hash = rh };
+        }
+        return unreadable;
     }
 
     /// <summary>
@@ -239,24 +436,26 @@ public static class SyncPass
     /// - 双向：两端当前都不存在的条目（如两端都删）移除；
     /// - 单向：目标端缺失的条目移除——比对时源端条目变「新建」，目标被删文件从源端复活（真镜像）。
     /// 读不出来的目录（<paramref name="unreadable"/>）之下的条目除外：它们在快照里「缺失」只是因为没读到。
+    /// <paramref name="candidatePaths"/>：只在这些路径里找遗留（全量通道不传 = 全部基线键；
+    /// 定点重试只允许清理自己核实过的路径，不得凭「不在子集里」误删全量基线）。
     /// </summary>
     private static void CleanupBaseline(SyncMode mode, IStateStore store,
         Dictionary<string, FileEntry> baseline,
         IReadOnlyCollection<string> local, IReadOnlyCollection<string> remote,
-        UnreadableScope unreadable)
+        UnreadableScope unreadable, IEnumerable<string>? candidatePaths = null)
     {
         var localSet = new HashSet<string>(local, StringComparer.OrdinalIgnoreCase);
         var remoteSet = new HashSet<string>(remote, StringComparer.OrdinalIgnoreCase);
 
-        var stale = baseline
-            .Where(kv => (mode switch
+        var stale = (candidatePaths ?? baseline.Keys)
+            .Where(p => baseline.ContainsKey(p) && (mode switch
             {
-                SyncMode.Bidirectional => !localSet.Contains(kv.Key) && !remoteSet.Contains(kv.Key),
-                SyncMode.ToLocal => !localSet.Contains(kv.Key),      // 目标=本地
-                SyncMode.ToRemote => !remoteSet.Contains(kv.Key),    // 目标=远程
+                SyncMode.Bidirectional => !localSet.Contains(p) && !remoteSet.Contains(p),
+                SyncMode.ToLocal => !localSet.Contains(p),      // 目标=本地
+                SyncMode.ToRemote => !remoteSet.Contains(p),    // 目标=远程
                 _ => false,
-            }) && !unreadable.Covers(kv.Key))
-            .Select(kv => kv.Key)
+            }) && !unreadable.Covers(p))
+            .Select(p => p)
             .ToList();
 
         if (stale.Count > 0)

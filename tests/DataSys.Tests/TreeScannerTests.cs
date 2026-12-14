@@ -359,20 +359,52 @@ public class TreeScannerTests : IDisposable
         Assert.Equal(pairs, tree.Keys.Count(k => k.EndsWith("-good/b.txt")));
     }
 
-    /// <summary>盘中途失联（映射盘断线/被拔）后再扫下去只是逐目录干等超时：连续读不出来达到阈值即整轮失败。</summary>
+    /// <summary>盘中途失联（映射盘断线/被拔）后再扫下去只是逐目录干等超时：连续读不出来达到阈值、
+    /// 且根目录也读不到（v1.7.6 熔断前先复核根）——才是整轮失败。</summary>
     [Fact]
-    public void 连续大量目录读不出来_疑似磁盘或网络盘断开_整轮失败而不是逐目录硬扫()
+    public void 连续大量目录读不出来_且根目录也不可达_整轮失败而不是逐目录硬扫()
     {
         for (var i = 0; i < TreeScanner.MaxConsecutiveUnreadable; i++)
             CreateFile($"dead{i:00}/a.txt");
         using var _ = InjectOpenFailure(dir => Path.GetFileName(dir)!.StartsWith("dead")
             ? new IOException("出现了意外的网络错误。")
             : null);
+        using var __ = InjectRootReachable(() => false);   // 模拟盘已断线：根目录复核也读不到
 
         var ex = Assert.Throws<IOException>(() => TreeScanner.Scan(_root, ExcludeMatcher.None,
             onUnreadable: (_, _) => { }));
 
         Assert.Contains("断开", ex.Message);
+    }
+
+    /// <summary>v1.7.6（P0）：深度优先下同一父目录里连续弹出的读不出来目录，多半是整片无权限
+    /// （任务根下某个目录里有一批 ACL 拒绝的子文件夹），不是盘失联。达到阈值先复核根目录：
+    /// 根还能读到就继续把其余目录扫完（这些目录照旧逐个上报，按「未知子树」保护）。
+    /// 旧实现直接熔断整轮失败：任务根下有 16 个无权限同级目录就一个文件都同步不了，重试也过不去。</summary>
+    [Fact]
+    public void 连续大量同级目录读不出来_但根目录仍可读_继续扫完其余目录()
+    {
+        var badCount = TreeScanner.MaxConsecutiveUnreadable + 4;
+        for (var i = 0; i < badCount; i++)
+            CreateFile($"denied{i:00}/a.txt");   // 同一父目录下的连续一批（深度优先会连续弹出）
+        File.WriteAllText(Path.Combine(_root, "rootfile.txt"), "keep");
+
+        using var _ = InjectOpenFailure(dir =>
+            Path.GetFileName(dir)!.StartsWith("denied") ? new UnauthorizedAccessException() : null);
+
+        var unreadable = new List<string>();
+        var tree = TreeScanner.Scan(_root, ExcludeMatcher.None, onUnreadable: (rel, _) => unreadable.Add(rel));
+
+        Assert.Equal(badCount, unreadable.Count);                       // 全部上报、按未知子树保护
+        Assert.Equal("keep", File.ReadAllText(Path.Combine(_root, "rootfile.txt")));
+        Assert.Contains("rootfile.txt", tree.Keys);                     // 其余照常扫完，不整轮失败
+    }
+
+    /// <summary>测试接缝：覆盖「根目录是否仍可读」的判定（本机造不出真实断线）。Dispose 时复位。</summary>
+    private static IDisposable InjectRootReachable(Func<bool> decide)
+    {
+        TreeScanner.RootReachableOverride = _ => decide();
+        return new ResetSeam(() => TreeScanner.RootReachableOverride = null);
     }
 
     /// <summary>目录在扫描期间被删除时枚举器报的是「找不到路径」（DirectoryNotFoundException，.NET 10 实测）。

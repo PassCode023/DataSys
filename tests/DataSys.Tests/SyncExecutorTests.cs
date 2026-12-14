@@ -167,6 +167,95 @@ public partial class SyncExecutorTests : IDisposable
         Assert.Contains(result.AffectedFiles!, w => w.Path == Path.Combine(_remoteRoot, "a.txt") + SyncExecutor.TmpSuffix);
     }
 
+    /// <summary>v1.7.6（P0 稳定性守卫）：源文件在复制期间仍在变化（正在录制/下载/追加写入）时，
+    /// 拷出去的内容是截断的——必须放弃落位：不覆盖目标、不记基线、不存历史，按失败留给下一轮。
+    /// 旧实现基线元数据在复制完成之后才取样（FileInfo 惰性求值），截断文件被记成「已同步」：
+    /// 单向模式目标端永远截断，双向模式下一轮把截断文件拷回来覆盖源端。</summary>
+    [Fact]
+    public void 复制期间源文件仍在变化_放弃落位_基线与历史与目标都不动()
+    {
+        var src = LocalPath("growing.txt");
+        var dst = RemotePath("growing.txt");
+        File.WriteAllText(src, "hello");
+        File.WriteAllText(dst, "old-content");
+        var histDir = TempDir("hist");
+        var history = new DataSys.Core.History.HistoryStore(histDir, "t", 10, TimeSpan.FromDays(90));
+        try
+        {
+            SyncExecutor.CopyStabilityHook = path =>
+            {
+                if (path == src) File.AppendAllText(src, "!!!");   // 复制期间源端又写入了
+            };
+            var result = SyncExecutor.Execute(
+                [new ActionItem(ActionKind.CopyToRemote, "growing.txt", Entry("growing.txt", 5))],
+                _localRoot, _remoteRoot, _store,
+                new DataSys.Core.SyncPassOptions { History = history });
+
+            Assert.Equal(0, result.Copied);
+            var failure = Assert.Single(result.Failures);
+            Assert.Contains("仍在变化", failure.Reason);
+            Assert.Equal("old-content", File.ReadAllText(dst));                    // 目标没被截断内容覆盖
+            Assert.Empty(Directory.GetFiles(_remoteRoot, "*datasync-tmp*", SearchOption.AllDirectories));
+            Assert.False(_store.LoadBaseline().ContainsKey("growing.txt"));        // 基线不记未完成复制
+            Assert.Empty(Directory.Exists(histDir)                                 // 不存历史（零存档时目录都不会被创建）
+                ? Directory.GetFiles(histDir, "*", SearchOption.AllDirectories)
+                : []);
+        }
+        finally
+        {
+            SyncExecutor.CopyStabilityHook = null;
+            try { Directory.Delete(histDir, true); } catch { }
+        }
+    }
+
+    /// <summary>v1.7.6（P0 历史存档时机）：源文件打不开时，目标旧版不得存进历史库——
+    /// 旧实现先存历史再打开源文件，被占用的源文件每轮重试都白存一份相同旧版，
+    /// 把真正的历史版本挤出份数上限（大文件还意味着每轮白读白写一遍网络盘）。</summary>
+    [Fact]
+    public void 源文件被占用_目标旧版不存历史_重试不再白存()
+    {
+        var src = LocalPath("locked.txt");
+        File.WriteAllText(src, "new");
+        File.WriteAllText(RemotePath("locked.txt"), "old");
+        var histDir = TempDir("hist");
+        var history = new DataSys.Core.History.HistoryStore(histDir, "t", 10, TimeSpan.FromDays(90));
+        using var lockStream = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.None);
+        try
+        {
+            var result = SyncExecutor.Execute(
+                [new ActionItem(ActionKind.CopyToRemote, "locked.txt", Entry("locked.txt", 4))],
+                _localRoot, _remoteRoot, _store,
+                new DataSys.Core.SyncPassOptions { History = history });
+
+            Assert.True(result.Failures.Count == 1, "占用必须记为失败留给重试");
+            Assert.Equal("old", File.ReadAllText(RemotePath("locked.txt")));
+            Assert.Empty(Directory.Exists(histDir)                                 // 零存档：重试多少轮都不白存
+                ? Directory.GetFiles(histDir, "*", SearchOption.AllDirectories)
+                : []);
+        }
+        finally
+        {
+            lockStream.Dispose();
+            try { Directory.Delete(histDir, true); } catch { }
+        }
+    }
+
+    /// <summary>v1.7.6：复制成功时，回声清单的落位元数据必须取自复制前后取样核实的源端状态
+    /// （旧实现落位后对源文件二次 stat，元数据口径与实际拷出的内容脱节）。</summary>
+    [Fact]
+    public void 复制成功_回声清单元数据与源端取样一致()
+    {
+        var mtime = new DateTime(2026, 12, 1, 10, 0, 0, DateTimeKind.Utc);
+        File.WriteAllText(LocalPath("meta.txt"), "12345");
+        File.SetLastWriteTimeUtc(LocalPath("meta.txt"), mtime);
+
+        var result = Execute(new ActionItem(ActionKind.CopyToRemote, "meta.txt", Entry("meta.txt", 5, mtime)));
+
+        var affected = result.AffectedFiles!.Single(w => w.Path == Path.Combine(_remoteRoot, "meta.txt"));
+        Assert.Equal(5, affected.Size);
+        Assert.Equal(mtime, affected.MtimeUtc);
+    }
+
     /// <summary>v1.7.4：复制顶替同名目录时，整棵旧目录树的文件必须逐个存入历史库——
     /// 旧实现 Directory.Delete(recursive) 整树删除绕过历史库，目录里的内容全部丢失。</summary>
     [Fact]

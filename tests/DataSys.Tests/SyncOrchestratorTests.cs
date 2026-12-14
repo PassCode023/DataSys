@@ -1,4 +1,5 @@
 using DataSys.Core.Config;
+using DataSys.Core.Exec;
 using DataSys.Core.Model;
 using DataSys.Core.Runtime;
 
@@ -59,6 +60,44 @@ public class SyncOrchestratorTests : IDisposable
         File.WriteAllText(Path.Combine(_la, "a2.txt"), "A2");
         Thread.Sleep(800);
         Assert.False(File.Exists(Path.Combine(_ra, "a2.txt")), "重载后禁用任务应停止");
+    }
+
+    /// <summary>v1.7.6（P2 整改）：Reload 要 Dispose 的 runner 通道卡住时（Stop 最长 Join 10 秒），
+    /// 编排器的锁不得被 Dispose 占住——界面每秒的 Find/Tasks 轮询必须照常返回。
+    /// 旧实现在锁内 Dispose：任务卡在通道里时整台界面跟着卡（Find 一等就是秒级）。</summary>
+    [Fact]
+    public void 重载销毁卡住的通道期间_编排器锁不被占用_Find立即返回()
+    {
+        TaskConfigStore.Save(_cfgPath, [new SyncTaskConfig("A", SyncMode.Bidirectional, _la, _ra)]);
+        var slowPass = new ManualResetEventSlim(false);
+        SyncOrchestrator.RunnerFactoryOverride = (config, db) => new SyncTaskRunner(config, db,
+            retryDelays: [TimeSpan.FromHours(1)],
+            passOverride: _ =>
+            {
+                slowPass.Wait(15_000);   // 故意不响应取消：制造「Dispose 很慢」的现场
+                return new SyncPassResult(0, 0, 0, 0, [], []);
+            });
+        try
+        {
+            using var orch = new SyncOrchestrator(_cfgPath, _stateDir);
+            orch.StartAll();
+            Assert.True(WaitUntil(() => orch.Find("A")!.Status.State == SyncTaskState.Syncing), "通道应进入进行中");
+
+            var reloadTask = Task.Run(orch.Reload);
+            Thread.Sleep(300);   // 让 Reload 走到 Dispose（旧实现在这里持有编排器锁）
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            _ = orch.Find("A");
+            Assert.True(sw.ElapsedMilliseconds < 1000,
+                $"Find 耗时 {sw.ElapsedMilliseconds} ms——Dispose 不得在编排器锁内执行");
+
+            slowPass.Set();
+            Assert.True(reloadTask.Wait(15_000), "Reload 应在通道放行后完成");
+        }
+        finally
+        {
+            SyncOrchestrator.RunnerFactoryOverride = null;
+        }
     }
 
     public void Dispose()

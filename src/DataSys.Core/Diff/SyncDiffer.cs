@@ -45,27 +45,51 @@ public static class SyncDiffer
         paths.ExceptWith(consumed);
 
         foreach (var path in paths)
-        {
-            baseline.TryGetValue(path, out var b);
-            local.TryGetValue(path, out var l);
-            remote.TryGetValue(path, out var r);
-
-            switch (mode)
-            {
-                case SyncMode.Bidirectional:
-                    DiffBidirectional(path, b, l, r, actions);
-                    break;
-                case SyncMode.ToLocal:
-                    DiffOneWay(path, b, source: r, target: l, copyToTarget: ActionKind.CopyToLocal,
-                        deleteTarget: ActionKind.DeleteLocal, conflictSourceWins: ActionKind.ConflictRemoteWins, actions);
-                    break;
-                case SyncMode.ToRemote:
-                    DiffOneWay(path, b, source: l, target: r, copyToTarget: ActionKind.CopyToRemote,
-                        deleteTarget: ActionKind.DeleteRemote, conflictSourceWins: ActionKind.ConflictLocalWins, actions);
-                    break;
-            }
-        }
+            DiffOnePath(mode, path, baseline, local, remote, actions);
         return actions;
+    }
+
+    /// <summary>
+    /// 定点比对（v1.7.6 定点重试用）：只对给定路径跑逐路径状态机，语义与全量 <see cref="Diff"/> 完全一致。
+    /// 故意不做 rename 预配对：配对需要整树快照（一侧消失 + 另一侧新出现的全局视角），子集上会把
+    /// 两个互不相关的失败路径误配成一次改名。改名失败的重试由调用方回退全量通道。
+    /// </summary>
+    public static List<ActionItem> DiffPaths(SyncMode mode,
+        IReadOnlyDictionary<string, FileEntry> baseline,
+        IReadOnlyDictionary<string, FileEntry> local,
+        IReadOnlyDictionary<string, FileEntry> remote,
+        IEnumerable<string> paths)
+    {
+        var actions = new List<ActionItem>();
+        foreach (var path in paths)
+            DiffOnePath(mode, path, baseline, local, remote, actions);
+        return actions;
+    }
+
+    private static void DiffOnePath(SyncMode mode, string path,
+        IReadOnlyDictionary<string, FileEntry> baseline,
+        IReadOnlyDictionary<string, FileEntry> local,
+        IReadOnlyDictionary<string, FileEntry> remote,
+        List<ActionItem> actions)
+    {
+        baseline.TryGetValue(path, out var b);
+        local.TryGetValue(path, out var l);
+        remote.TryGetValue(path, out var r);
+
+        switch (mode)
+        {
+            case SyncMode.Bidirectional:
+                DiffBidirectional(path, b, l, r, actions);
+                break;
+            case SyncMode.ToLocal:
+                DiffOneWay(path, b, source: r, target: l, copyToTarget: ActionKind.CopyToLocal,
+                    deleteTarget: ActionKind.DeleteLocal, conflictSourceWins: ActionKind.ConflictRemoteWins, actions);
+                break;
+            case SyncMode.ToRemote:
+                DiffOneWay(path, b, source: l, target: r, copyToTarget: ActionKind.CopyToRemote,
+                    deleteTarget: ActionKind.DeleteRemote, conflictSourceWins: ActionKind.ConflictLocalWins, actions);
+                break;
+        }
     }
 
     /// <summary>

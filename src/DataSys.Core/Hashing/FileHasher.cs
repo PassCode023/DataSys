@@ -12,7 +12,23 @@ public static class FileHasher
     {
         var injected = HashOverride;
         if (injected is not null)
-            return injected(path);
+        {
+            // 注入实现与真实实现同一契约：读取失败返回 null，绝不打断同步主流程
+            // （注入分支此前裸调用——测试并行下其他用例泄漏的接缝读到被占用/已删的文件时，
+            // 异常会绕过下面的兜底直接炸掉整个通道，全量测试套件实测踩中）
+            try
+            {
+                return injected(path);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                return null;
+            }
+        }
         try
         {
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);

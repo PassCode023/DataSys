@@ -31,6 +31,9 @@ public sealed class SyncOrchestrator : IDisposable
     /// <summary>任意任务完成一轮通道时触发（摘要转发，供托盘气泡等 UI 使用）。</summary>
     public event EventHandler<PassCompletedEventArgs>? PassCompleted;
 
+    /// <summary>测试接缝：替换 runner 构造（注入卡住的通道验证锁语义等）。生产代码不得设置。</summary>
+    internal static Func<SyncTaskConfig, string, SyncTaskRunner>? RunnerFactoryOverride;
+
     public SyncTaskRunner? Find(string name)
     {
         lock (_gate) return _runners.GetValueOrDefault(name);
@@ -62,19 +65,25 @@ public sealed class SyncOrchestrator : IDisposable
         lock (_gate) configs = TaskConfigStore.Load(_configPath);
         var activeNames = configs.Where(c => c.Enabled).Select(c => c.Name).ToHashSet();
 
-        // 停掉不再活跃的任务与需要重建的任务（配置内容变化也走重建，简单可靠）
+        // 停掉不再活跃的任务与需要重建的任务（配置内容变化也走重建，简单可靠）。
+        // 锁内只摘除字典项（Find/Tasks 立即看不到它们），Dispose 放到锁外——
+        // runner.Dispose 含最长 10 秒的通道 Join，在锁内做会让界面每秒的轮询跟着卡死（v1.7.6）
+        List<SyncTaskRunner> toDispose;
         lock (_gate)
         {
+            toDispose = [];
             foreach (var runner in _runners.Values.ToList())
             {
                 var latest = configs.FirstOrDefault(c => c.Name == runner.Name);
                 if (latest is null || !latest.Enabled || latest != runner.Config)
                 {
-                    runner.Dispose();
                     _runners.Remove(runner.Name);
+                    toDispose.Add(runner);
                 }
             }
         }
+        foreach (var runner in toDispose)
+            runner.Dispose();
         StartAll();
         _log.Info("编排器重载完成");
     }
@@ -92,7 +101,7 @@ public sealed class SyncOrchestrator : IDisposable
         var safe = string.Concat(config.Name.Select(c => char.IsLetterOrDigit(c) ? c : '_'));
         var db = Path.Combine(_stateDir, $"{safe}-{StableDbStamp(config.Name)}.db");
         AdoptLegacyDb(db, safe);
-        var runner = new SyncTaskRunner(config, db, _log);
+        var runner = RunnerFactoryOverride is { } factory ? factory(config, db) : new SyncTaskRunner(config, db, _log);
         runner.PassCompleted += (_, e) => PassCompleted?.Invoke(this, e);
         return runner;
     }
@@ -123,11 +132,14 @@ public sealed class SyncOrchestrator : IDisposable
 
     public void Dispose()
     {
+        // 锁内摘除、锁外销毁（同 Reload）：Dispose 慢时不得卡住 Find/Tasks（v1.7.6）
+        List<SyncTaskRunner> all;
         lock (_gate)
         {
-            foreach (var runner in _runners.Values)
-                runner.Dispose();
+            all = [.. _runners.Values];
             _runners.Clear();
         }
+        foreach (var runner in all)
+            runner.Dispose();
     }
 }
