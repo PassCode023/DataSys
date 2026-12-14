@@ -151,6 +151,7 @@ public class SyncPassTests : IDisposable
         Assert.Equal(0, result.Copied + result.Deleted + result.Conflicts + result.Renamed);
         Assert.Empty(result.Failures);                                       // 不按元数据口径去复制占用文件
         Assert.Equal("same-content", File.ReadAllText(R("doc.txt")));        // 未知内容不外传
+        Assert.Equal(1, result.UnknownFileCount);                            // 跳过计数上行（文件日志记录）
         Assert.Contains(result.LogEntries, l => l.Contains("读不了") && l.Contains("doc.txt"));
     }
 

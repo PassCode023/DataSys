@@ -46,6 +46,9 @@ public sealed record SyncPassResult(
 {
     /// <summary>扫描时读不出来的目录：其下路径本轮未处理（不拷不删、基线不动），其余照常同步。</summary>
     public IReadOnlyList<ScanError> ScanErrors { get; init; } = [];
+
+    /// <summary>哈希/内容裁决读不到的文件数（本轮按「未知」保护：不拷不删、基线不动，下一轮自然重试）。</summary>
+    public int UnknownFileCount { get; init; }
 }
 
 /// <summary>一条文件级同步动作记录（供 UI「最近同步文件」表展示）。</summary>

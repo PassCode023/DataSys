@@ -352,6 +352,11 @@ public sealed class SyncTaskRunner : IDisposable
                     _log.Warn($"任务 {_config.Name}：……另有 {result.ScanErrors.Count - MaxLoggedScanErrors} 个目录读不了，详见界面清单");
             }
 
+            // 哈希/内容裁决读不到的文件（v1.7.6）：本轮按未知保护。文件日志记录「为什么这个文件没同步」，
+            // 否则外部（用户排查/烟测）完全看不到这一轮发生了什么
+            if (result.UnknownFileCount > 0)
+                _log.Info($"任务 {_config.Name}：{result.UnknownFileCount} 个文件暂时读不了（被占用等），本轮未同步、基线未动，稍后自动重试");
+
             // 重试状态必须在 CompletePass 之前更新：它是 Live 快照的唯一发布点，
             // 发布之后再改 _nextRetryHint，UI 永远看不到新值
             // （v1.7.0 前靠回声空轮「再发布一次」意外掩盖，回声空轮修复后暴露）。
@@ -540,6 +545,8 @@ public sealed class SyncTaskRunner : IDisposable
 
             var cleared = result.Failures.Count == 0 && result.ScanErrors.Count == 0;
             var published = cleared || result.Actions is { Count: > 0 };   // 干了活或全部解决才发布摘要（「上次同步」不被纯等待轮刷新）
+            if (result.UnknownFileCount > 0)
+                _log.Info($"任务 {_config.Name}：定点重试中 {result.UnknownFileCount} 个文件仍读不到现状，本轮未动，继续退避");
             if (cleared)
             {
                 _log.Info($"任务 {_config.Name}：定点重试完成，失败动作已清零");
