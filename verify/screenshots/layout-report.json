@@ -6,7 +6,9 @@
   "YearRangeDialog": "OK",
   "SyncResultForm": "OK",
   "HistoryForm": "OK",
+  "MainForm(data-min)": "OK",
   "layout_overlap_count": 0,
   "text_truncation_count": 0,
-  "size_overflow_count": 0
+  "size_overflow_count": 0,
+  "control_overflow_count": 0
 }

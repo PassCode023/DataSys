@@ -18,6 +18,10 @@ public static class LayoutOverlapScanner
     public sealed record Truncation(string Container, string Control, string Text,
         int NeededPx, int HavePx);
 
+    /// <summary>一处子控件越出父容器客户区（v2.0.0 S5-a）。</summary>
+    public sealed record ControlOverflow(string Container, string Control,
+        Rectangle ChildBounds, Rectangle ParentBounds);
+
     private const int ControlStateVisible = 0x2;   // Control.ControlStates.Visible（.NET 10 下 States 枚举同名成员）
     private static readonly MethodInfo? GetState = typeof(Control).GetMethods(
         BindingFlags.NonPublic | BindingFlags.Instance).FirstOrDefault(m => m.Name == "GetState");
@@ -57,6 +61,15 @@ public static class LayoutOverlapScanner
                 ScanGridCells(container, grid, results);   // 网格自身没有 Text，截断发生在单元格：单独度量
             else if (c is ListView list && list.View == View.Details && list.Columns.Count > 0)
                 ScanListColumns(container, list, results); // v1.8.1：列表列宽合计超出可用宽即报
+            else if (c is TextBox { Multiline: true, ReadOnly: true } box)
+            {
+                // v2.0.0 S5-a 可读性：只读多行文本框必须能看全长行——要么折行，要么有横向滚动条。
+                // v1.9.1 的日志窗体两样都没有，比窗口宽的日志行右半截永远看不到（目检才发现，门禁此前不查文本框）
+                var horizontal = box.ScrollBars is ScrollBars.Both or ScrollBars.Horizontal;
+                if (!box.WordWrap && !horizontal)
+                    results.Add(new Truncation(GetPath(container), DisplayName(box) + " 可读性",
+                        "多行只读文本框既不折行也没有横向滚动条，超出宽度的行永远看不到", 1, 0));
+            }
             else if (!string.IsNullOrWhiteSpace(c.Text))
             {
                 // 静态文本控件按各自规则实测：Label 允许折行（按宽度约束量所需高度），
@@ -147,6 +160,47 @@ public static class LayoutOverlapScanner
         Walk(root, results);
         return results;
     }
+
+    /// <summary>
+    /// 子控件越出父容器客户区扫描（v2.0.0 S5-a）：v1.9.1 验收的两处缺陷同出一类——自动检测此前
+    /// 只判「同层兄弟相交」，看不见「内容比容器宽/高」。子控件边界必须落在父容器客户区内
+    /// （2px 容差吸收边框/焦点环）；开启了 AutoScroll 的容器豁免（内容本就该滚动查看）。
+    /// </summary>
+    public static IReadOnlyList<ControlOverflow> ScanOverflows(Control root)
+    {
+        root.PerformLayout();
+        var issues = new List<ControlOverflow>();
+        WalkOverflows(root, issues);
+        return issues;
+    }
+
+    private static void WalkOverflows(Control parent, List<ControlOverflow> issues)
+    {
+        if (parent is ScrollableControl { AutoScroll: true }) return;   // 可滚动容器：内容本就该滚动查看
+        foreach (var child in parent.Controls.Cast<Control>())
+        {
+            if (!IsEffectivelyVisible(child) || child.Width <= 0 || child.Height <= 0)
+                continue;
+            var allowed = parent.ClientRectangle;
+            allowed.Inflate(2, 2);
+            if (!allowed.Contains(child.Bounds))
+                issues.Add(new ControlOverflow(GetPath(parent), DisplayName(child), child.Bounds, parent.ClientRectangle));
+            WalkOverflows(child, issues);
+        }
+    }
+
+    /// <summary>原生横向滚动条检测（v2.0.0 S5-a）：列宽合计放得下时不应有横向滚动条——
+    /// v1.9.1 的缩放残留滚动条教训。查原生样式位（WS_HSCROLL），不受 WinForms 属性影响。</summary>
+    public static bool HasHorizontalScrollBar(Control control)
+    {
+        const int GWL_STYLE = -16;
+        const long WS_HSCROLL = 0x00100000;
+        if (!control.IsHandleCreated) return false;
+        return (GetWindowLong(control.Handle, GWL_STYLE) & WS_HSCROLL) != 0;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindowLong")]
+    private static extern long GetWindowLong(IntPtr hWnd, int nIndex);
 
     private static void Walk(Control container, List<Overlap> results)
     {

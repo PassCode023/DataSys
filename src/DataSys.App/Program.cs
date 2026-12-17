@@ -2,6 +2,8 @@ using System.Text.Json;
 using DataSys.App;
 using DataSys.App.Gate;
 using DataSys.App.UI;
+using DataSys.Core.Config;
+using DataSys.Core.Model;
 
 static class Program
 {
@@ -59,6 +61,7 @@ static class Program
         const int MaxFitWidth = 1280, MaxFitHeight = 688;
 
         using var main = new MainForm();
+        var mainDefaultSize = main.Size;   // 默认尺寸（下面的循环会把窗体停在最小尺寸，带数据场景要先缩放）
         using var edit = new TaskEditDialog();
         using var log = new LogForm();
         using var pick = new FolderPickDialog();
@@ -81,6 +84,7 @@ static class Program
         var totalOverlaps = 0;
         var totalTruncations = 0;
         var totalSizeOverflows = 0;
+        var totalControlOverflows = 0;
         foreach (var (name, form) in forms)
         {
             // 小屏红线：默认尺寸必须放进预算工作区（最小尺寸红线由 MinimumSize 属性检查）
@@ -92,47 +96,93 @@ static class Program
                 sizeIssues.Add($"最小尺寸 {min.Width}x{min.Height} 超出小屏预算 {MaxFitWidth}x{MaxFitHeight}");
             totalSizeOverflows += sizeIssues.Count;
 
-            // v1.8.1：默认与最小尺寸都做三项扫描——旧实现最小尺寸只截图不自动扫描，
+            // v1.8.1：默认与最小尺寸都做扫描——旧实现最小尺寸只截图不自动扫描，
             // 只在用户把窗口缩到最小时出现的截断/溢出门禁看不见
             form.PerformLayout();
-            var (ov1, tr1) = ScanAndCollect(name, form, "默认", sizeIssues, report);
+            var (ov1, tr1, of1) = ScanAndCollect(name, form, "默认", sizeIssues, report);
             Shot(form, Path.Combine(outDir, $"{name}.png"));          // 常规尺寸
             form.Size = form.MinimumSize;
             form.PerformLayout();
-            var (ov2, tr2) = ScanAndCollect(name, form, "最小", [], report);
+            var (ov2, tr2, of2) = ScanAndCollect(name, form, "最小", [], report);
             Shot(form, Path.Combine(outDir, $"{name}-min.png"));      // 最小尺寸（红线要求目检）
 
             totalOverlaps += ov1 + ov2;
             totalTruncations += tr1 + tr2;
+            totalControlOverflows += of1 + of2;
         }
+
+        // 带数据稳态场景（v2.0.0 S5-a；v1.9.1 验收教训：滚动条/长内容问题只在
+        // 「带任务数据 + 缩到最小尺寸 + 消息泵稳定」的画面里暴露，空窗体截图看不见）。
+        // 全程窗体可见（离屏定位）：隐藏窗体的缩放不会同步触发原生控件的滚动条重算，复现不出缩放期问题
+        main.RefreshRows(
+        [
+            new SyncTaskConfig("样例任务A", SyncMode.Bidirectional, @"C:\数据A", @"C:\数据B"),
+            new SyncTaskConfig("样例任务B", SyncMode.ToRemote, @"C:\数据C", @"C:\数据D"),
+        ]);
+        main.StartPosition = FormStartPosition.Manual;
+        main.Location = new Point(-20000, -20000);
+        main.Size = mainDefaultSize;
+        main.Visible = true;
+        Application.DoEvents();
+        main.Size = main.MinimumSize;
+        Application.DoEvents();
+        // 缩放后立即检查残留滚动条（先于稳态泵）：原生 ListView 按旧列宽弹出的横向滚动条
+        // 会被 1 秒定时刷新顺手清掉——泵完再查就永远查不到（变异验证实锤）
+        var dataList = main.TaskList;
+        var dataSum = dataList.Columns.Cast<ColumnHeader>().Sum(c => c.Width);
+        var hscrollNow = LayoutOverlapScanner.HasHorizontalScrollBar(dataList);
+        if (dataSum > dataList.ClientSize.Width || hscrollNow)
+        {
+            var issue = $"缩到最小尺寸后列宽合计 {dataSum}px / 客户宽 {dataList.ClientSize.Width}px，"
+                        + (hscrollNow ? "残留横向滚动条" : "列溢出");
+            report["MainForm(data-min)"] = issue;
+            totalControlOverflows++;
+        }
+        var steadyUntil = DateTime.UtcNow.AddSeconds(1.2);
+        while (DateTime.UtcNow < steadyUntil) { Application.DoEvents(); Thread.Sleep(30); }
+        var dataIssues = new List<string>();
+        var (ovD, trD, ofD) = ScanAndCollect("MainForm(data-min)", main, "最小", dataIssues, report);
+        totalOverlaps += ovD;
+        totalTruncations += trD;
+        totalControlOverflows += ofD;
+        using (var bitmap = new Bitmap(main.Width, main.Height))
+        {
+            main.DrawToBitmap(bitmap, new Rectangle(0, 0, main.Width, main.Height));
+            bitmap.Save(Path.Combine(outDir, "MainForm-data-min.png"), System.Drawing.Imaging.ImageFormat.Png);
+        }
+        main.Visible = false;
 
         report["layout_overlap_count"] = totalOverlaps;
         report["text_truncation_count"] = totalTruncations;
         report["size_overflow_count"] = totalSizeOverflows;
+        report["control_overflow_count"] = totalControlOverflows;
         var json = JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true });
         Console.WriteLine(json);
         File.WriteAllText(Path.Combine(outDir, "layout-report.json"), json);
-        return totalOverlaps == 0 && totalTruncations == 0 && totalSizeOverflows == 0 ? 0 : 1;
+        return totalOverlaps == 0 && totalTruncations == 0 && totalSizeOverflows == 0 && totalControlOverflows == 0 ? 0 : 1;
     }
 
-    /// <summary>对一个窗体尺寸跑重叠/截断扫描，问题明细（带尺寸标签）累计进报告；返回计数。</summary>
-    static (int Overlaps, int Truncations) ScanAndCollect(string name, Form form, string sizeTag,
+    /// <summary>对一个窗体尺寸跑重叠/截断/溢出扫描，问题明细（带尺寸标签）累计进报告；返回计数。</summary>
+    static (int Overlaps, int Truncations, int Overflows) ScanAndCollect(string name, Form form, string sizeTag,
         List<string> extraIssues, Dictionary<string, object> report)
     {
         var issues = new List<string>(extraIssues);
         var overlaps = LayoutOverlapScanner.Scan(form);
         var truncations = LayoutOverlapScanner.ScanTruncations(form);
+        var overflows = LayoutOverlapScanner.ScanOverflows(form);
         issues.AddRange(overlaps.Select(o =>
             $"{sizeTag}重叠 {o.Container}: [{o.ControlA}] × [{o.ControlB}] @ {o.Intersection}"));
         issues.AddRange(truncations.Select(t =>
             $"{sizeTag}截断 {t.Container}: [{t.Control}] 文字放不下（需 {t.NeededPx}px / 有 {t.HavePx}px）「{t.Text}」"));
+        issues.AddRange(overflows.Select(o =>
+            $"{sizeTag}溢出 {o.Container}: [{o.Control}] {o.ChildBounds} 越出父容器 {o.ParentBounds}"));
         if (issues.Count > 0)
             report[name] = report.TryGetValue(name, out var existing) && existing is string s && s != "OK"
                 ? s + " | " + string.Join(" | ", issues)
                 : string.Join(" | ", issues);
         else if (!report.ContainsKey(name))
             report[name] = "OK";
-        return (overlaps.Count, truncations.Count);
+        return (overlaps.Count, truncations.Count, overflows.Count);
     }
 
     static void Shot(Form form, string path)

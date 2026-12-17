@@ -326,6 +326,72 @@ public class LayoutGateTests
         Assert.Equal("换行列", t.Control);
         Assert.True(t.NeededPx > t.HavePx);
     });
+
+    // ---------- v2.0.0 S5-a：门禁补盲（溢出 / 只读文本框可读性 / 原生横向滚动条） ----------
+
+    [Fact]
+    public void 溢出扫描_子控件越出父容器为正_干净布局为零() => StaRun(() =>
+    {
+        using var bad = new TestHostForm { Size = new Size(300, 200) };
+        var panel = new Panel { Location = new Point(10, 10), Size = new Size(200, 100) };
+        panel.Controls.Add(new Button { Text = "超宽", Location = new Point(150, 10), Size = new Size(120, 30) });   // 右缘 270 > 210
+        bad.Controls.Add(panel);
+        Assert.Equal(1, LayoutOverlapScanner.ScanOverflows(bad).Count);
+
+        using var clean = new TestHostForm { Size = new Size(300, 200) };
+        var panel2 = new Panel { Location = new Point(10, 10), Size = new Size(200, 100) };
+        panel2.Controls.Add(new Button { Location = new Point(20, 10), Size = new Size(120, 30) });
+        clean.Controls.Add(panel2);
+        Assert.Equal(0, LayoutOverlapScanner.ScanOverflows(clean).Count);
+    });
+
+    [Fact]
+    public void 溢出扫描_可滚动容器豁免() => StaRun(() =>
+    {
+        using var form = new TestHostForm { Size = new Size(300, 200) };
+        var scroll = new Panel { Location = new Point(10, 10), Size = new Size(200, 100), AutoScroll = true };
+        scroll.Controls.Add(new Button { Location = new Point(150, 10), Size = new Size(120, 30) });   // 视口外但可滚动
+        form.Controls.Add(scroll);
+        Assert.Equal(0, LayoutOverlapScanner.ScanOverflows(form).Count);
+    });
+
+    [Fact]
+    public void 可读性扫描_多行只读文本框不折行且无横向滚动条_违规_折行后不违规() => StaRun(() =>
+    {
+        using var form = new TestHostForm { Size = new Size(400, 300) };
+        var box = new TextBox
+        {
+            Multiline = true,
+            ReadOnly = true,
+            WordWrap = false,
+            ScrollBars = ScrollBars.Vertical,   // 只纵向：长行右半截永远看不到（v1.9.1 日志窗体的缺陷形态）
+            Location = new Point(10, 10),
+            Size = new Size(300, 100),
+        };
+        form.Controls.Add(box);
+        Assert.Contains(LayoutOverlapScanner.ScanTruncations(form), t => t.Control == box.Name + " 可读性" || t.Control.Contains("可读性"));
+
+        box.WordWrap = true;                     // 修复形态：折行
+        Assert.DoesNotContain(LayoutOverlapScanner.ScanTruncations(form), t => t.Control.Contains("可读性"));
+    });
+
+    [Fact]
+    public void 横向滚动条检测_列宽超宽时为真_放得下时为假() => StaRun(() =>
+    {
+        using var form = new TestHostForm { Size = new Size(300, 200) };
+        var list = new ListView { View = View.Details, Location = new Point(5, 5), Size = new Size(280, 150) };
+        list.Columns.Add("很宽的一列", 400);
+        form.Controls.Add(list);
+        _ = list.Handle;
+        form.Show();
+        Application.DoEvents();
+
+        Assert.True(LayoutOverlapScanner.HasHorizontalScrollBar(list), "列宽 400 超出客户宽，应有原生横向滚动条");
+
+        list.Columns[0].Width = 100;
+        Application.DoEvents();
+        Assert.False(LayoutOverlapScanner.HasHorizontalScrollBar(list), "列宽放得下后横向滚动条应消失");
+    });
 }
 
 public sealed class TestHostForm : Form
