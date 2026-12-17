@@ -914,6 +914,49 @@ public class SyncTaskRunnerTests : IDisposable
         Assert.Equal(1, Volatile.Read(ref fullPasses));   // 未回退全量
         Assert.False(string.IsNullOrEmpty(runner.Status.Live!.NextRetryHint));   // 继续按退避武装
     }
+
+    /// <summary>v1.8.1：复查通道此前只接取消异常，白名单外的文件系统异常会杀死 PassLoop
+    /// 后台线程（.NET 后台线程未处理异常=进程终止，托盘直接消失且不留日志）。兜底必须与
+    /// 全量/定点通道对齐：置错误状态、按退避继续，线程绝不允许带着未处理异常死亡。</summary>
+    [Fact]
+    public void 复查通道抛出非取消异常_置错误状态并按退避继续_不杀死线程()
+    {
+        var log = new CollectingLogger();
+        var probes = 0;
+        var scanError = new ScanError("vault", OnLocalSide: false, Reason: "网络错误");
+        using var runner = new SyncTaskRunner(Config(SyncMode.ToRemote, _local, _remote), DbPath(), log,
+            retryDelays: [TimeSpan.FromMilliseconds(150)],   // 短退避：让复查尽快到期
+            passOverride: _ => new SyncPassResult(0, 0, 0, 0, [], []) { ScanErrors = [scanError] },
+            probeOverride: (_, _) =>
+            {
+                Interlocked.Increment(ref probes);
+                throw new InvalidOperationException("复查时遇到意外的文件系统错误");
+            });
+        runner.Start();
+
+        Assert.True(WaitUntil(() => runner.Status.State == SyncTaskState.Error),
+            "复查异常应置错误状态并按退避继续（而不是让通道线程死亡、进程崩溃）");
+        Assert.True(WaitUntil(() => Volatile.Read(ref probes) >= 1), "复查入口应被走到");
+        Assert.Contains(log.Lines, l => l.StartsWith("ERROR") && l.Contains("复查异常"));
+        Assert.Contains("意外的文件系统错误", runner.Status.LastError);
+        Assert.Contains("自动重试", runner.Status.Live!.NextRetryHint);   // 已重新武装退避
+    }
+
+    /// <summary>v1.8.1：托盘「全部立即同步」此前对暂停任务是静默空操作（TriggerNow 内部直接
+    /// return），同一操作在主窗体却明确提示。TryTriggerNow 把「是否被接受」暴露给调用方。</summary>
+    [Fact]
+    public void TryTriggerNow_运行时接受_暂停与停止时拒绝()
+    {
+        using var runner = new SyncTaskRunner(Config(SyncMode.ToRemote, _local, _remote), DbPath());
+        Assert.False(runner.TryTriggerNow(), "未启动（停止）状态必须拒绝");
+
+        runner.Start();
+        Assert.True(WaitUntil(() => runner.Status.State == SyncTaskState.Idle));
+        Assert.True(runner.TryTriggerNow(), "运行中必须接受");
+
+        runner.Pause();
+        Assert.False(runner.TryTriggerNow(), "暂停状态必须拒绝（托盘据此提示用户先恢复）");
+    }
 }
 
 /// <summary>v1.7.6 定点重试的补充集成（真实 RetryFailed 语义，独立类避免与计数接缝测试互相干扰）。</summary>

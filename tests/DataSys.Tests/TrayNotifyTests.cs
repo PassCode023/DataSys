@@ -53,4 +53,40 @@ public class TrayNotifyTests
         Assert.Contains("异常", TrayContext.BuildTooltip(0, true, 0, 0, done: 0, total: 0, taskCount: 2));
         Assert.Contains("全部空闲", TrayContext.BuildTooltip(0, false, 0, 0, done: 0, total: 0, taskCount: 2));
     }
+
+    // ---------- v1.8.1：全部立即同步的暂停提示（旧实现对暂停任务静默空操作） ----------
+
+    [Fact]
+    public void 全部立即同步暂停提示_指明数量与恢复动作()
+    {
+        var one = TrayContext.BuildSyncNowPausedHint(1);
+        Assert.Contains("1", one);
+        Assert.Contains("已暂停", one);
+        Assert.Contains("恢复", one);
+
+        Assert.StartsWith("2 个任务已暂停", TrayContext.BuildSyncNowPausedHint(2));
+    }
+
+    // ---------- v1.8.1：配置损坏备份文件的定位（有备份必须提示用户，不再无声清空任务列表） ----------
+
+    [Fact]
+    public void 配置损坏备份_能定位最新备份_无备份返回空()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"datasync-traynotify-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            Assert.Null(TrayContext.FindCorruptedConfigBackup(dir));   // 无备份
+
+            var old = Path.Combine(dir, "tasks.json.bad-20260101-000000");
+            var newer = Path.Combine(dir, "tasks.json.bad-20260202-000000");
+            File.WriteAllText(old, "{}");
+            File.WriteAllText(newer, "{}");
+            Assert.Equal(newer, TrayContext.FindCorruptedConfigBackup(dir));   // 取最新一份
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
 }

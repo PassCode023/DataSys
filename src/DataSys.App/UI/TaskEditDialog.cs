@@ -44,12 +44,23 @@ public sealed class TaskEditDialog : Form
     private readonly Button _btnOk = new() { Text = "确定", AutoSize = true };
     private readonly Button _btnCancel = new() { Text = "取消", AutoSize = true };
 
+    private readonly HashSet<string> _takenNames = new(StringComparer.Ordinal);
+
     /// <summary>编辑后的配置（DialogResult.OK 时有效）。</summary>
     public SyncTaskConfig Config { get; private set; }
 
-    public TaskEditDialog(SyncTaskConfig? existing = null)
+    /// <summary>测试访问：数值夹取（越界手写配置不再炸「编辑」按钮）的两个代表字段。</summary>
+    internal NumericUpDown DebounceBox => _debounce;
+    internal NumericUpDown HistDaysBox => _histDays;
+
+    /// <param name="takenNames">已存在的任务名（v1.8.1 重名拦截：重名任务的第二个此前会被编排器
+    /// 静默跳过、永远不同步）。编辑时传入排除自身以外的全部任务名。</param>
+    public TaskEditDialog(SyncTaskConfig? existing = null, IEnumerable<string>? takenNames = null)
     {
         Config = existing ?? new SyncTaskConfig("新任务", SyncMode.Bidirectional, "", "");
+        if (takenNames is not null)
+            foreach (var n in takenNames)
+                _takenNames.Add(n);
 
         Text = existing is null ? "新增同步任务" : $"编辑任务：{existing.Name}";
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -271,18 +282,23 @@ public sealed class TaskEditDialog : Form
 
     private Control VersionsDaysRow()
     {
+        // v1.8.1：单位标签此前只锚定 Left（垂直居中），实测渲染掉到输入框下一行
+        // （输入框 y=513-534、标签 y=547-557，三次门禁一致，自动门禁不查这类错位）。
+        // 改为显式单行 + 标签顶部锚定：与输入框同行、文字与框内数字基线对齐。
         var panel = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 4,
+            RowCount = 1,
             AutoSize = true,
         };
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        var l1 = new Label { Text = "份数", AutoSize = true, Anchor = AnchorStyles.Left };
-        var l2 = new Label { Text = "天数", AutoSize = true, Anchor = AnchorStyles.Left };
+        panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var l1 = new Label { Text = "份数", AutoSize = true, Anchor = AnchorStyles.Left | AnchorStyles.Top, Margin = new Padding(6, 8, 3, 0) };
+        var l2 = new Label { Text = "天数", AutoSize = true, Anchor = AnchorStyles.Left | AnchorStyles.Top, Margin = new Padding(6, 8, 3, 0) };
         panel.Controls.Add(_histVersions, 0, 0);
         panel.Controls.Add(l1, 1, 0);
         panel.Controls.Add(_histDays, 2, 0);
@@ -303,14 +319,48 @@ public sealed class TaskEditDialog : Form
         _localPath.Text = Config.LocalPath;
         _remotePath.Text = Config.RemotePath;
         _enabled.Checked = Config.Enabled;
-        _debounce.Value = Config.DebounceMs;
-        _poll.Value = Config.PollIntervalSec;
-        _speedLimit.Value = Config.SpeedLimitKBps;
+        // 手写 tasks.json 的数值可能越出界面范围（如防抖 50ms）：直接赋值会让 NumericUpDown
+        // 抛 ArgumentOutOfRangeException，被全局处理器吞掉后表现为「编辑按钮点了没反应」（v1.8.1）
+        SetClamped(_debounce, Config.DebounceMs);
+        SetClamped(_poll, Config.PollIntervalSec);
+        SetClamped(_speedLimit, Config.SpeedLimitKBps);
+        SetClamped(_histVersions, Config.HistoryMaxVersions);
+        SetClamped(_histDays, Config.HistoryRetentionDays);
         _verifyAfterCopy.Checked = Config.VerifyAfterCopy;
         _enableHistory.Checked = Config.EnableHistory;
-        _histVersions.Value = Config.HistoryMaxVersions;
-        _histDays.Value = Config.HistoryRetentionDays;
         _exclude.Text = string.Join(Environment.NewLine, Config.ExcludePatterns);
+    }
+
+    private static void SetClamped(NumericUpDown box, long value)
+        => box.Value = Math.Clamp(value, (long)box.Minimum, (long)box.Maximum);
+
+    /// <summary>任务名查重（v1.8.1，纯函数）：与编排器字典同口径（区分大小写的精确重名）。
+    /// 重名任务的第二个会被编排器跳过、永远不同步——入口必须拦住。</summary>
+    internal static string? DuplicateNameError(string name, IReadOnlyCollection<string> takenNames)
+        => takenNames.Contains(name, StringComparer.Ordinal)
+            ? $"已存在同名任务「{name}」，请换一个任务名。"
+            : null;
+
+    /// <summary>本地/远程路径配对校验（v1.8.1，纯函数）：两者相同或互相嵌套（含一个是另一个的
+    /// 子目录、以及一方是盘符根）时同步永不收敛/语义未定义，入口直接拦截。返回 null = 通过。</summary>
+    internal static string? ValidatePathPair(string localPath, string remotePath)
+    {
+        string norm;
+        try
+        {
+            norm = Path.GetFullPath(localPath).TrimEnd('\\', '/');
+            var remote = Path.GetFullPath(remotePath).TrimEnd('\\', '/');
+            if (string.Equals(norm, remote, StringComparison.OrdinalIgnoreCase))
+                return "本地路径与远程路径不能相同，请选择两个不同的目录。";
+            if (remote.StartsWith(norm + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                || norm.StartsWith(remote + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                return "本地路径与远程路径互相嵌套（一个是另一个的子目录），同步无法收敛，请选择两个独立的目录。";
+            return null;
+        }
+        catch (Exception)
+        {
+            return "路径格式无效，请检查本地与远程路径。";
+        }
     }
 
     private void OnOk()
@@ -318,6 +368,14 @@ public sealed class TaskEditDialog : Form
         if (string.IsNullOrWhiteSpace(_name.Text))
         {
             MessageBox.Show(this, "任务名不能为空。", "校验", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            _name.Focus();
+            _name.SelectAll();
+            return;
+        }
+        var nameError = DuplicateNameError(_name.Text.Trim(), _takenNames);
+        if (nameError is not null)
+        {
+            MessageBox.Show(this, nameError, "校验", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             _name.Focus();
             _name.SelectAll();
             return;
@@ -332,6 +390,13 @@ public sealed class TaskEditDialog : Form
         {
             MessageBox.Show(this, "远程路径不能为空。", "校验", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             _remotePath.Focus();
+            return;
+        }
+        var pathError = ValidatePathPair(_localPath.Text.Trim(), _remotePath.Text.Trim());
+        if (pathError is not null)
+        {
+            MessageBox.Show(this, pathError, "校验", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            _localPath.Focus();
             return;
         }
 

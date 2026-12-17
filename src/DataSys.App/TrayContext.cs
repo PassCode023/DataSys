@@ -57,7 +57,7 @@ public sealed class TrayContext : ApplicationContext
         };
         menu.Items.Add(autostartItem);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("全部立即同步", null, (_, _) => { foreach (var t in _orchestrator.Tasks) t.TriggerNow(); });
+        menu.Items.Add("全部立即同步", null, (_, _) => SyncNowAll());
         menu.Items.Add("全部暂停", null, (_, _) => { foreach (var t in _orchestrator.Tasks) t.Pause(); });
         menu.Items.Add("全部恢复", null, (_, _) => { foreach (var t in _orchestrator.Tasks) t.Resume(); });
         menu.Items.Add("同步结果明细", null, (_, _) => ShowResultForm());
@@ -102,8 +102,17 @@ public sealed class TrayContext : ApplicationContext
             ShowBalloon($"{failures.Sum(f => f.Failed)} 个动作暂未完成，已自动重试（详情见主窗体）", ToolTipIcon.Warning);
         };
 
-        Application.ThreadException += (_, e) => _log.Error($"UI 异常：{e.Exception.Message}");
+        Application.ThreadException += (_, e) =>
+        {
+            _log.Error($"UI 异常：{e.Exception.Message}");   // 日志保留原始异常便于排查
+            // v1.8.1：异常必须让用户看见（旧实现只记日志——「编辑」按钮点了没反应这类问题用户毫无线索）
+            MessageBox.Show(FailureText.Notice("界面操作出错", e.Exception), "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        };
         TaskScheduler.UnobservedTaskException += (_, e) => { e.SetObserved(); _log.Error($"后台任务异常：{e.Exception.Message}"); };
+        // v1.8.1：进程级未处理异常（后台线程崩溃路径）在进程终止前至少留一条日志——
+        // 旧实现托盘直接消失且日志里毫无痕迹，外部完全无从排查
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            _log.Error($"进程级未处理异常（{(e.IsTerminating ? "进程即将退出" : "继续运行")}）：{e.ExceptionObject}");
 
         try
         {
@@ -114,10 +123,51 @@ public sealed class TrayContext : ApplicationContext
             _log.Error($"启动编排器失败：{ex.Message}");   // 日志保留原始异常便于排查
             MessageBox.Show(FailureText.Notice("启动同步任务失败", ex), "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
+        NotifyCorruptedConfig();   // v1.8.1：配置损坏按空配置启动时必须告知用户（旧实现任务全消失却无提示）
 
         // --tray（开机自启路径）静默进托盘；正常启动展示管理器便于配置
         if (!Environment.GetCommandLineArgs().Contains("--tray"))
             ShowMain();
+    }
+
+    /// <summary>托盘「全部立即同步」（v1.8.1）：暂停中的任务此前被静默忽略（同一操作在主窗体
+    /// 有明确提示，口径不一）。现在拒绝时气泡告知「先恢复」，与主窗体 PausedSyncHint 同口径。</summary>
+    private void SyncNowAll()
+    {
+        var pausedCount = _orchestrator.Tasks.Count(t => !t.TryTriggerNow() && t.Status.State == SyncTaskState.Paused);
+        if (pausedCount > 0)
+            ShowBalloon(BuildSyncNowPausedHint(pausedCount), ToolTipIcon.Warning);
+    }
+
+    /// <summary>全部立即同步被暂停任务拒绝时的气泡文案（纯函数，测试锁定）。</summary>
+    internal static string BuildSyncNowPausedHint(int pausedCount)
+        => $"{pausedCount} 个任务已暂停，请先「全部恢复」后再立即同步";
+
+    /// <summary>配置损坏自愈的用户提示（v1.8.1）：Load 发现损坏会备份 .bad-原件并按空配置启动——
+    /// 旧实现任务列表全空却毫无提示，用户以为任务被删了。有备份文件时明确告知去哪找回。
+    /// 纯函数定位备份文件，测试锁定；弹窗仅在托盘启动路径触发。</summary>
+    internal static string? FindCorruptedConfigBackup(string dataRoot)
+    {
+        try
+        {
+            return Directory.GetFiles(dataRoot, "tasks.json.bad-*")
+                .OrderByDescending(f => f, StringComparer.Ordinal)
+                .FirstOrDefault();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void NotifyCorruptedConfig()
+    {
+        var backup = FindCorruptedConfigBackup(AppPaths.Root);
+        if (backup is null) return;
+        MessageBox.Show(
+            $"任务配置文件损坏，原文件已备份为「{Path.GetFileName(backup)}」，本次按空任务启动。\n" +
+            "可以从备份文件找回任务配置（文本文件，可手动改回 tasks.json）。",
+            "配置文件已损坏", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
     private void ShowBalloon(string text, ToolTipIcon icon, string? title = null)

@@ -130,7 +130,7 @@ public static class SyncPass
         var actions = SyncDiffer.Diff(mode, baseline, local, remote);
         actions.RemoveAll(a => unreadable.Covers(a.RelPath)
                               || (a.ToPath is not null && unreadable.Covers(a.ToPath)));   // 改名：旧路径与新路径都不许碰未知子树
-        var executed = SyncExecutor.Execute(actions, localRoot, remoteRoot, store, options) with
+        var executed = SyncExecutor.Execute(actions, localRoot, remoteRoot, store, options, baseline.Keys) with
         {
             ScannedEntries = scanned,
             ScanErrors = scanErrors,
@@ -289,7 +289,7 @@ public static class SyncPass
         // 只允许清理自己核实过的路径：不传 candidatePaths 会把「不在子集里」的全部基线当成遗留误删
         CleanupBaseline(mode, store, baseline, local.Keys, remote.Keys, unknown, diffCandidates);
         var actions = SyncDiffer.DiffPaths(mode, baseline, local, remote, diffCandidates);
-        var executed = SyncExecutor.Execute(actions, localRoot, remoteRoot, store, options);
+        var executed = SyncExecutor.Execute(actions, localRoot, remoteRoot, store, options, baseline.Keys);
 
         var log = new List<string>();
         if (carried.Count > 0)

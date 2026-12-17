@@ -55,6 +55,8 @@ public static class LayoutOverlapScanner
 
             if (c is DataGridView grid)
                 ScanGridCells(container, grid, results);   // 网格自身没有 Text，截断发生在单元格：单独度量
+            else if (c is ListView list && list.View == View.Details && list.Columns.Count > 0)
+                ScanListColumns(container, list, results); // v1.8.1：列表列宽合计超出可用宽即报
             else if (!string.IsNullOrWhiteSpace(c.Text))
             {
                 // 静态文本控件按各自规则实测：Label 允许折行（按宽度约束量所需高度），
@@ -120,6 +122,22 @@ public static class LayoutOverlapScanner
                     results.Add(new Truncation(GetPath(container), column.HeaderText, text, wanted, have));
             }
         }
+    }
+
+    /// <summary>
+    /// ListView 列宽合计（v1.8.1）：任务列表六列固定宽度曾合计约 950px、超出窗口可用宽——
+    /// 「上次同步」末位在默认尺寸被右缘切掉、「状态」在最小尺寸被切，而 Label/Button 截断
+    /// 扫描与重叠扫描都查不到 ListView 列。列宽合计超出「控件可用宽 − 纵向滚动条余量」即报。
+    /// </summary>
+    private static void ScanListColumns(Control container, ListView list, List<Truncation> results)
+    {
+        var total = 0;
+        foreach (ColumnHeader col in list.Columns)
+            total += col.Width;
+        var available = list.ClientSize.Width - SystemInformation.VerticalScrollBarWidth;
+        if (total > available)
+            results.Add(new Truncation(GetPath(container), DisplayName(list) + " 列宽",
+                $"全部 {list.Columns.Count} 列合计 {total}px", total, available));
     }
 
     public static IReadOnlyList<Overlap> Scan(Control root)

@@ -44,9 +44,17 @@ public sealed class SyncOrchestrator : IDisposable
         List<SyncTaskConfig> configs;
         lock (_gate) configs = TaskConfigStore.Load(_configPath);
 
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var config in configs)
         {
             if (!config.Enabled) continue;
+            // 重名防线（v1.8.1）：字典键冲突的第二个任务此前被静默跳过（连日志都没有），
+            // 用户看到「任务在列表里却永远不同步」。这里至少把事实写进日志；界面入口另有校验拦截。
+            if (!seen.Add(config.Name))
+            {
+                _log.Warn($"配置里有重名任务「{config.Name}」，只启动第一个，其余同名任务已忽略（请检查 tasks.json）");
+                continue;
+            }
             lock (_gate)
             {
                 if (_runners.ContainsKey(config.Name)) continue;

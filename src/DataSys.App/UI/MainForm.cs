@@ -162,13 +162,17 @@ public sealed class MainForm : Form
         _list.MouseMove += (_, e) => ShowListTooltip(e.Location);
         _list.SmallImageList = CreateStateImageList();
         _list.Columns.AddRange([
-            new ColumnHeader { Text = "任务名", Width = 120 },
-            new ColumnHeader { Text = "模式", Width = 130 },
-            new ColumnHeader { Text = "本地路径", Width = 190 },
-            new ColumnHeader { Text = "远程路径", Width = 190 },
-            new ColumnHeader { Text = "状态", Width = StatusColumnWidth(_list.Font) },
-            new ColumnHeader { Text = "上次同步", Width = 130 },
+            new ColumnHeader { Text = "任务名" },
+            new ColumnHeader { Text = "模式" },
+            new ColumnHeader { Text = "本地路径" },
+            new ColumnHeader { Text = "远程路径" },
+            new ColumnHeader { Text = "状态" },
+            new ColumnHeader { Text = "上次同步" },
         ]);
+        // v1.8.1：列宽按窗口可用宽动态分配（ComputeColumnWidths），窗口缩放跟随；
+        // 固定列宽合计超窗口可用宽曾把「上次同步/状态」切出可视区
+        ApplyColumnWidths();
+        _list.ClientSizeChanged += (_, _) => ApplyColumnWidths();
 
         // 底部状态栏
         var status = new StatusStrip();
@@ -263,13 +267,13 @@ public sealed class MainForm : Form
 
     private async void AddTask()
     {
-        using var dialog = new TaskEditDialog();
+        using var dialog = new TaskEditDialog(null, _configs.Select(c => c.Name));
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
-        SaveConfigWith(configs =>
+        if (!SaveConfigWith(configs =>
         {
             configs.Add(dialog.Config);
             return true;
-        });
+        })) return;   // 写盘失败已在弹窗说明，任务未变更，不重载
         await ReloadOrWarnAsync();
         RefreshRows();
         // 新任务自动勾选+选中：列表里立即可见「已选定」，「立即同步」无需再手动勾选
@@ -325,16 +329,16 @@ public sealed class MainForm : Form
         var config = _configs.FirstOrDefault(c => c.Name == name);
         if (config is null) return;
 
-        using var dialog = new TaskEditDialog(config);
+        using var dialog = new TaskEditDialog(config, _configs.Where(c => c.Name != config.Name).Select(c => c.Name));
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
         var edited = dialog.Config;
-        SaveConfigWith(configs =>
+        if (!SaveConfigWith(configs =>
         {
             var idx = configs.FindIndex(c => c.Name == name);
             if (idx < 0) return false;
             configs[idx] = edited;
             return true;
-        });
+        })) return;   // 写盘失败已在弹窗说明，任务未变更，不重载
         await ReloadOrWarnAsync();
         RefreshRows();
     }
@@ -347,16 +351,22 @@ public sealed class MainForm : Form
         if (MessageBox.Show(this, $"确定删除任务「{name}」吗？（同步目录中的文件不受影响）",
                 "删除确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
 
-        SaveConfigWith(configs =>
+        if (!SaveConfigWith(configs =>
         {
             var idx = configs.FindIndex(c => c.Name == name);
             if (idx < 0) return false;
             configs.RemoveAt(idx);
             return true;
-        });
+        })) return;   // 写盘失败已在弹窗说明，任务未变更，不重载
         await ReloadOrWarnAsync();
         RefreshRows();
     }
+
+    /// <summary>暂停/恢复按钮文案（v1.8.1，纯函数）：与实际动作取同一个任务——旧实现文案只在
+    /// 有点选行时刷新，而动作会回退到勾选项，仅勾选一个已暂停任务时按钮显示「暂停」、
+    /// 点击实际执行「恢复」，文案与动作相反。</summary>
+    internal static string PauseResumeButtonText(SyncTaskState state)
+        => state == SyncTaskState.Paused ? "恢复" : "暂停";
 
     private void SyncNowSelected()
     {
@@ -438,12 +448,26 @@ public sealed class MainForm : Form
 
     private List<SyncTaskConfig> LoadConfigs() => _configs = TaskConfigStore.Load(AppPaths.ConfigPath);
 
-    private void SaveConfigWith(Func<List<SyncTaskConfig>, bool> mutate)
+    /// <summary>保存配置。返回是否成功（v1.8.1）：写盘失败（磁盘满/只读/被占用）时弹窗说明并
+    /// 返回 false——旧实现只写文件日志，对话框已关闭、任务无变化，界面零反馈；调用方据此
+    /// 跳过重载，缓存回读磁盘现状保持一致。</summary>
+    private bool SaveConfigWith(Func<List<SyncTaskConfig>, bool> mutate)
     {
         var configs = LoadConfigs();
-        if (!mutate(configs)) return;
-        TaskConfigStore.Save(AppPaths.ConfigPath, configs);
+        if (!mutate(configs)) return false;
+        try
+        {
+            TaskConfigStore.Save(AppPaths.ConfigPath, configs);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, FailureText.Notice("保存任务配置失败，任务未变更", ex),
+                "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            LoadConfigs();   // 回读磁盘现状：缓存不得停留在未写成功的清单上
+            return false;
+        }
         _configs = configs;   // 保存后同步缓存：定时刷新不再重读 tasks.json
+        return true;
     }
 
     /// <summary>状态图标：运行中=绿色箭头，暂停=黄色双竖条，已停止=红色圆圈，异常=红圈叹号（与状态文字同行互补）。</summary>
@@ -551,6 +575,30 @@ public sealed class MainForm : Form
         => Math.Max(90, TextRenderer.MeasureText("等待文件变化（9999 项待重试）", font,
             new Size(int.MaxValue, int.MaxValue),
             TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width + 12);
+
+    /// <summary>任务列表列宽方案（v1.8.1，纯函数）：固定列按实际渲染度量，路径两列平分剩余宽度
+    /// （下限 60px，再窄靠悬浮提示+横向滚动）。旧实现六列固定宽度合计约 950px，超出窗口可用宽——
+    /// 默认 960 宽下「上次同步」末位被右缘切掉、最小 720 宽下「状态」被切；布局门禁不查 ListView，
+    /// 截图目检+像素测量才发现。保证「状态」「上次同步」在最小窗口宽下也完整可见。</summary>
+    internal static int[] ComputeColumnWidths(int clientWidth, Font font)
+    {
+        int Fixed(string text) => TextRenderer.MeasureText(text, font, new Size(int.MaxValue, int.MaxValue),
+            TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width + 12;
+        const int nameWidth = 110;   // 任务名无自然上限：固定值+悬浮提示（v1.7.3）
+        var modeWidth = Fixed("本地同步（远→本）");
+        var statusWidth = StatusColumnWidth(font);
+        var lastSyncWidth = Math.Max(Fixed("上次同步"), Fixed("2000-01-01 00:00:00"));
+        var remaining = clientWidth - SystemInformation.VerticalScrollBarWidth - nameWidth - modeWidth - statusWidth - lastSyncWidth;
+        var pathWidth = Math.Clamp(remaining / 2, 60, 100_000);
+        return [nameWidth, modeWidth, pathWidth, pathWidth, statusWidth, lastSyncWidth];
+    }
+
+    private void ApplyColumnWidths()
+    {
+        var widths = ComputeColumnWidths(_list.ClientSize.Width, _list.Font);
+        for (var i = 0; i < widths.Length && i < _list.Columns.Count; i++)
+            _list.Columns[i].Width = widths[i];
+    }
 
     private static string StateName(SyncTaskState state) => state switch
     {
@@ -764,11 +812,8 @@ public sealed class MainForm : Form
                 configs.Count(c => _orchestrator?.Find(c.Name)?.Status.State == SyncTaskState.Syncing),
                 configs.Count(c => _orchestrator?.Find(c.Name)?.Status.State == SyncTaskState.Paused),
                 configs.Count(c => _orchestrator?.Find(c.Name)?.Status.State == SyncTaskState.Error));
-            if (_list.SelectedItems.Count > 0)
-            {
-                var runner = SelectedRunner();
-                _btnPauseResume.Text = runner?.Status.State == SyncTaskState.Paused ? "恢复" : "暂停";
-            }
+            // v1.8.1：文案与动作取同一个任务（SelectedRunner = 点选优先、勾选回退，与 PauseResumeSelected 同源）
+            _btnPauseResume.Text = PauseResumeButtonText(SelectedRunner()?.Status.State ?? SyncTaskState.Idle);
         }
         finally
         {

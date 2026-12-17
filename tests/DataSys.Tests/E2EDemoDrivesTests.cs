@@ -6,15 +6,17 @@ using DataSys.Core.Runtime;
 namespace DataSys.Tests;
 
 /// <summary>
-/// 端到端验收（真实盘符沙盒）：D:\DataSysDemo\Local ↔ E:\DataSysDemo\Remote，
-/// 覆盖三种同步模式 + rename 追踪 + 哈希校验 + 历史版本。机器须有 D、E 两个盘符，缺一自动跳过。
+/// 端到端验收（%TEMP% 沙盒）：本地 ↔ 远程两个目录跑真实引擎 + 真实 FileSystemWatcher，
+/// 覆盖三种同步模式 + rename 追踪 + 哈希校验 + 历史版本 + 目录删除保护（v1.8.1）。
+/// v1.8.1 起不再使用固定真实盘根目录（旧 D:\DataSysDemo / E:\DataSysDemo 会清空那里的一切
+/// 现存文件、Dispose 还整树删除，且无 D/E 盘的机器直接失败）——全部落 %TEMP% 测试沙盒，
+/// 随 Dispose 清理（旧实现每跑一次在 %TEMP% 漏 5 个 e2e-* 目录从不清理）。
 /// </summary>
 public class E2EDemoDrivesTests : IDisposable
 {
-    private const string LocalRoot = @"D:\DataSysDemo\Local";
-    private const string RemoteRoot = @"E:\DataSysDemo\Remote";
-
-    public static readonly bool DrivesAvailable = Directory.Exists("D:\\") && Directory.Exists("E:\\");
+    private readonly string _root = Path.Combine(Path.GetTempPath(), $"datasync-e2e-{Guid.NewGuid():N}");
+    private string LocalRoot => Path.Combine(_root, "Local");
+    private string RemoteRoot => Path.Combine(_root, "Remote");
 
     private static bool WaitUntil(Func<bool> condition, int timeoutMs = 20000)
     {
@@ -28,39 +30,33 @@ public class E2EDemoDrivesTests : IDisposable
         return Safe();
     }
 
-    private static string L(string rel) => Path.Combine(LocalRoot, rel.Replace('/', '\\'));
-    private static string R(string rel) => Path.Combine(RemoteRoot, rel.Replace('/', '\\'));
+    private string L(string rel) => Path.Combine(LocalRoot, rel.Replace('/', '\\'));
+    private string R(string rel) => Path.Combine(RemoteRoot, rel.Replace('/', '\\'));
 
     public E2EDemoDrivesTests()
     {
-        Assert.True(DrivesAvailable, "端到端验收需要本机具备 D 盘与 E 盘");
         Directory.CreateDirectory(LocalRoot);
         Directory.CreateDirectory(RemoteRoot);
-        foreach (var dir in new[] { LocalRoot, RemoteRoot })
-            foreach (var file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
-                File.Delete(file);
     }
 
     public void Dispose()
     {
-        try { Directory.Delete(@"D:\DataSysDemo", recursive: true); } catch { }
-        try { Directory.Delete(@"E:\DataSysDemo", recursive: true); } catch { }
+        try { Directory.Delete(_root, recursive: true); } catch { }
     }
 
-    private static SyncTaskRunner NewRunner(SyncMode mode, string stateDir) =>
+    private SyncTaskRunner NewRunner(SyncMode mode, string stateTag) =>
         new(new SyncTaskConfig("E2E", mode, LocalRoot, RemoteRoot)
         {
             DebounceMs = 200,
             PollIntervalSec = 3600,
         },
-        Path.Combine(stateDir, "state.db"),
-        new FileSyncLogger(Path.Combine(stateDir, "logs")));
+        Path.Combine(_root, stateTag, "state.db"),
+        new FileSyncLogger(Path.Combine(_root, stateTag, "logs")));
 
     [Fact]
     public void E2E_双向模式_实时互传与删除传播()
     {
-        var stateDir = Path.Combine(Path.GetTempPath(), $"e2e-{Guid.NewGuid():N}");
-        using var runner = NewRunner(SyncMode.Bidirectional, stateDir);
+        using var runner = NewRunner(SyncMode.Bidirectional, "state-bidirectional");
         runner.Start();
         Assert.True(WaitUntil(() => runner.Status.State == SyncTaskState.Idle));
 
@@ -95,8 +91,7 @@ public class E2EDemoDrivesTests : IDisposable
     [Fact]
     public void E2E_本地同步模式_远收发_本地变动不影响远程()
     {
-        var stateDir = Path.Combine(Path.GetTempPath(), $"e2e-{Guid.NewGuid():N}");
-        using var runner = NewRunner(SyncMode.ToLocal, stateDir);
+        using var runner = NewRunner(SyncMode.ToLocal, "state-tolocal");
         runner.Start();
         Assert.True(WaitUntil(() => runner.Status.State == SyncTaskState.Idle));
 
@@ -118,8 +113,7 @@ public class E2EDemoDrivesTests : IDisposable
     [Fact]
     public void E2E_远程同步模式_本发收_远程变动不影响本地()
     {
-        var stateDir = Path.Combine(Path.GetTempPath(), $"e2e-{Guid.NewGuid():N}");
-        using var runner = NewRunner(SyncMode.ToRemote, stateDir);
+        using var runner = NewRunner(SyncMode.ToRemote, "state-toremote");
         runner.Start();
         Assert.True(WaitUntil(() => runner.Status.State == SyncTaskState.Idle));
 
@@ -135,11 +129,33 @@ public class E2EDemoDrivesTests : IDisposable
         Assert.True(WaitUntil(() => !File.Exists(R("备份数据.bin"))), "本地删除应传播远程");
     }
 
+    /// <summary>v1.8.1（P0）：源端删除整个文件夹时，目标端该文件夹内的自建文件必须保留——
+    /// 旧实现 Directory.Delete(recursive) 把它连带删除且不进历史库（评估探针实锤后整改）。</summary>
+    [Fact]
+    public void E2E_源端删除整个文件夹_目标端自建文件保留()
+    {
+        using var runner = NewRunner(SyncMode.ToRemote, "state-dirdelete");
+        runner.Start();
+        Assert.True(WaitUntil(() => runner.Status.State == SyncTaskState.Idle));
+
+        Directory.CreateDirectory(L("资料"));
+        File.WriteAllText(L("资料/同步内容.txt"), "synced");
+        Assert.True(WaitUntil(() => File.ReadAllText(R("资料/同步内容.txt")) == "synced"));
+
+        File.WriteAllText(R("资料/远程自建.txt"), "remote-only");
+        Thread.Sleep(2500);   // 让自建文件的监听事件消化完（它不应被同步走）
+
+        Directory.Delete(L("资料"), true);   // 源端删除整个文件夹
+
+        Assert.True(WaitUntil(() => !File.Exists(R("资料/同步内容.txt"))), "已同步内容应随源端删除");
+        Assert.True(File.Exists(R("资料/远程自建.txt")), "目标端自建文件必须保留（v1.8.1 目录删除保护）");
+        Assert.True(Directory.Exists(R("资料")), "还有自建内容时文件夹必须保留");
+    }
+
     [Fact]
     public void E2E_rename追踪_对端移动而非重拷()
     {
-        var stateDir = Path.Combine(Path.GetTempPath(), $"e2e-{Guid.NewGuid():N}");
-        using var runner = NewRunner(SyncMode.Bidirectional, stateDir);
+        using var runner = NewRunner(SyncMode.Bidirectional, "state-rename");
         runner.Start();
         Assert.True(WaitUntil(() => runner.Status.State == SyncTaskState.Idle));
 
@@ -156,7 +172,6 @@ public class E2EDemoDrivesTests : IDisposable
     [Fact]
     public void E2E_冲突场景_新者胜且败方有冲突副本与历史存档()
     {
-        var stateDir = Path.Combine(Path.GetTempPath(), $"e2e-{Guid.NewGuid():N}");
         var t = new DateTime(2026, 11, 10, 8, 0, 0, DateTimeKind.Utc);
 
         // 先各自落一份同名文件再启动（首同步即冲突：本地更新）
@@ -165,14 +180,14 @@ public class E2EDemoDrivesTests : IDisposable
         File.WriteAllText(R("合同.txt"), "remote-older");
         File.SetLastWriteTimeUtc(R("合同.txt"), t.AddHours(1));
 
-        using var runner = NewRunner(SyncMode.Bidirectional, stateDir);
+        using var runner = NewRunner(SyncMode.Bidirectional, "state-conflict");
         runner.Start();
 
         Assert.True(WaitUntil(() => File.ReadAllText(R("合同.txt")) == "local-newest"), "本地（较新）应胜出");
         Assert.True(WaitUntil(() => Directory.GetFiles(RemoteRoot, "合同.conflict-*.txt").Length == 1),
             "远程应留下旧版冲突副本");
         Assert.True(WaitUntil(() => Directory.GetFiles(
-                Path.Combine(stateDir, "history", "E2E"), "合同.*.txt").Length == 1),
+                Path.Combine(_root, "state-conflict", "history", "E2E"), "合同.*.txt").Length == 1),
             "历史库应存档败方旧版");
     }
 }

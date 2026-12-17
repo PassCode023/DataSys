@@ -25,7 +25,8 @@ internal static class TestBootstrap
     }
 
     /// <summary>
-    /// 清扫 %TEMP% 下超过 1 小时没改动过的 datasync-* 文件/目录。留一小时余量：
+    /// 清扫 %TEMP% 下超过 1 小时没改动过的测试遗留物（datasync-* 与 v1.8.1 前的 e2e-*——
+    /// 旧 E2EDemoDrivesTests 每跑一次漏 5 个从不清理）。留一小时余量：
     /// 另一个测试进程可能正在运行，它的临时文件必须原样保留。
     /// </summary>
     private static void SweepStaleTestArtifacts()
@@ -35,7 +36,9 @@ internal static class TestBootstrap
         {
             var cutoff = DateTime.UtcNow.AddHours(-1);
             // 先取完整清单再删：边枚举边删除会让目录枚举提前结束、漏掉条目
-            foreach (var path in Directory.GetFileSystemEntries(Path.GetTempPath(), "datasync-*"))
+            var paths = Directory.GetFileSystemEntries(Path.GetTempPath(), "datasync-*")
+                .Concat(Directory.GetFileSystemEntries(Path.GetTempPath(), "e2e-*"));
+            foreach (var path in paths)
             {
                 try
                 {

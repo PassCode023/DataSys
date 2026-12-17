@@ -81,12 +81,7 @@ static class Program
         var totalSizeOverflows = 0;
         foreach (var (name, form) in forms)
         {
-            form.PerformLayout();
-            var overlaps = LayoutOverlapScanner.Scan(form);
-            totalOverlaps += overlaps.Count;
-            var truncations = LayoutOverlapScanner.ScanTruncations(form);
-            totalTruncations += truncations.Count;
-
+            // 小屏红线：默认尺寸必须放进预算工作区（最小尺寸红线由 MinimumSize 属性检查）
             var sizeIssues = new List<string>();
             if (form.Size.Width > MaxFitWidth || form.Size.Height > MaxFitHeight)
                 sizeIssues.Add($"默认尺寸 {form.Size.Width}x{form.Size.Height} 超出小屏预算 {MaxFitWidth}x{MaxFitHeight}");
@@ -95,19 +90,18 @@ static class Program
                 sizeIssues.Add($"最小尺寸 {min.Width}x{min.Height} 超出小屏预算 {MaxFitWidth}x{MaxFitHeight}");
             totalSizeOverflows += sizeIssues.Count;
 
+            // v1.8.1：默认与最小尺寸都做三项扫描——旧实现最小尺寸只截图不自动扫描，
+            // 只在用户把窗口缩到最小时出现的截断/溢出门禁看不见
+            form.PerformLayout();
+            var (ov1, tr1) = ScanAndCollect(name, form, "默认", sizeIssues, report);
             Shot(form, Path.Combine(outDir, $"{name}.png"));          // 常规尺寸
             form.Size = form.MinimumSize;
             form.PerformLayout();
+            var (ov2, tr2) = ScanAndCollect(name, form, "最小", [], report);
             Shot(form, Path.Combine(outDir, $"{name}-min.png"));      // 最小尺寸（红线要求目检）
 
-            report[name] = overlaps.Count == 0 && truncations.Count == 0 && sizeIssues.Count == 0
-                ? "OK"
-                : string.Join(" | ",
-                    overlaps.Select(o =>
-                        $"{o.Container}: [{o.ControlA}] × [{o.ControlB}] @ {o.Intersection}")
-                    .Concat(truncations.Select(t =>
-                        $"{t.Container}: [{t.Control}] 文字放不下（需 {t.NeededPx}px / 有 {t.HavePx}px）「{t.Text}」"))
-                    .Concat(sizeIssues));
+            totalOverlaps += ov1 + ov2;
+            totalTruncations += tr1 + tr2;
         }
 
         report["layout_overlap_count"] = totalOverlaps;
@@ -117,6 +111,26 @@ static class Program
         Console.WriteLine(json);
         File.WriteAllText(Path.Combine(outDir, "layout-report.json"), json);
         return totalOverlaps == 0 && totalTruncations == 0 && totalSizeOverflows == 0 ? 0 : 1;
+    }
+
+    /// <summary>对一个窗体尺寸跑重叠/截断扫描，问题明细（带尺寸标签）累计进报告；返回计数。</summary>
+    static (int Overlaps, int Truncations) ScanAndCollect(string name, Form form, string sizeTag,
+        List<string> extraIssues, Dictionary<string, object> report)
+    {
+        var issues = new List<string>(extraIssues);
+        var overlaps = LayoutOverlapScanner.Scan(form);
+        var truncations = LayoutOverlapScanner.ScanTruncations(form);
+        issues.AddRange(overlaps.Select(o =>
+            $"{sizeTag}重叠 {o.Container}: [{o.ControlA}] × [{o.ControlB}] @ {o.Intersection}"));
+        issues.AddRange(truncations.Select(t =>
+            $"{sizeTag}截断 {t.Container}: [{t.Control}] 文字放不下（需 {t.NeededPx}px / 有 {t.HavePx}px）「{t.Text}」"));
+        if (issues.Count > 0)
+            report[name] = report.TryGetValue(name, out var existing) && existing is string s && s != "OK"
+                ? s + " | " + string.Join(" | ", issues)
+                : string.Join(" | ", issues);
+        else if (!report.ContainsKey(name))
+            report[name] = "OK";
+        return (overlaps.Count, truncations.Count);
     }
 
     static void Shot(Form form, string path)

@@ -5,6 +5,8 @@ using DataSys.Core.Runtime;
 
 namespace DataSys.Tests;
 
+/// <summary>设置静态接缝 RunnerFactoryOverride（全局生效），必须与其他接缝使用者串行。</summary>
+[Collection("ui-serial")]
 public class SyncOrchestratorTests : IDisposable
 {
     private readonly string _cfgPath = Path.Combine(Path.GetTempPath(), $"datasync-orch-{Guid.NewGuid():N}.json");
@@ -98,6 +100,28 @@ public class SyncOrchestratorTests : IDisposable
         {
             SyncOrchestrator.RunnerFactoryOverride = null;
         }
+    }
+
+    /// <summary>v1.8.1：配置里出现重名任务时只启动第一个，其余忽略并写日志——
+    /// 旧实现在字典键冲突处静默 continue（连日志都没有），用户看到「任务在列表里却永远不同步」。</summary>
+    [Fact]
+    public void 配置重名任务_只启动第一个_不崩溃不重复()
+    {
+        TaskConfigStore.Save(_cfgPath,
+        [
+            new("重复", SyncMode.ToRemote, _la, _ra),
+            new("重复", SyncMode.ToRemote, _lb, _rb),   // 同名：第二个必须被忽略（否则字典键冲突被静默吞掉）
+        ]);
+        using var orch = new SyncOrchestrator(_cfgPath, _stateDir);
+
+        orch.StartAll();
+        File.WriteAllText(Path.Combine(_la, "a.txt"), "A");
+
+        Assert.True(WaitUntil(() => File.Exists(Path.Combine(_ra, "a.txt"))), "第一个同名任务应正常运行");
+        File.WriteAllText(Path.Combine(_lb, "b.txt"), "B");
+        Thread.Sleep(800);
+        Assert.False(File.Exists(Path.Combine(_rb, "b.txt")), "第二个同名任务不得启动");
+        Assert.Single(orch.Tasks.Where(t => t.Name == "重复"));
     }
 
     public void Dispose()

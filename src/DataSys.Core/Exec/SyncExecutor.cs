@@ -114,8 +114,13 @@ public static class SyncExecutor
     /// 测试借它在复制窗口内追加源文件）。生产代码不得设置。</summary>
     internal static Action<string>? CopyStabilityHook;
 
+    /// <summary>执行动作清单。<paramref name="baselinePaths"/> = 本轮基线快照的全部相对路径
+    /// （v1.8.1 目录级删除保护用）：目录删除只删其中「已知」的子项，删完仍有剩余内容则整个
+    /// 文件夹保留——目标自建文件/冲突副本/排除文件不得被递归删除连带带走。null = 无基线视图，
+    /// 目录按全部未知内容处理（保守保留）。生产调用方（SyncPass.Run/RetryFailed）总是传入。</summary>
     public static SyncPassResult Execute(IReadOnlyList<ActionItem> actions,
-        string localRoot, string remoteRoot, IStateStore store, SyncPassOptions? options = null)
+        string localRoot, string remoteRoot, IStateStore store, SyncPassOptions? options = null,
+        IReadOnlyCollection<string>? baselinePaths = null)
     {
         options ??= new SyncPassOptions();
         int copied = 0, deleted = 0, renamed = 0;
@@ -299,14 +304,14 @@ public static class SyncExecutor
                 Report(current: $"[{SideName(action.Kind)}] {action.RelPath}");
                 try
                 {
-                    Delete(localRoot, remoteRoot, action, baseline, log, options);
+                    var keptDir = Delete(localRoot, remoteRoot, action, baseline, log, options, baselinePaths, affected);
                     done++;
                     Report(logLine: log[^1]);
                     deleted++;
                     records.Add(new SyncActionRecord(DateTime.UtcNow, "删除", SideName(action.Kind), action.RelPath, 0, true, null,
-                        Summary: SideName(action.Kind) == "本地→远程" ? "删除了远程的文件" : "删除了本地的文件"));
-                    affected.Add(AffectedWrite.Gone(FullPath(
-                        action.Kind == ActionKind.DeleteLocal ? localRoot : remoteRoot, action.RelPath)));
+                        Summary: keptDir
+                            ? $"保留了 {action.RelPath}（里面还有非同步内容）"
+                            : SideName(action.Kind) == "本地→远程" ? "删除了远程的文件" : "删除了本地的文件"));
                 }
                 catch (OperationCanceledException)
                 {
@@ -433,13 +438,13 @@ public static class SyncExecutor
                 break;
             }
             case ActionKind.RenameRemote:
-                Rename(remoteRoot, action, baseline, log);
+                Rename(remoteRoot, action, baseline, log, options);
                 renamed++;
                 records.Add(new SyncActionRecord(DateTime.UtcNow, "重命名", "本地→远程", $"{action.RelPath} → {action.ToPath}", 0, true, null, Summary: "重命名远程的文件"));
                 affected.Add(AffectedWrite.Written(FullPath(remoteRoot, action.ToPath!), action.Source!.Size, action.Source.MtimeUtc));
                 break;
             case ActionKind.RenameLocal:
-                Rename(localRoot, action, baseline, log);
+                Rename(localRoot, action, baseline, log, options);
                 renamed++;
                 records.Add(new SyncActionRecord(DateTime.UtcNow, "重命名", "远程→本地", $"{action.RelPath} → {action.ToPath}", 0, true, null, Summary: "重命名本地的文件"));
                 affected.Add(AffectedWrite.Written(FullPath(localRoot, action.ToPath!), action.Source!.Size, action.Source.MtimeUtc));
@@ -609,7 +614,7 @@ public static class SyncExecutor
     // ---------- 重命名 ----------
 
     /// <summary>在指定一侧把 RelPath 移动为 ToPath（源端已改名，对端跟着移动；Move 保留内容与时间戳）。</summary>
-    private static void Rename(string sideRoot, ActionItem action, BaselineRecorder baseline, List<string> log)
+    private static void Rename(string sideRoot, ActionItem action, BaselineRecorder baseline, List<string> log, SyncPassOptions options)
     {
         var oldPath = FullPath(sideRoot, action.RelPath);
         var newPath = FullPath(sideRoot, action.ToPath!);
@@ -622,7 +627,10 @@ public static class SyncExecutor
         }
 
         if (Directory.Exists(newPath))
+        {
+            ArchiveTree(sideRoot, action.ToPath!, options);   // 顶替前整树存档（与 Copy 顶替同口径，v1.8.1）
             Directory.Delete(newPath, recursive: true);
+        }
         if (File.Exists(newPath))
         {
             MakeWritable(newPath);
@@ -655,12 +663,6 @@ public static class SyncExecutor
             var dirMtime = Directory.GetLastWriteTimeUtc(dst);
             baseline.Upsert(new FileEntry(rel, 0, dirMtime, IsDir: true));
             return ($"目录 {SideName(action.Kind)} {rel}", 0, dirMtime);
-        }
-
-        if (Directory.Exists(dst))
-        {
-            ArchiveTree(dstRoot, rel, options);               // 顶替前整树存档：整树删除不得绕过历史库（v1.7.4）
-            Directory.Delete(dst, recursive: true);           // 目标处是同名目录 → 让位（类型冲突场景）
         }
 
         // 复制前取样源端元数据（v1.7.6 稳定性守卫）。FileInfo 是惰性的：旧实现第一次真正读它
@@ -715,6 +717,16 @@ public static class SyncExecutor
                     throw new IOException($"复制校验失败：目标哈希 {writtenHash ?? "<读取失败>"} ≠ 源哈希 {sourceHash}");
             }
 
+            // 目标处是同名目录 → 让位（类型冲突场景）。放在复制成功之后、落位之前（v1.8.1）：
+            // 旧实现先整树存档+删除目标目录、之后才打开源文件——源被占用/已消失时目标目录已被删，
+            // 内容只剩存档，重试期间目标一直缺内容。现在源确认可读、内容完整后（临时文件已写完）
+            // 才动目标：复制失败路径目标整树原样保留、零白存归档。
+            if (Directory.Exists(dst))
+            {
+                ArchiveTree(dstRoot, rel, options);               // 顶替前整树存档：整树删除不得绕过历史库（v1.7.4）
+                Directory.Delete(dst, recursive: true);
+            }
+
             // 落位预检 + 旧版存档，都只发生在即将改名落位之前。预检=独占写打开目标一次：
             // 目标被占用（打开中的文档/杀软锁定）时改名必然失败，那就别白存历史——
             // 在存档之前就按占用失败交给退避重试（真实 exe 烟测实锤：重试风暴期间 3 秒白存 8 份归档）。
@@ -764,11 +776,9 @@ public static class SyncExecutor
             File.Move(loserPath, conflictPath);
             conflictName = Path.GetFileName(conflictPath);
         }
-        else if (Directory.Exists(loserPath))
-        {
-            ArchiveTree(loserRoot, rel, options);             // 防御路径同样先存档再删（v1.7.4）
-            Directory.Delete(loserPath, recursive: true);     // 理论上不会出现（比对器已按类型分流），防御处理
-        }
+        // 败方是同名目录时不再在这里先删（v1.8.1）：让位交给下面 Copy 的顶替分支——它在保留版本
+        // 复制成功、落位之前才整树存档+删除，源端打不开时败方目录原样保留（旧实现在源确认可读
+        // 之前就把整树删了，复制再失败则内容只剩存档）。
 
         // 复用普通复制把保留版本落到被替换一侧（方向按冲突种类还原，不依赖目录名）
         var copyAction = action.Kind == ActionKind.ConflictLocalWins
@@ -826,28 +836,97 @@ public static class SyncExecutor
 
     // ---------- 删除 ----------
 
-    private static void Delete(string localRoot, string remoteRoot, ActionItem action,
-        BaselineRecorder baseline, List<string> log, SyncPassOptions options)
+    /// <summary>
+    /// 删除一个文件或目录。返回是否为「保留的目录」（v1.8.1 目录级删除保护）：
+    /// 目录只删基线已知的子项（逐个存历史），删完仍有剩余内容（目标自建文件/冲突副本/排除文件）
+    /// 则整个文件夹保留——旧实现 Directory.Delete(recursive) 会把这些内容连带删除且不进历史库。
+    /// 回声清单（affected）由本方法按实际删掉的路径登记。
+    /// </summary>
+    private static bool Delete(string localRoot, string remoteRoot, ActionItem action,
+        BaselineRecorder baseline, List<string> log, SyncPassOptions options,
+        IReadOnlyCollection<string>? baselinePaths, List<AffectedWrite> affected)
     {
-        var target = action.Kind == ActionKind.DeleteLocal
-            ? FullPath(localRoot, action.RelPath)
-            : FullPath(remoteRoot, action.RelPath);
+        var sideRoot = action.Kind == ActionKind.DeleteLocal ? localRoot : remoteRoot;
+        var target = FullPath(sideRoot, action.RelPath);
 
         if (Directory.Exists(target))
         {
-            Directory.Delete(target, recursive: true);
+            DeleteDirectoryKnownChildren(action, sideRoot, target, baseline, log, options, baselinePaths, affected);
+
+            if (DirectoryIsEmpty(target))
+            {
+                Directory.Delete(target, recursive: false);   // 已知子项删光：只删空壳（非递归，未知内容不会被波及）
+                affected.Add(AffectedWrite.Gone(target));
+                log.Add($"删除 {SideName(action.Kind)} {action.RelPath}");
+                baseline.Remove(action.RelPath);
+                return false;
+            }
+
+            // 删完已知子项仍有剩余：文件夹保留（旧实现整树递归删除会把里面的自建文件/冲突副本一并带走）
+            var leftovers = Directory.EnumerateFileSystemEntries(target).Take(3)
+                .Select(p => Path.GetFileName(p)).ToList();
+            log.Add($"{action.RelPath} 里有非同步的内容（{string.Join("、", leftovers)}等），文件夹保留");
+            baseline.Remove(action.RelPath);
+            return true;
         }
-        else if (File.Exists(target))
+
+        if (File.Exists(target))
         {
             // 删除前存旧版（按动作方向定位所属一侧）
-            options.History?.Archive(action.Kind == ActionKind.DeleteLocal ? localRoot : remoteRoot, action.RelPath);
+            options.History?.Archive(sideRoot, action.RelPath);
             MakeWritable(target);
             File.Delete(target);
         }
-        // 目标已不存在：幂等成功（可能先前动作已连带删除）
+        // 目标已不存在：幂等成功（可能先前动作已连带删除）；「应当不存在」照常登记进回声清单
 
         baseline.Remove(action.RelPath);
         log.Add($"删除 {SideName(action.Kind)} {action.RelPath}");
+        affected.Add(AffectedWrite.Gone(target));
+        return false;
+    }
+
+    /// <summary>删除目录里基线已知的子项（由深到浅，文件逐个存历史）。子项通常已由各自的
+    /// 删除动作先行处理，这里是保险网；单子项失败不静默——抛出让整个目录动作进重试。</summary>
+    private static void DeleteDirectoryKnownChildren(ActionItem action, string sideRoot, string target,
+        BaselineRecorder baseline, List<string> log, SyncPassOptions options,
+        IReadOnlyCollection<string>? baselinePaths, List<AffectedWrite> affected)
+    {
+        if (baselinePaths is null || baselinePaths.Count == 0)
+            return;   // 无基线视图：目录内全部按未知内容处理（保守保留）
+        var prefix = action.RelPath + "/";
+        var children = baselinePaths
+            .Where(p => p.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(p => p.Count(ch => ch == '/'));   // 由深到浅：先文件后空目录
+        foreach (var child in children)
+        {
+            var childPath = FullPath(sideRoot, child);
+            try
+            {
+                if (Directory.Exists(childPath))
+                {
+                    Directory.Delete(childPath, recursive: false);   // 只删空壳；非空（含未知内容）留给保留判定
+                }
+                else if (File.Exists(childPath))
+                {
+                    options.History?.Archive(sideRoot, child);
+                    MakeWritable(childPath);
+                    File.Delete(childPath);
+                    affected.Add(AffectedWrite.Gone(childPath));
+                    baseline.Remove(child);
+                    log.Add($"删除 {SideName(action.Kind)} {child}");
+                }
+            }
+            catch (Exception ex)
+            {
+                throw new IOException($"{child} 删除失败：{DescribeFailure(ex)}");
+            }
+        }
+    }
+
+    private static bool DirectoryIsEmpty(string path)
+    {
+        try { return !Directory.EnumerateFileSystemEntries(path).Any(); }
+        catch { return false; }   // 读不了按非空处理（保守保留）
     }
 
     // ---------- 工具 ----------

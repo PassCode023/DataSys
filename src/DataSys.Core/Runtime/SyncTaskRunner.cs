@@ -43,6 +43,7 @@ public sealed class SyncTaskRunner : IDisposable
     private readonly TimeSpan[] _retryDelays;
     private readonly Func<SyncPassOptions, SyncPassResult> _passRunner;
     private readonly Func<SyncPassOptions, IReadOnlyList<Exec.FailedAction>, IReadOnlyList<ScanError>, SyncPassResult> _retryRunner;
+    private readonly Func<IReadOnlyList<ScanError>, CancellationToken, IReadOnlyList<ScanError>> _probeRunner;
 
     private readonly object _gate = new();
     private bool _passRequested;
@@ -84,7 +85,8 @@ public sealed class SyncTaskRunner : IDisposable
     public SyncTaskRunner(SyncTaskConfig config, string stateDbPath,
         ISyncLogger? logger = null, TimeSpan[]? retryDelays = null,
         Func<SyncPassOptions, SyncPassResult>? passOverride = null,
-        Func<SyncPassOptions, IReadOnlyList<Exec.FailedAction>, IReadOnlyList<ScanError>, SyncPassResult>? retryOverride = null)
+        Func<SyncPassOptions, IReadOnlyList<Exec.FailedAction>, IReadOnlyList<ScanError>, SyncPassResult>? retryOverride = null,
+        Func<IReadOnlyList<ScanError>, CancellationToken, IReadOnlyList<ScanError>>? probeOverride = null)
     {
         _config = config;
         _localRoot = CanonicalRoot(config.LocalPath);
@@ -100,6 +102,9 @@ public sealed class SyncTaskRunner : IDisposable
         // 定点重试入口接缝（v1.7.6）：默认走真实 SyncPass.RetryFailed
         _retryRunner = retryOverride ?? ((options, failed, scanErrors) => SyncPass.RetryFailed(
             _config.Mode, _localRoot, _remoteRoot, _store, _filter, options, failed, scanErrors));
+        // 增量复查入口接缝（v1.8.1）：默认走真实 SyncPass.ProbeUnreadable
+        _probeRunner = probeOverride ?? ((scanErrors, cancel) =>
+            SyncPass.ProbeUnreadable(_localRoot, _remoteRoot, scanErrors, cancel));
         // 历史版本库与状态库同根（%APPDATA%\DataSys\state\history\任务名\…），测试亦随沙盒目录隔离
         _history = new History.HistoryStore(
             Path.Combine(Path.GetDirectoryName(Path.GetFullPath(stateDbPath))!, "history"),
@@ -213,18 +218,23 @@ public sealed class SyncTaskRunner : IDisposable
         _log.Info($"任务恢复：{_config.Name}");
     }
 
-    /// <summary>立即触发一轮通道（跳过防抖）。暂停状态下忽略。
+    /// <summary>立即触发一轮通道（跳过防抖）。暂停/停止状态下拒绝并返回 false（v1.8.1：
+    /// 托盘「全部立即同步」据此对暂停任务给出明确提示，不再静默空操作），否则接受并返回 true。
     /// 用户显式请求走独立旗标 _manualSync：通道进行中的点击在收尾后仍会被执行，
     /// 绝不与回声旗标一起被 FinishLive 丢弃（旧实现两者共用旗标，进行中的点击会被静默吞掉）。</summary>
-    public void TriggerNow()
+    public bool TryTriggerNow()
     {
         lock (_gate)
         {
-            if (!_running || _paused) return;
+            if (!_running || _paused) return false;
             _manualSync = true;
             Pulse();
+            return true;
         }
     }
+
+    /// <summary>兼容入口：触发结果不关心时使用（行为同 TryTriggerNow，只是丢弃返回值）。</summary>
+    public void TriggerNow() => TryTriggerNow();
 
     /// <summary>防抖定时器到点：与用户显式请求分开，产生的旗标允许被收尾清理（回声丢弃）。</summary>
     private void EchoTrigger()
@@ -456,7 +466,7 @@ public sealed class SyncTaskRunner : IDisposable
         }
         try
         {
-            var still = SyncPass.ProbeUnreadable(_localRoot, _remoteRoot, _pendingScanDirs, cts.Token);
+            var still = _probeRunner(_pendingScanDirs, cts.Token);
             if (still.Count > 0)
             {
                 var log = new List<string>
@@ -485,6 +495,16 @@ public sealed class SyncTaskRunner : IDisposable
             // 复查被取消（Stop/Reload → Dispose）：静默收尾，同全量通道的取消语义
             _log.Info($"任务 {_config.Name}：复查已取消（任务停止/重载）");
             CompletePass(SyncTaskState.Idle, null, result);
+        }
+        catch (Exception ex)
+        {
+            // 兜底与 RunOnePass/RunTargetedRetryPass 对齐（v1.8.1）：复查路径上白名单外的文件系统
+            // 异常（路径格式损坏等）若逃出会杀死 PassLoop 后台线程 → 整个进程随之终止。置错误状态
+            // 按退避继续走全量（复查级错误需确认整棵树恢复），绝不让线程带着未处理异常死亡。
+            _log.Error($"任务 {_config.Name}：复查异常——{ex.Message}");
+            _retryArmedForActions = false;
+            ArmRetry();
+            CompletePass(SyncTaskState.Error, null, result, errorDetail: SyncExecutor.DescribeFailure(ex, includePath: true));
         }
         finally
         {
