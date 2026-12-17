@@ -425,6 +425,9 @@ public sealed class SyncTaskRunner : IDisposable
                 VerifyAllContent = verifyContent,
             });
             var summary = SyncPassSummary.From(DateTime.UtcNow, result);
+            // 扫描说明落引擎日志（v2.0.0 S3/S4）：增量「重扫 N/M」、内容校验在外部日志与烟测可见
+            if (result.ScanNote is not null)
+                _log.Info($"任务 {_config.Name}：{result.ScanNote}");
 
             // 读不出来的目录（v1.7.5）：通道照常完成，这里只负责把清单写进日志便于排查——
             // 界面清单走 LiveProgress.ScanErrors，重试走下面的既有退避节奏

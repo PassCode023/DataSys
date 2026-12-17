@@ -1,13 +1,13 @@
 ﻿# ============================================================
 # DataSys isolated smoke test (lives in the repo since v1.9; pack.cmd runs it automatically).
-# Usage: powershell -File tools\smoke\smoke.ps1 [-Version 1.9.1]  (zip: publish\DataSys.App-<Version>.zip) (real exe from zip).
+# Usage: powershell -File tools\smoke\smoke.ps1 [-Version 2.0.0]  (zip: publish\DataSys.App-<Version>.zip) (real exe from zip).
 # UTF-8 with BOM REQUIRED (Chinese log matching; engine log
 # file is UTF-8, read here with -Encoding UTF8).
 # All paths are per-run %TEMP% sandboxes; every exit path
 # kills the app, lock and writer processes; sandbox kept on
 # failure with diagnostics.
 # ============================================================
-param([string]$Version = '1.9.1')
+param([string]$Version = '2.0.0')
 $ErrorActionPreference = 'Continue'
 $stamp   = Get-Date -Format 'yyyyMMdd-HHmmss'
 $root    = Join-Path $env:TEMP ("datasync-smoke-" + $stamp)
@@ -23,7 +23,11 @@ $b3      = Join-Path $root 'B3'
 $bslow   = Join-Path $root 'Bslow'
 $alive   = Join-Path $root 'Alive'
 $blive   = Join-Path $root 'Blive'
-foreach ($d in @($appDir,$homeDir,$a,$b,$aslow,$bslow,$alive,$blive,$a2,$b2,$a3,$b3)) {
+$a4      = Join-Path $root 'A4'
+$b4      = Join-Path $root 'B4'
+$a5      = Join-Path $root 'A5'
+$b5      = Join-Path $root 'B5'
+foreach ($d in @($appDir,$homeDir,$a,$b,$aslow,$bslow,$alive,$blive,$a2,$b2,$a3,$b3,$a4,$b4,$a5,$b5)) {
   New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 
@@ -151,7 +155,11 @@ $tasks = @{
     @{ Name='t-bidi'; Mode='Bidirectional'; LocalPath=$a2; RemotePath=$b2; Enabled=$true;
        DebounceMs=500; PollIntervalSec=3 },
     @{ Name='t-local'; Mode='ToLocal'; LocalPath=$a3; RemotePath=$b3; Enabled=$true;
-       DebounceMs=500; PollIntervalSec=3 }
+       DebounceMs=500; PollIntervalSec=3 },
+    @{ Name='t-hist'; Mode='ToRemote'; LocalPath=$a4; RemotePath=$b4; Enabled=$true;
+       DebounceMs=500; PollIntervalSec=3 },
+    @{ Name='t-inc'; Mode='ToRemote'; LocalPath=$a5; RemotePath=$b5; Enabled=$true;
+       DebounceMs=400; PollIntervalSec=3600; IncrementalSync=$true }   # 纯事件驱动：轮询不掺入，事件通道才是增量
   )
 }
 
@@ -160,6 +168,12 @@ Set-Content -Path (Join-Path $a2 'doc.txt') -Value 'local-newer' -NoNewline -Enc
 Set-Content -Path (Join-Path $b2 'doc.txt') -Value 'remote-older-x' -NoNewline -Encoding ASCII
 Set-ItemProperty (Join-Path $a2 'doc.txt') -Name LastWriteTimeUtc -Value ([DateTime]::UtcNow)
 Set-ItemProperty (Join-Path $b2 'doc.txt') -Name LastWriteTimeUtc -Value ([DateTime]::UtcNow.AddHours(-3))
+
+# v2.0.0 S2-a archive-block: a FILE occupies the task's history dir, so every archive fails.
+# With history enabled the engine must refuse to overwrite (old version kept) until unblocked.
+# (Set-Content does NOT create parent dirs - state\history may not exist yet: create it first.)
+New-Item -ItemType Directory -Path (Join-Path $homeDir 'state\history') -Force | Out-Null
+Set-Content -Path (Join-Path $homeDir 'state\history\t-hist') -Value 'blocker' -NoNewline -Encoding ASCII
 
 $tasksJson = ConvertTo-Json $tasks -Depth 5
 $null = ConvertFrom-Json $tasksJson
@@ -327,7 +341,26 @@ try {
   Remove-Item -Path (Join-Path $b3 'cloud.txt') -Force
   Check 'tolocal-remote-delete-propagates' (WaitUntil { -not (Test-Path (Join-Path $a3 'cloud.txt')) } 30)
 
-  # ---------- 11. global cleanliness ----------
+  # ---------- 12. v2.0.0 S2-a: archive failure blocks overwrite, resolves after unblock ----------
+  Set-Content -Path (Join-Path $a4 'doc.txt') -Value 'hb-v1' -NoNewline -Encoding ASCII
+  Check 'histblock-baseline-synced' (WaitUntil { (Get-Content (Join-Path $b4 'doc.txt') -ErrorAction SilentlyContinue) -eq 'hb-v1' } 30)
+  $hbC0 = Log-FailureWarnCount   # section-local failure baseline
+  Set-Content -Path (Join-Path $a4 'doc.txt') -Value 'hb-v2-longer' -NoNewline -Encoding ASCII   # overwrite needs the old version archived first
+  Start-Sleep -Seconds 8   # 几轮重试窗口：阻断期间目标必须保持旧版
+  Check 'histblock-target-kept-old' ((Get-Content (Join-Path $b4 'doc.txt') -ErrorAction SilentlyContinue) -eq 'hb-v1')
+  Check 'histblock-logged' (WaitUntil { ((Get-LogLines) -join "`n") -match '历史存档失败' } 15)
+  Check 'histblock-failure-entered-retry' ((Log-FailureWarnCount) -ge ($hbC0 + 1))
+  Remove-Item -Path (Join-Path $homeDir 'state\history\t-hist') -Force -ErrorAction SilentlyContinue   # unblock: backoff retry must complete the overwrite
+  Check 'histblock-resolved-after-unblock' (WaitUntil { (Get-Content (Join-Path $b4 'doc.txt') -ErrorAction SilentlyContinue) -eq 'hb-v2-longer' } 40)
+
+  # ---------- 13. v2.0.0 S3: incremental scan note lands in the engine log ----------
+  Set-Content -Path (Join-Path $a5 'inc-base.txt') -Value 'inc1' -NoNewline -Encoding ASCII
+  Check 'incr-baseline-synced' (WaitUntil { (Get-Content (Join-Path $b5 'inc-base.txt') -ErrorAction SilentlyContinue) -eq 'inc1' } 30)
+  Set-Content -Path (Join-Path $a5 'inc-new.txt') -Value 'inc2' -NoNewline -Encoding ASCII   # event-triggered pass -> incremental
+  Check 'incr-note-in-log' (WaitUntil { ((Get-LogLines) -join "`n") -match '任务 t-inc：增量：重扫' } 30)
+  Check 'incr-new-synced' (WaitUntil { (Get-Content (Join-Path $b5 'inc-new.txt') -ErrorAction SilentlyContinue) -eq 'inc2' } 20)
+
+  # ---------- 14. global cleanliness ----------
   Start-Sleep -Seconds 5
   Check 'no-conflict-copies-anywhere' ((Get-ChildItem @($b,$bslow,$blive) -Recurse -Filter '*.conflict-*' -ErrorAction SilentlyContinue).Count -eq 0)
   Check 'no-tmp-residue-anywhere' ((Get-ChildItem @($b,$bslow,$blive) -Recurse -Filter '*.datasync-tmp' -ErrorAction SilentlyContinue).Count -eq 0)
