@@ -59,12 +59,12 @@ public class TrayNotifyTests
     [Fact]
     public void 全部立即同步暂停提示_指明数量与恢复动作()
     {
-        var one = TrayContext.BuildSyncNowPausedHint(1);
+        var one = TrayCommands.BuildSyncNowPausedHint(1);
         Assert.Contains("1", one);
         Assert.Contains("已暂停", one);
         Assert.Contains("恢复", one);
 
-        Assert.StartsWith("2 个任务已暂停", TrayContext.BuildSyncNowPausedHint(2));
+        Assert.StartsWith("2 个任务已暂停", TrayCommands.BuildSyncNowPausedHint(2));
     }
 
     // ---------- v1.8.1：配置损坏备份文件的定位（有备份必须提示用户，不再无声清空任务列表） ----------
