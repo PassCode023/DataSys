@@ -25,6 +25,7 @@ public sealed class MainForm : Form
     private readonly Button _btnSyncNow = new() { Text = "立即同步", AutoSize = true };
     private readonly Button _btnPauseResume = new() { Text = "暂停", AutoSize = true };
     private readonly Button _btnHistory = new() { Text = "历史版本", AutoSize = true };
+    private readonly Button _btnVerifyContent = new() { Text = "内容校验", AutoSize = true };
     private readonly Button _btnLog = new() { Text = "查看日志", AutoSize = true };
     private readonly Button _btnResults = new() { Text = "结果明细", AutoSize = true };
     private readonly CheckBox _autostart = new()
@@ -151,7 +152,7 @@ public sealed class MainForm : Form
             WrapContents = true,
             Padding = new Padding(8),
         };
-        toolbar.Controls.AddRange([_btnAdd, _btnEdit, _btnDelete, _btnSyncNow, _btnPauseResume, _btnHistory, _btnResults, _btnLog, _autostart]);
+        toolbar.Controls.AddRange([_btnAdd, _btnEdit, _btnDelete, _btnSyncNow, _btnPauseResume, _btnHistory, _btnVerifyContent, _btnResults, _btnLog, _autostart]);
 
         // 任务列表（复选框勾选 = 详情面板跟随该任务；按钮操作跟随点选行，v1.5.0）
         _list.Dock = DockStyle.Fill;
@@ -204,6 +205,7 @@ public sealed class MainForm : Form
         _btnSyncNow.Click += (_, _) => SyncNowSelected();
         _btnPauseResume.Click += (_, _) => PauseResumeSelected();
         _btnHistory.Click += (_, _) => ShowHistory();
+        _btnVerifyContent.Click += (_, _) => VerifyContentSelected();
         _btnLog.Click += (_, _) => ShowLog();
         _btnResults.Click += (_, _) => ShowResults();
         _btnRescan.Click += (_, _) => ClickRescan();
@@ -481,6 +483,22 @@ public sealed class MainForm : Form
         var runner = _orchestrator?.Find(name);
         ShowOwned(new HistoryForm(config.Name, Path.Combine(AppPaths.StateDir, "history"), config.LocalPath, config.RemotePath,
             restoreTrigger: runner is null ? null : (folder, asOf) => runner.TryRestoreHistory(folder, asOf)));   // v2.0.0 S2-c：文件夹时间点还原交通道串行执行
+    }
+
+    /// <summary>全量内容校验（v2.0.0 S4，仅手动触发）：确认代价后交通道执行——把两端元数据一致的
+    /// 文件各读一遍比对内容，发现「大小和修改时间都没变」的偏差并按语义修复。</summary>
+    private void VerifyContentSelected()
+    {
+        var runner = SelectedRunner();
+        if (runner is null) { Info("请先在列表中点选（或勾选）一个任务，再做内容校验。"); return; }
+        var confirm = MessageBox.Show(this,
+            $"对任务「{runner.Name}」做全量内容校验？\n\n" +
+            "把两端元数据一致的每个文件各读一遍并比对内容哈希，能发现并修复「大小和修改时间都没变」的内容偏差。\n" +
+            "耗时与文件总量成正比（网络盘上可能非常久），期间同步照常、可随时停止；确认后开始。",
+            "内容校验确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        if (confirm != DialogResult.Yes) return;
+        if (!runner.TryVerifyContentNow())
+            Info("任务已暂停或已停止，请先恢复后再做内容校验。");
     }
 
     // ---------- 数据 ----------

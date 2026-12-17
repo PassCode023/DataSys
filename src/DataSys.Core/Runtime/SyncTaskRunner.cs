@@ -257,6 +257,21 @@ public sealed class SyncTaskRunner : IDisposable
     public void TriggerNow() => TryTriggerNow();
 
     private (string Folder, DateTime AsOf)? _restoreRequest;   // 历史还原请求（_gate 内读写，v2.0.0 S2-c）
+    private bool _verifyDue;   // 全量内容校验请求（v2.0.0 S4，仅手动触发）
+
+    /// <summary>请求一轮「全量内容校验」（v2.0.0 S4）：先跑一轮全量同步，再对两端元数据一致的
+    /// 文件逐个比对内容哈希、按语义修复偏差。把两端全部文件各读一遍，耗时可能很长；可随时取消。
+    /// 暂停/停止状态下拒绝并返回 false。</summary>
+    public bool TryVerifyContentNow()
+    {
+        lock (_gate)
+        {
+            if (!_running || _paused) return false;
+            _verifyDue = true;
+            Pulse();
+            return true;
+        }
+    }
 
     /// <summary>请求「把文件夹还原到时间点」（v2.0.0 S2-c）：在通道循环内串行执行——
     /// 还原期间不跑同步通道，避免还原写到一半被同步按新者胜覆盖回去。
@@ -307,13 +322,14 @@ public sealed class SyncTaskRunner : IDisposable
             bool targeted;   // 这一轮走定点重试（失败动作只重判那些路径，v1.7.6）
             bool eventTriggered;   // 这一轮走增量扫描（纯事件触发且开关开启，v2.0.0 S3）
             bool restore;    // 这一轮走历史还原（v2.0.0 S2-c，还原期间不跑同步）
+            bool verify;     // 这一轮走全量内容校验（v2.0.0 S4，手动触发）
             (string Folder, DateTime AsOf) restoreRequest = default;
             lock (_gate)
             {
-                while (_running && !_passRequested && !_manualSync && !_pollDue && !_retryDue && !_fullPassDue && _restoreRequest is null)
+                while (_running && !_passRequested && !_manualSync && !_pollDue && !_retryDue && !_fullPassDue && _restoreRequest is null && !_verifyDue)
                     Monitor.Wait(_gate, 500);
                 if (!_running) return;   // 已停止：线程退出（原先此处会空转烧 CPU 直到进程退出）
-                run = (_passRequested || _manualSync || _pollDue || _retryDue || _fullPassDue || _restoreRequest is not null) && !_paused;
+                run = (_passRequested || _manualSync || _pollDue || _retryDue || _fullPassDue || _restoreRequest is not null || _verifyDue) && !_paused;
                 // 纯重试触发（期间没有手动/监听/轮询/全量补跑请求）时分流：
                 // 只有读不出来的目录 → 增量复查；失败动作满足定点条件 → 定点重试；其余 → 全量通道
                 var pureRetry = _retryDue && !_passRequested && !_manualSync && !_pollDue && !_fullPassDue;
@@ -323,16 +339,19 @@ public sealed class SyncTaskRunner : IDisposable
                 // 纯事件触发（防抖到点，且不掺手动/轮询/全量补跑）才允许增量扫描；其余触发一律全量（v2.0.0 S3）
                 eventTriggered = _passRequested && !_manualSync && !_pollDue && !_fullPassDue && _config.IncrementalSync;
                 // 纯还原请求（不与其他触发混合）走历史还原通道；混合时同步先行、还原请求保留到下一拍
-                restore = _restoreRequest is not null && !_passRequested && !_manualSync && !_pollDue && !_retryDue && !_fullPassDue;
+                restore = _restoreRequest is not null && !_passRequested && !_manualSync && !_pollDue && !_retryDue && !_fullPassDue && !_verifyDue;
                 if (restore)
                 {
                     restoreRequest = _restoreRequest!.Value;
                     _restoreRequest = null;
                 }
-                _passRequested = _manualSync = _pollDue = _retryDue = _fullPassDue = false;
+                // 纯校验请求走内容校验通道；混合时先跑普通通道、校验请求保留到下一拍
+                verify = _verifyDue && !_passRequested && !_manualSync && !_pollDue && !_retryDue && !_fullPassDue && _restoreRequest is null;
+                _passRequested = _manualSync = _pollDue = _retryDue = _fullPassDue = _verifyDue = false;
             }
             if (!run) continue;
             if (restore) RunRestorePass(restoreRequest.Folder, restoreRequest.AsOf);
+            else if (verify) RunOnePass(allowIncremental: false, verifyContent: true);
             else if (probe) RunProbePass();
             else if (targeted) RunTargetedRetryPass();
             else RunOnePass(allowIncremental: eventTriggered);
@@ -358,7 +377,7 @@ public sealed class SyncTaskRunner : IDisposable
     internal static bool ShouldRetryTargeted(int failedCount, bool hasRenameFailure, bool armedForActions)
         => armedForActions && failedCount > 0 && failedCount <= MaxTargetedRetryPaths && !hasRenameFailure;
 
-    private void RunOnePass(bool allowIncremental = false)
+    private void RunOnePass(bool allowIncremental = false, bool verifyContent = false)
     {
         // 通道开始快照：状态与阶段原子置位（Syncing + Scan 同帧发布）；日志/失败清单按「最近一轮」语义清空
         lock (_liveGate)
@@ -402,6 +421,8 @@ public sealed class SyncTaskRunner : IDisposable
                 // 事件触发的通道（allowIncremental）只重扫脏目录；手动/轮询/补跑强制全量
                 Incremental = _config.IncrementalSync ? _snapshots : null,
                 ForceFullScan = !allowIncremental,
+                // 全量内容校验（v2.0.0 S4）：仅手动触发（常规通道结束后比对全部一致文件的内容哈希）
+                VerifyAllContent = verifyContent,
             });
             var summary = SyncPassSummary.From(DateTime.UtcNow, result);
 
@@ -1049,7 +1070,8 @@ public sealed class SyncTaskRunner : IDisposable
             // 否则 LastSummary 恒为 null，等摘要的上层逻辑会永远等不到。
             var hasActions = result.Copied > 0 || result.Deleted > 0 || result.Renamed > 0
                 || result.ConflictDetails is { Count: > 0 } || result.Failures.Count > 0
-                || result.ScanErrors.Count > 0 || result.UnknownFiles.Count > 0;   // v1.9：未知文件轮不算空轮（要上行清单与待重试计数）
+                || result.ScanErrors.Count > 0 || result.UnknownFiles.Count > 0   // v1.9：未知文件轮不算空轮（要上行清单与待重试计数）
+                || result.ScanNote is not null;   // v2.0.0：校验/还原/增量说明通道「零动作但做了事」，摘要必须发布（否则说明被上一轮顶掉）
             if (!hasActions && _status.LastSummary is not null)
             {
                 _live = _live with { Phase = Exec.SyncProgressPhase.Idle, CurrentItem = null };

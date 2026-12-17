@@ -39,6 +39,11 @@ public sealed record SyncPassOptions
 
     /// <summary>强制本轮整树扫描（周期对账/手动/回退场景）。仅在 Incremental 非 null 时有意义。</summary>
     public bool ForceFullScan { get; init; }
+
+    /// <summary>全量内容校验（v2.0.0 S4，仅手动触发）：常规通道结束后，对两端都在、元数据一致的
+    /// 文件逐个比对内容哈希，发现「大小和修改时间都没变」的内容偏差并按语义修复。成本=把两端全部
+    /// 文件各读一遍，只能手动触发。</summary>
+    public bool VerifyAllContent { get; init; }
 }
 
 /// <summary>
@@ -225,7 +230,7 @@ public static class SyncPass
         }
         // 假变更自愈的时间戳写回（v1.7.6）进回声清单：写回触发的事件按「引擎亲手写入」抑制，
         // 不再被当成真实改动多跑一轮全量
-        return executed with
+        var normal = executed with
         {
             LogEntries = log,
             AffectedFiles = (executed.AffectedFiles ?? []).Concat(hashWrites).ToList(),
@@ -233,6 +238,106 @@ public static class SyncPass
             UnknownFiles = unknownFiles,
             ScanNote = scanNote,
         };
+        return options.VerifyAllContent ? VerifyPhase(normal) : normal;
+
+        // ---------- 全量内容校验（v2.0.0 S4，仅手动触发） ----------
+
+        SyncPassResult VerifyPhase(SyncPassResult normal)
+        {
+            // 候选：两端都在、非目录、同尺寸、时间戳在容差内——元数据层面已一致的文件。
+            // 尺寸/时间不一致的差异上面那轮全量同步刚处理完，不在校验范围
+            var candidates = local.Values
+                .Where(l => !l.IsDir && remote.TryGetValue(l.RelPath, out var r)
+                            && !r.IsDir && r.Size == l.Size
+                            && Math.Abs((l.MtimeUtc - r.MtimeUtc).Ticks) <= MtimeTolerance.Ticks)
+                .Select(l => l.RelPath)
+                .ToList();
+            var verifyLog = new List<string>
+            {
+                $"全量内容校验开始：两端都在且元数据一致的文件共 {candidates.Count} 个，逐一比对内容（把两端各读一遍，可能耗时较长）",
+            };
+            var ct = options.Cancel;
+            var actions = new List<ActionItem>();
+            var unreadable = new List<string>();
+            var hashVerified = 0;
+            var hashBackfill = new List<FileEntry>();
+            var baselineScoped = baseline;   // 用完整基线（校验本来就要全量读）
+
+            foreach (var path in candidates)
+            {
+                ct.ThrowIfCancellationRequested();
+                ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff, ScannedItems: ++hashVerified, Current: path));
+                var l = local[path];
+                var r = remote[path];
+                var hashL = HashFile(options, Path.Combine(localRoot, path.Replace('/', Path.DirectorySeparatorChar)), ct);
+                if (hashL is null) { unreadable.Add(path); continue; }
+                var hashR = HashFile(options, Path.Combine(remoteRoot, path.Replace('/', Path.DirectorySeparatorChar)), ct);
+                if (hashR is null) { unreadable.Add(path); continue; }
+
+                if (hashL == hashR)
+                {
+                    // 一致：基线没有哈希（旧基线/人工清过）就补记，此后无需再读这个文件
+                    if (baseline.TryGetValue(path, out var b) && !b.IsDir && b.Hash != hashL)
+                        hashBackfill.Add(b with { Hash = hashL });
+                    continue;
+                }
+
+                // 内容不同：按模式与基线归属裁决（基线有哈希且与一侧一致 = 另一侧漂移，单向修复；
+                // 都对不上/基线无哈希：双向按现有冲突规则时间新者保留，单向源端权威）
+                if (mode != SyncMode.Bidirectional)
+                {
+                    var toRemote = mode == SyncMode.ToRemote;
+                    actions.Add(new ActionItem(toRemote ? ActionKind.CopyToRemote : ActionKind.CopyToLocal,
+                        path, Source: toRemote ? l : r));
+                    continue;
+                }
+                var bHash = baseline.TryGetValue(path, out var bb) && !bb.IsDir ? bb.Hash : null;
+                if (bHash == hashL)
+                    actions.Add(new ActionItem(ActionKind.CopyToRemote, path, Source: l));   // 远程内容漂移 → 本地为准
+                else if (bHash == hashR)
+                    actions.Add(new ActionItem(ActionKind.CopyToLocal, path, Source: r));    // 本地内容漂移 → 远程为准
+                else if (l.MtimeUtc >= r.MtimeUtc)
+                    actions.Add(new ActionItem(ActionKind.ConflictLocalWins, path, Source: l));
+                else
+                    actions.Add(new ActionItem(ActionKind.ConflictRemoteWins, path, Source: r));
+            }
+
+            if (hashBackfill.Count > 0)
+                store.Upsert(hashBackfill);   // 基线补记哈希：校验本身可以撤销（修错的文件都先存了历史）
+
+            // 修复动作复用同一执行器：落位预检/覆盖前存档/冲突副本/复制后校验/S2-a 阻断全部同口径
+            var repaired = actions.Count > 0
+                ? SyncExecutor.Execute(actions, localRoot, remoteRoot, store, options, baseline.Keys)
+                : null;
+
+            verifyLog.Add($"全量内容校验结束：一致 {hashVerified - unreadable.Count - actions.Count(a => a.Kind is ActionKind.ConflictLocalWins or ActionKind.ConflictRemoteWins)} 个、" +
+                          $"修复 {actions.Count(a => a.Kind is ActionKind.CopyToLocal or ActionKind.CopyToRemote)} 个、" +
+                          $"冲突 {actions.Count(a => a.Kind is ActionKind.ConflictLocalWins or ActionKind.ConflictRemoteWins)} 个" +
+                          (unreadable.Count > 0 ? $"、暂时读不了 {unreadable.Count} 个（可再次点击校验）" : ""));
+            if (repaired is not null && repaired.Failures.Count > 0)
+                foreach (var f in repaired.Failures.Take(20))
+                    verifyLog.Add($"修复失败 {f.Action.RelPath}：{f.Reason}");
+
+            var note = $"全量内容校验：{candidates.Count} 个候选，修复 {actions.Count(a => a.Kind is ActionKind.CopyToLocal or ActionKind.CopyToRemote)} 个" +
+                       (unreadable.Count > 0 ? $"，{unreadable.Count} 个未校验" : "");
+            return normal with
+            {
+                Copied = normal.Copied + (repaired?.Copied ?? 0),
+                Deleted = normal.Deleted + (repaired?.Deleted ?? 0),
+                Conflicts = normal.Conflicts + (repaired?.Conflicts ?? 0),
+                Renamed = normal.Renamed + (repaired?.Renamed ?? 0),
+                Failures = [.. normal.Failures, .. repaired?.Failures ?? []],
+                LogEntries = [.. verifyLog, .. normal.LogEntries, .. repaired?.LogEntries ?? []],
+                AffectedFiles = (normal.AffectedFiles ?? []).Concat(repaired?.AffectedFiles ?? []).ToList(),
+                ConflictDetails = [.. normal.ConflictDetails ?? [], .. repaired?.ConflictDetails ?? []],
+                Actions = [.. normal.Actions ?? [], .. repaired?.Actions ?? []],
+                UpBytes = normal.UpBytes + (repaired?.UpBytes ?? 0),
+                DownBytes = normal.DownBytes + (repaired?.DownBytes ?? 0),
+                UnknownFileCount = unreadable.Count,
+                UnknownFiles = unreadable,
+                ScanNote = note,
+            };
+        }
     }
 
     /// <summary>
