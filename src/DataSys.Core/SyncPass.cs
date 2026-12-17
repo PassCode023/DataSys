@@ -27,6 +27,11 @@ public sealed record SyncPassOptions
 
     /// <summary>取消令牌：任务停止/重载时中止进行中的通道（扫描/比对/执行逐段检查点）。</summary>
     public CancellationToken Cancel { get; init; }
+
+    /// <summary>哈希函数接缝（v2.0.0 S1-b）：替代进程级静态 FileHasher.HashOverride——
+    /// 测试按次注入，不再有跨测试集合互踩的静态字段。null = 用 FileHasher.HashFile（SHA-256）。
+    /// 参数为完整路径与取消令牌；返回 hex 小写哈希，null = 读不了（按「未知」保护）。</summary>
+    public Func<string, CancellationToken, string?>? HashFile { get; init; }
 }
 
 /// <summary>
@@ -107,12 +112,12 @@ public static class SyncPass
             ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff,
                 ScannedItems: hashed, Current: path));
         }
-        var (hashWrites, hashUnreadable) = ResolveHashes(baseline, local, remote, localRoot, remoteRoot, OnHashed, options.Cancel);
+        var (hashWrites, hashUnreadable) = ResolveHashes(baseline, local, remote, localRoot, remoteRoot, OnHashed, options);
 
         // 首次同步内容比对（v1.7.6）：两端同尺寸、时间戳超出容差、基线没有哈希的候选文件，
         // 判冲突前先读内容——相同只补记基线（带哈希），不再产生「内容完全相同」的冲突副本。
         // 不是强制全量校验：只读准备判冲突/覆盖的候选，工作量与候选数成正比。
-        var candidateUnreadable = ResolveContentCandidates(baseline, local, remote, localRoot, remoteRoot, OnHashed, options.Cancel);
+        var candidateUnreadable = ResolveContentCandidates(baseline, local, remote, localRoot, remoteRoot, OnHashed, options);
 
         // 读不出来的目录（v1.7.5）：其下路径本轮「未知」。快照里缺了一棵子树，比对器会把它当成「这一端已删除」
         // 并向对端传播——单向模式下目标端的文件被源端「删除」带走，双向模式下两端互相删。所以这些路径
@@ -282,8 +287,8 @@ public static class SyncPass
         var baseline = store.LoadBaseline();
 
         // 与全量通道同一套裁决：按需哈希 + 首次同步同尺寸候选内容比对（读不到的按未知保护）
-        var (retryWrites, retryUnreadable) = ResolveHashes(baseline, local, remote, localRoot, remoteRoot, null, options.Cancel);
-        retryUnreadable.AddRange(ResolveContentCandidates(baseline, local, remote, localRoot, remoteRoot, null, options.Cancel));
+        var (retryWrites, retryUnreadable) = ResolveHashes(baseline, local, remote, localRoot, remoteRoot, null, options);
+        retryUnreadable.AddRange(ResolveContentCandidates(baseline, local, remote, localRoot, remoteRoot, null, options));
         var unknown = new UnreadableScope(retryUnreadable);
         var diffCandidates = statOk.Where(p => !unknown.Covers(p)).ToList();
 
@@ -322,13 +327,34 @@ public static class SyncPass
     /// 读不到的文件（v1.7.6）经 onUnreadable 上报，按「未知」保护，不再退回元数据口径。
     /// 返回（时间戳写回的路径记录——进回声清单, 读不到的文件清单）。
     /// </summary>
+    /// <summary>哈希入口：优先用 options 注入的函数（v2.0.0 S1-b 测试接缝），否则真实计算 SHA-256。
+    /// 注入函数与真实实现同一契约：读取失败返回 null（按「未知」保护），绝不打断同步主流程。</summary>
+    private static string? HashFile(SyncPassOptions options, string fullPath, CancellationToken cancel)
+    {
+        if (options.HashFile is not { } injected)
+            return FileHasher.HashFile(fullPath, cancel);
+        try
+        {
+            return injected(fullPath, cancel);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private static (List<Exec.AffectedWrite> Writes, List<string> Unreadable) ResolveHashes(Dictionary<string, FileEntry> baseline,
         Dictionary<string, FileEntry> local, Dictionary<string, FileEntry> remote,
-        string localRoot, string remoteRoot, Action<string>? onHashed, CancellationToken cancel)
+        string localRoot, string remoteRoot, Action<string>? onHashed, SyncPassOptions options)
     {
+        var cancel = options.Cancel;
         // 两侧并行：哈希裁决按文件全量读取（网络盘 IO 延迟主导），墙钟 ≈ 较慢一侧而非两侧之和
-        var tLocal = Task.Run(() => ResolveSide(baseline, local, localRoot, onHashed, cancel));
-        var tRemote = Task.Run(() => ResolveSide(baseline, remote, remoteRoot, onHashed, cancel));
+        var tLocal = Task.Run(() => ResolveSide(baseline, local, localRoot, onHashed, options));
+        var tRemote = Task.Run(() => ResolveSide(baseline, remote, remoteRoot, onHashed, options));
         try
         {
             Task.WaitAll(tLocal, tRemote);
@@ -347,8 +373,9 @@ public static class SyncPass
     }
 
     private static (List<Exec.AffectedWrite> Writes, List<string> Unreadable) ResolveSide(Dictionary<string, FileEntry> baseline,
-        Dictionary<string, FileEntry> side, string sideRoot, Action<string>? onHashed, CancellationToken cancel)
+        Dictionary<string, FileEntry> side, string sideRoot, Action<string>? onHashed, SyncPassOptions options)
     {
+        var cancel = options.Cancel;
         var writebacks = new List<Exec.AffectedWrite>();
         var unreadable = new List<string>();
         foreach (var (path, entry) in side.ToList())
@@ -362,7 +389,7 @@ public static class SyncPass
 
             onHashed?.Invoke(path);
             var fullPath = Path.Combine(sideRoot, path.Replace('/', Path.DirectorySeparatorChar));
-            var hash = FileHasher.HashFile(fullPath, cancel);
+            var hash = HashFile(options, fullPath, cancel);
             if (hash is null)
             {
                 unreadable.Add(path);   // v1.7.6：读不了按未知保护（不退回元数据口径，见 Run）
@@ -400,8 +427,9 @@ public static class SyncPass
     /// </summary>
     private static List<string> ResolveContentCandidates(Dictionary<string, FileEntry> baseline,
         Dictionary<string, FileEntry> local, Dictionary<string, FileEntry> remote,
-        string localRoot, string remoteRoot, Action<string>? onHashed, CancellationToken cancel)
+        string localRoot, string remoteRoot, Action<string>? onHashed, SyncPassOptions options)
     {
+        var cancel = options.Cancel;
         var unreadable = new List<string>();
         foreach (var (path, l) in local.ToList())
         {
@@ -417,13 +445,13 @@ public static class SyncPass
                 continue;   // 两端时间戳在容差内：比对器本来就不判变更，无需读内容
 
             onHashed?.Invoke(path);
-            var lh = FileHasher.HashFile(Path.Combine(localRoot, path.Replace('/', Path.DirectorySeparatorChar)), cancel);
+            var lh = HashFile(options, Path.Combine(localRoot, path.Replace('/', Path.DirectorySeparatorChar)), cancel);
             if (lh is null)
             {
                 unreadable.Add(path);
                 continue;
             }
-            var rh = FileHasher.HashFile(Path.Combine(remoteRoot, path.Replace('/', Path.DirectorySeparatorChar)), cancel);
+            var rh = HashFile(options, Path.Combine(remoteRoot, path.Replace('/', Path.DirectorySeparatorChar)), cancel);
             if (rh is null)
             {
                 unreadable.Add(path);

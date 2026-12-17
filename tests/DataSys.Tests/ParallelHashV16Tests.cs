@@ -38,7 +38,6 @@ public class ParallelHashV16Tests : IDisposable
 
     public void Dispose()
     {
-        FileHasher.HashOverride = null;   // 必须还原：静态接缝污染其他测试
         _store.Dispose();
         try { Directory.Delete(_local, true); } catch { }
         try { Directory.Delete(_remote, true); } catch { }
@@ -84,15 +83,18 @@ public class ParallelHashV16Tests : IDisposable
         }
 
         var collector = new HashTimingCollector();
-        FileHasher.HashOverride = path =>
-        {
-            Thread.Sleep(SlowMs);   // 模拟网络盘逐文件慢读取
-            return RealHash(path);  // 语义保持：返回真实哈希（假变更自愈照常工作）
-        };
 
         var sw = Stopwatch.StartNew();
         var result = SyncPass.Run(SyncMode.Bidirectional, _local, _remote, _store, ExcludeMatcher.None,
-            new SyncPassOptions { Progress = collector });
+            new SyncPassOptions
+            {
+                Progress = collector,
+                HashFile = (path, _) =>   // v2.0.0 S1-b：接缝改为按次注入（原为进程级静态 FileHasher.HashOverride）
+                {
+                    Thread.Sleep(SlowMs);   // 模拟网络盘逐文件慢读取
+                    return RealHash(path);  // 语义保持：返回真实哈希（假变更自愈照常工作）
+                },
+            });
         sw.Stop();
 
         Assert.NotNull(collector.FirstHashUtc);

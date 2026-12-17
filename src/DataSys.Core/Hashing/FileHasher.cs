@@ -2,33 +2,12 @@ using System.Security.Cryptography;
 
 namespace DataSys.Core.Hashing;
 
-/// <summary>SHA-256 文件哈希（hex 小写）。读取失败返回 null，绝不让哈希问题打断同步主流程。</summary>
+/// <summary>SHA-256 文件哈希（hex 小写）。读取失败返回 null，绝不让哈希问题打断同步主流程。
+/// 测试注入走 SyncPassOptions.HashFile（v2.0.0 S1-b）——进程级静态接缝已删除，无跨测试污染。</summary>
 public static class FileHasher
 {
-    /// <summary>测试接缝：注入替代哈希实现（如模拟网络盘慢读取）；null = 真实哈希。生产代码不得设置。</summary>
-    internal static Func<string, string?>? HashOverride;
-
     public static string? HashFile(string path, CancellationToken cancel = default)
     {
-        var injected = HashOverride;
-        if (injected is not null)
-        {
-            // 注入实现与真实实现同一契约：读取失败返回 null，绝不打断同步主流程
-            // （注入分支此前裸调用——测试并行下其他用例泄漏的接缝读到被占用/已删的文件时，
-            // 异常会绕过下面的兜底直接炸掉整个通道，全量测试套件实测踩中）
-            try
-            {
-                return injected(path);
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch
-            {
-                return null;
-            }
-        }
         try
         {
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
