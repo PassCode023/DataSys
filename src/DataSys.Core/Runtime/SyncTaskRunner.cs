@@ -140,6 +140,7 @@ public sealed class SyncTaskRunner : IDisposable
     private readonly List<SyncActionRecord> _actionHistory = [];   // 文件动作历史（新在前，上限 300）
     private Exec.CumulativeStats _totals = Exec.CumulativeStats.Empty;
     private EchoIndex _echo = EchoIndex.From([]);   // 上一轮受影响路径索引：其事件按回声忽略（不可变整份替换）
+    private readonly ScanSnapshotStore _snapshots = new();   // v2.0.0 S3：增量扫描的每侧快照与脏目录（IncrementalSync 开启时使用）
 
     /// <summary>清空运行期累计计数（v2.0.0 S5-b：结果明细窗「清零」按钮入口）。
     /// 同锁内重发 live 快照，UI 下一秒刷新立即看到归零，不必等下一轮通道。</summary>
@@ -282,24 +283,27 @@ public sealed class SyncTaskRunner : IDisposable
             bool run;
             bool probe;      // 这一轮走增量复查（声明在锁外：锁块内赋值，锁块外使用）
             bool targeted;   // 这一轮走定点重试（失败动作只重判那些路径，v1.7.6）
+            bool eventTriggered;   // 这一轮走增量扫描（纯事件触发且开关开启，v2.0.0 S3）
             lock (_gate)
             {
                 while (_running && !_passRequested && !_manualSync && !_pollDue && !_retryDue && !_fullPassDue)
                     Monitor.Wait(_gate, 500);
-                if (!_running) return;   // 已停止：线程退出（原先此处会空转烧 CPU 直到进程退出）
-                run = (_passRequested || _manualSync || _pollDue || _retryDue || _fullPassDue) && !_paused;
-                // 纯重试触发（期间没有手动/监听/轮询/全量补跑请求）时分流：
-                // 只有读不出来的目录 → 增量复查；失败动作满足定点条件 → 定点重试；其余 → 全量通道
-                var pureRetry = _retryDue && !_passRequested && !_manualSync && !_pollDue && !_fullPassDue;
-                probe = pureRetry && ShouldProbeRetry(_pendingScanDirs.Count, _pendingFailedActions.Count, _retryScanErrorsOnly);
-                targeted = pureRetry && !probe && ShouldRetryTargeted(
-                    _pendingFailedActions.Count, HasRenameFailure(_pendingFailedActions), _retryArmedForActions);
-                _passRequested = _manualSync = _pollDue = _retryDue = _fullPassDue = false;
-            }
-            if (!run) continue;
-            if (probe) RunProbePass();
-            else if (targeted) RunTargetedRetryPass();
-            else RunOnePass();
+            if (!_running) return;   // 已停止：线程退出（原先此处会空转烧 CPU 直到进程退出）
+            run = (_passRequested || _manualSync || _pollDue || _retryDue || _fullPassDue) && !_paused;
+            // 纯重试触发（期间没有手动/监听/轮询/全量补跑请求）时分流：
+            // 只有读不出来的目录 → 增量复查；失败动作满足定点条件 → 定点重试；其余 → 全量通道
+            var pureRetry = _retryDue && !_passRequested && !_manualSync && !_pollDue && !_fullPassDue;
+            probe = pureRetry && ShouldProbeRetry(_pendingScanDirs.Count, _pendingFailedActions.Count, _retryScanErrorsOnly);
+            targeted = pureRetry && !probe && ShouldRetryTargeted(
+                _pendingFailedActions.Count, HasRenameFailure(_pendingFailedActions), _retryArmedForActions);
+            // 纯事件触发（防抖到点，且不掺手动/轮询/全量补跑）才允许增量扫描；其余触发一律全量（v2.0.0 S3）
+            eventTriggered = _passRequested && !_manualSync && !_pollDue && !_fullPassDue && _config.IncrementalSync;
+            _passRequested = _manualSync = _pollDue = _retryDue = _fullPassDue = false;
+        }
+        if (!run) continue;
+        if (probe) RunProbePass();
+        else if (targeted) RunTargetedRetryPass();
+        else RunOnePass(allowIncremental: eventTriggered);
         }
     }
 
@@ -322,7 +326,7 @@ public sealed class SyncTaskRunner : IDisposable
     internal static bool ShouldRetryTargeted(int failedCount, bool hasRenameFailure, bool armedForActions)
         => armedForActions && failedCount > 0 && failedCount <= MaxTargetedRetryPaths && !hasRenameFailure;
 
-    private void RunOnePass()
+    private void RunOnePass(bool allowIncremental = false)
     {
         // 通道开始快照：状态与阶段原子置位（Syncing + Scan 同帧发布）；日志/失败清单按「最近一轮」语义清空
         lock (_liveGate)
@@ -362,6 +366,10 @@ public sealed class SyncTaskRunner : IDisposable
                 Cancel = cts.Token,
                 // 任务配置的限速接到通道（v1.7.4 前这里没传，界面上的限速设置从未生效）
                 SpeedLimitBytesPerSecond = _config.SpeedLimitKBps > 0 ? _config.SpeedLimitKBps * 1024L : null,
+                // 增量扫描（v2.0.0 S3）：开关开启时每轮都挂快照存储——全量通道发布快照，
+                // 事件触发的通道（allowIncremental）只重扫脏目录；手动/轮询/补跑强制全量
+                Incremental = _config.IncrementalSync ? _snapshots : null,
+                ForceFullScan = !allowIncremental,
             });
             var summary = SyncPassSummary.From(DateTime.UtcNow, result);
 
@@ -413,6 +421,8 @@ public sealed class SyncTaskRunner : IDisposable
             // 通道被取消（Stop/Reload → Dispose）：静默收尾——不算失败、不置错误、不进重试；
             // 已完成动作的基线已在执行中落库，语义保持一致
             _log.Info($"任务 {_config.Name}：通道已取消（任务停止/重载）");
+            _snapshots.Reset(_localRoot);   // 取消后快照状态未知：下一次事件通道回退全量重建（v2.0.0 S3）
+            _snapshots.Reset(_remoteRoot);
             CompletePass(SyncTaskState.Idle, null, result);
         }
         catch (DirectoryNotFoundException ex)
@@ -420,6 +430,8 @@ public sealed class SyncTaskRunner : IDisposable
             // 根目录不可达（断网/盘符掉线）：置 Error，退避重试等待恢复
             _log.Error($"任务 {_config.Name}：根目录不可达——{ex.Message}");
             _retryArmedForActions = false;   // 通道级错误武装的重试必须全量（确认整棵树恢复）
+            _snapshots.Reset(_localRoot);    // 根都不可达：快照作废，恢复后全量重建（v2.0.0 S3）
+            _snapshots.Reset(_remoteRoot);
             ArmRetry();   // 先更新重试提示再发布（见上方注释）
             CompletePass(SyncTaskState.Error, null, result, errorDetail: ex.Message);
             RebuildWatchersLater();   // 路径恢复后重挂监听
@@ -428,6 +440,8 @@ public sealed class SyncTaskRunner : IDisposable
         {
             _log.Error($"任务 {_config.Name}：通道异常——{ex.Message}");   // 日志保留原始异常文本便于排查
             _retryArmedForActions = false;
+            _snapshots.Reset(_localRoot);    // 通道异常后快照状态未知：全量重建（v2.0.0 S3）
+            _snapshots.Reset(_remoteRoot);
             ArmRetry();
             // 界面用直白中文，并带上出问题的路径：通道级错误只在详情头部显示一行，用户得知道是哪个目录读不了
             CompletePass(SyncTaskState.Error, null, result, errorDetail: SyncExecutor.DescribeFailure(ex, includePath: true));
@@ -718,6 +732,9 @@ public sealed class SyncTaskRunner : IDisposable
         //    会把「用户删了刚同步的文件」判成真实改动，不在这里补）。
         if (e.ChangeType == WatcherChangeTypes.Changed && !File.Exists(path))
             return;
+        // 增量扫描标脏（v2.0.0 S3）：任何非忽略事件把条目父目录标脏（回声事件也标——引擎写入的
+        // 目录随后由受影响清单标脏，重复标脏只是多扫一个目录，换来「绝不漏」的保守口径）
+        _snapshots.MarkDirtyByFullPath(isLocal ? _localRoot : _remoteRoot, path);
         if (IsEcho(path)) return;   // 上一轮自己写入的路径：忽略回声
         if (_inPass)
         {
@@ -792,6 +809,8 @@ public sealed class SyncTaskRunner : IDisposable
     private void OnWatcherError(object sender, ErrorEventArgs e)
     {
         _log.Warn($"任务 {_config.Name}：监听中断（缓冲溢出或连接断开），触发全量对账");
+        _snapshots.MarkAllDirty(_localRoot);   // 事件可能整段丢失：快照不可信，回退全量（v2.0.0 S3）
+        _snapshots.MarkAllDirty(_remoteRoot);
         TriggerNow();
         RebuildWatchersLater();
     }

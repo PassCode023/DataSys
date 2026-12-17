@@ -39,14 +39,35 @@ public static class TreeScanner
     {
         if (!Directory.Exists(root))
             throw new DirectoryNotFoundException($"目录不存在或暂不可达：{root}");
+        return ScanCore(root, (root, ""), filter, onScanned, onDirectory, cancel, onUnreadable);
+    }
 
+    /// <summary>
+    /// 扫描一个子树（v2.0.0 S3 增量重扫用）：absDir 为子树根（完整路径），relPrefix 为它相对任务根的
+    /// 相对路径（空串 = 任务根本身，产出的键与全量扫描完全一致）。排除/重解析点/逐目录读错误隔离
+    /// 与 <see cref="Scan"/> 同口径。调用方保证目录存在。
+    /// </summary>
+    public static Dictionary<string, FileEntry> ScanSubtree(string absDir, string relPrefix, ExcludeMatcher filter,
+        Action<int>? onScanned = null, CancellationToken cancel = default, Action<string, Exception>? onUnreadable = null)
+    {
+        if (!Directory.Exists(absDir))
+            throw new DirectoryNotFoundException($"目录不存在或暂不可达：{absDir}");
+        return ScanCore(absDir, (absDir, relPrefix), filter, onScanned, onDirectory: null, cancel, onUnreadable);
+    }
+
+    /// <summary>扫描核心（全量与子树共用）：从 start 开始深度优先逐目录读，产出 相对路径 → 元数据。
+    /// fuseRoot 是「连续读不出来 → 复核根目录」的判定根：全量=任务根，子树=子树根。</summary>
+    private static Dictionary<string, FileEntry> ScanCore(string fuseRoot, (string Full, string Rel) start,
+        ExcludeMatcher filter, Action<int>? onScanned, Action<string>? onDirectory,
+        CancellationToken cancel, Action<string, Exception>? onUnreadable)
+    {
         var result = new Dictionary<string, FileEntry>(StringComparer.OrdinalIgnoreCase);
         var filtered = new List<string>();   // 被排除/跳过的路径，用于判定「空壳目录」
         var state = new ScanState(filter, result, filtered, onScanned, cancel);
         // 待读目录（深度优先）：完整路径用来打开，相对路径用来产出快照键。每个目录独立打开，
-        // 一个目录读不出来只影响它自己。根目录的相对路径为空串
+        // 一个目录读不出来只影响它自己
         var pending = new Stack<(string Full, string Rel)>();
-        pending.Push((root, ""));
+        pending.Push(start);
         var consecutiveUnreadable = 0;
 
         // 读不出来的目录：上报后跳过。连续达到阈值先复核根目录（v1.7.6）：深度优先下同一父目录里
@@ -58,7 +79,7 @@ public static class TreeScanner
             onUnreadable?.Invoke(dir.Rel, ex);
             if (++consecutiveUnreadable < MaxConsecutiveUnreadable)
                 return;
-            if (RootReachable(root))
+            if (RootReachable(fuseRoot))
             {
                 consecutiveUnreadable = 0;
                 return;
@@ -77,7 +98,7 @@ public static class TreeScanner
             }
             catch (Exception ex) when (IsReadError(ex))
             {
-                if (dir.Rel.Length == 0) throw;   // 根目录自己读不出来 = 没有任何可同步的东西：整轮失败，上层退避重试
+                if (dir.Rel.Length == start.Rel.Length && dir.Rel == start.Rel) throw;   // 起点自己读不出来：整轮失败，上层退避重试
                 // 「找不到路径」多半是目录在扫描期间被删除（用户/采集程序删的，下一轮自然清掉）——那不是读不出来。
                 // 回头再看一眼磁盘：现在里面还有东西才算读不出来（带着复核给的原因）
                 var unreadable = IsNotFound(ex) ? RecheckNotFound(dir.Full) : ex;
@@ -94,8 +115,8 @@ public static class TreeScanner
 
         // 完整性复核（v1.7.2）：根目录一旦打开，靠句柄往往还能读完——盘被拔、映射盘断线时扫描不会自己失败。
         // 带着残缺快照去比对，缺掉的子树会被当成这一端已删除并向对端传播，所以读完必须复核
-        if (!Directory.Exists(root))
-            throw new DirectoryNotFoundException($"目录不存在或暂不可达：{root}");
+        if (!Directory.Exists(fuseRoot))
+            throw new DirectoryNotFoundException($"目录不存在或暂不可达：{fuseRoot}");
 
         // 空壳目录清理（单次遍历，自深向浅）：统计每个目录的存活子项数（被收录条目的直接父目录计数），
         // 「无存活子项、但有被排除子项」的目录为空壳，整体丢弃；删除时向上递减父目录计数，

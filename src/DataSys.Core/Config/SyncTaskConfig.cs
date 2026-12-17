@@ -39,4 +39,8 @@ public sealed record SyncTaskConfig(
     /// <summary>历史库总量上限（MB，本任务全部版本合计）。超限从最旧的开始删，每个文件至少保留 1 份。
     /// 0 = 不限。默认 2048（v2.0.0 S2-b）。</summary>
     public int HistoryMaxMB { get; init; } = 2048;
+
+    /// <summary>增量同步（v2.0.0 S3，实验性）：事件触发的通道只重扫有变动的文件夹，周期对账/手动仍是全量。
+    /// 默认关——大目录用户显式开启试用，稳定后再默认开。</summary>
+    public bool IncrementalSync { get; init; } = false;
 }

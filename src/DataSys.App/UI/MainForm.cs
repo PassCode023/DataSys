@@ -953,7 +953,9 @@ public sealed class MainForm : Form
             var elapsedText = live.PassStartedUtc is not null && live.PassEndedUtc is not null
                 ? $"，用时 {(live.PassEndedUtc.Value - live.PassStartedUtc.Value).TotalSeconds:F1} 秒"
                 : "";
-            _detailHeader.Text = $"「{runner.Name}」上轮同步：完成 {live.Done}/{live.Total}{elapsedText}，共 {FormatBytes(live.BytesDone)}　" +
+            // 扫描说明（v2.0.0 S3）：增量通道标明「重扫 N/M 个目录」，让用户知道这一轮没整树重扫
+            var scanNote = status.LastSummary?.ScanNote is { } note ? note + "。" : "";
+            _detailHeader.Text = $"「{runner.Name}」{scanNote}上轮同步：完成 {live.Done}/{live.Total}{elapsedText}，共 {FormatBytes(live.BytesDone)}　" +
                                  $"最近同步：{FormatTime(status.LastPassAtUtc)}";
             _detailCurrent.Text = "";
             _detailBar.Visible = true;

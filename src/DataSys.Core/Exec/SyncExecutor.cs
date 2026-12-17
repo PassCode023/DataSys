@@ -52,6 +52,9 @@ public sealed record SyncPassResult(
 
     /// <summary>本轮按「未知」保护的文件相对路径清单（v1.9 上行界面：详情面板红框、待重试计数、退避重试）。</summary>
     public IReadOnlyList<string> UnknownFiles { get; init; } = [];
+
+    /// <summary>扫描说明（v2.0.0 S3）：增量通道显示「增量：重扫 N/M 个目录」，全量通道为 null。</summary>
+    public string? ScanNote { get; init; }
 }
 
 /// <summary>一条文件级同步动作记录（供 UI「最近同步文件」表展示）。</summary>

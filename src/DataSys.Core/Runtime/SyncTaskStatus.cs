@@ -46,14 +46,17 @@ public sealed record SyncPassSummary(
     int Conflicts,
     int Renamed,
     int Failed,
-    IReadOnlyList<string> LogEntries)
+    IReadOnlyList<string> LogEntries,
+    string? ScanNote = null)
 {
     /// <summary>失败数 = 失败动作 + 扫描时读不出来的目录 + 哈希/内容裁决暂时读不了的文件
     /// （三者都要按退避重试，界面上同为「N 项待重试」；v1.9 起未知文件不再只写文件日志——
-    /// 那样任务行永远绿箭，用户完全看不见这一轮还有什么没同步）。</summary>
+    /// 那样任务行永远绿箭，用户完全看不见这一轮还有什么没同步）。
+    /// ScanNote=扫描说明（v2.0.0 S3：增量通道显示「增量：重扫 N/M 个目录」，全量为 null）。</summary>
     public static SyncPassSummary From(DateTime completedAtUtc, SyncPassResult result)
         => new(completedAtUtc, result.Copied, result.Deleted, result.Conflicts, result.Renamed,
-            result.Failures.Count + result.ScanErrors.Count + result.UnknownFiles.Count, result.LogEntries);
+            result.Failures.Count + result.ScanErrors.Count + result.UnknownFiles.Count, result.LogEntries,
+            result.ScanNote);
 }
 
 /// <summary>任务当前状态快照（UI 轮询用）。Live=通道进行中/最近一轮的实时进度。

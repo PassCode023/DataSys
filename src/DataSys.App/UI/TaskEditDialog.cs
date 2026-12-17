@@ -39,6 +39,11 @@ public sealed class TaskEditDialog : Form
     {
         Minimum = 0, Maximum = 1_000_000, Value = 2048, Dock = DockStyle.Fill,   // v2.0.0 S2-b：总量上限（0=不限）
     };
+    private readonly CheckBox _incrementalSync = new()
+    {
+        Text = "只处理有变动的文件夹（大目录提速，实验性）", AutoSize = true,
+        // v2.0.0 S3：事件触发的通道只重扫脏目录；周期对账/手动同步仍是全量兜底。默认关（试用后默认开）
+    };
     private readonly TextBox _exclude = new()
     {
         Multiline = true, Height = 88, Dock = DockStyle.Fill,
@@ -120,6 +125,7 @@ public sealed class TaskEditDialog : Form
         AddRow(advGrid, "排除规则（每行一个）：", ExcludeCell());
         AddRow(advGrid, "", _verifyAfterCopy);
         AddRow(advGrid, "", _enableHistory);
+        AddRow(advGrid, "", _incrementalSync);
         AddRow(advGrid, "历史保留份数/天/总量上限：", VersionsDaysRow());
 
         var advanced = new GroupBox { Text = "高级选项", Dock = DockStyle.Fill, AutoSize = true };
@@ -340,6 +346,7 @@ public sealed class TaskEditDialog : Form
         SetClamped(_histMb, Config.HistoryMaxMB);
         _verifyAfterCopy.Checked = Config.VerifyAfterCopy;
         _enableHistory.Checked = Config.EnableHistory;
+        _incrementalSync.Checked = Config.IncrementalSync;
         _exclude.Text = string.Join(Environment.NewLine, Config.ExcludePatterns);
     }
 
@@ -424,6 +431,7 @@ public sealed class TaskEditDialog : Form
             SpeedLimitKBps = (long)_speedLimit.Value,
             VerifyAfterCopy = _verifyAfterCopy.Checked,
             EnableHistory = _enableHistory.Checked,
+            IncrementalSync = _incrementalSync.Checked,
             HistoryMaxVersions = (int)_histVersions.Value,
             HistoryRetentionDays = (int)_histDays.Value,
             HistoryMaxMB = (int)_histMb.Value,

@@ -32,6 +32,13 @@ public sealed record SyncPassOptions
     /// 测试按次注入，不再有跨测试集合互踩的静态字段。null = 用 FileHasher.HashFile（SHA-256）。
     /// 参数为完整路径与取消令牌；返回 hex 小写哈希，null = 读不了（按「未知」保护）。</summary>
     public Func<string, CancellationToken, string?>? HashFile { get; init; }
+
+    /// <summary>增量扫描快照（v2.0.0 S3）：非 null 时事件触发的通道只重扫脏目录，
+    /// 全量通道完成后发布快照。null = 每轮整树扫描（默认行为）。</summary>
+    public Scan.ScanSnapshotStore? Incremental { get; init; }
+
+    /// <summary>强制本轮整树扫描（周期对账/手动/回退场景）。仅在 Incremental 非 null 时有意义。</summary>
+    public bool ForceFullScan { get; init; }
 }
 
 /// <summary>
@@ -81,6 +88,39 @@ public static class SyncPass
         }
 
         ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: 0, Current: currentDir));
+        Dictionary<string, FileEntry> local, remote;
+        string? scanNote = null;
+
+        // 增量扫描（v2.0.0 S3 阶段一）：事件触发的通道只重扫脏目录；任一侧回退/失败 → 整轮全量
+        //（全量发布快照，两条路径的产出对后续阶段完全同构；读不出来的目录走同一个上报入口）
+        if (options.Incremental is { } incremental && !options.ForceFullScan)
+        {
+            var rLocal = Task.Run(() => incremental.TryScanSide(localRoot, filter, options.Cancel,
+                (rel, ex) => ReportUnreadable(isLocal: true, rel, ex)));
+            var rRemote = Task.Run(() => incremental.TryScanSide(remoteRoot, filter, options.Cancel,
+                (rel, ex) => ReportUnreadable(isLocal: false, rel, ex)));
+            try
+            {
+                Task.WaitAll(rLocal, rRemote);
+            }
+            catch (AggregateException ex)
+            {
+                throw ex.InnerExceptions[0];
+            }
+            if (rLocal.Result is { } rl && rRemote.Result is { } rr)
+            {
+                local = rl.Entries;
+                remote = rr.Entries;
+                scanned = local.Count + remote.Count;
+                ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: scanned, Current: currentDir));
+                scanNote = $"增量：重扫 {rl.RescannedDirs + rr.RescannedDirs}/{rl.TotalDirs + rr.TotalDirs} 个目录";
+                options.Cancel.ThrowIfCancellationRequested();   // 阶段边界检查点
+                ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff));
+                goto afterScan;
+            }
+            // 任一侧回退 → 落到下面的全量扫描（快照随后由全量发布）
+        }
+
         // 双端并行扫描：扫描墙钟 ≈ 较慢一端（顺序扫描是 120 万级通道耗时的最大单项）
         var scanLocal = Task.Run(() => TreeScanner.Scan(localRoot, filter, OnEntry, OnDirectory, options.Cancel,
             (rel, ex) => ReportUnreadable(isLocal: true, rel, ex)));
@@ -94,10 +134,14 @@ public static class SyncPass
         {
             throw ex.InnerExceptions[0];   // 还原原始异常（DirectoryNotFoundException/OCE 供上层语义化处理）
         }
-        var local = scanLocal.Result;
-        var remote = scanRemote.Result;
+        local = scanLocal.Result;
+        remote = scanRemote.Result;
         scanned = local.Count + remote.Count;
         ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: scanned, Current: currentDir));
+        options.Incremental?.PublishFull(localRoot, local);    // v2.0.0 S3：全量完成后发布快照
+        options.Incremental?.PublishFull(remoteRoot, remote);
+
+    afterScan:
         var baseline = store.LoadBaseline();
 
         options.Cancel.ThrowIfCancellationRequested();   // 阶段边界检查点
@@ -154,6 +198,7 @@ public static class SyncPass
             AffectedFiles = (executed.AffectedFiles ?? []).Concat(hashWrites).ToList(),
             UnknownFileCount = unknownFiles.Count,
             UnknownFiles = unknownFiles,
+            ScanNote = scanNote,
         };
     }
 
