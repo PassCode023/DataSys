@@ -131,7 +131,7 @@ public class LayoutGateTests
     });
 
     // ---------- 高 DPI（v1.7.3）：本机 100% 缩放，无法真实渲染高 DPI；用框架自己的 Scale()（与
-    // PerMonitor 模式下「窗体创建于高 DPI 屏幕」走的是同一段缩放代码）把六个窗体放大 1.5 倍再扫。
+    // PerMonitor 模式下「窗体创建于高 DPI 屏幕」走的是同一段缩放代码）把全部窗体放大 1.5 倍再扫。
     // 说明：本程序未配置 HighDpiMode，实际运行于 SystemAware——真实高 DPI 屏由系统整体位图缩放，
     // 版式由 Windows 保证；本测试锁的是将来切到 PerMonitorV2 时的行为 ----------
 
@@ -147,7 +147,7 @@ public class LayoutGateTests
     }
 
     [Fact]
-    public void 六窗体按百分之一百五十缩放后_无重叠与截断()
+    public void 七窗体按百分之一百五十缩放后_无重叠与截断()
     {
         StaRun(() =>
         {
@@ -157,8 +157,9 @@ public class LayoutGateTests
             using var pick = ScaleBy150(new FolderPickDialog());
             using var year = ScaleBy150(new YearRangeDialog());
             using var result = ScaleBy150(new SyncResultForm());
+            using var history = ScaleBy150(new HistoryForm());   // v1.9 新增窗体，纳入同一口径
 
-            foreach (Form f in new Form[] { main, edit, log, pick, year, result })
+            foreach (Form f in new Form[] { main, edit, log, pick, year, result, history })
             {
                 var overlaps = LayoutOverlapScanner.Scan(f);
                 Assert.True(overlaps.Count == 0, $"{f.Text} 在 150% 缩放下出现 {overlaps.Count} 处重叠：{string.Join("; ", overlaps.Select(o => $"{o.Container}: [{o.ControlA}]×[{o.ControlB}]"))}");

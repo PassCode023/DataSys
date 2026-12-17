@@ -10,7 +10,8 @@ public sealed class LogForm : Form
         Dock = DockStyle.Fill,
         ScrollBars = ScrollBars.Vertical,
         Font = new Font("Consolas", 9F),
-        WordWrap = false,
+        WordWrap = true,   // v1.9.1：长日志行（时间前缀 + 路径/副本名）折行显示。此前关闭折行却只配了纵向滚动条，
+                           // 比窗口宽的行右半截被切掉且鼠标看不到（最小窗宽下连「今日暂无日志：路径」都看不全）
     };
     private readonly Button _btnRefresh = new() { Text = "刷新", AutoSize = true };
     private readonly Button _btnOpenDir = new() { Text = "打开日志目录", AutoSize = true };

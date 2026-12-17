@@ -634,8 +634,18 @@ public sealed class MainForm : Form
     private void ApplyColumnWidths()
     {
         var widths = ComputeColumnWidths(_list.ClientSize.Width, _list.Font);
-        for (var i = 0; i < widths.Length && i < _list.Columns.Count; i++)
-            _list.Columns[i].Width = widths[i];
+        // BeginUpdate/EndUpdate 这一层不能省（v1.9.1）：原生 ListView 处理窗口缩放时先按「旧列宽」判定内容更宽、
+        // 弹出横向滚动条，之后改列宽它不会自行收起，要等下一次定时刷新才消失。收尾的 EndUpdate 让它当场按新列宽重算。
+        _list.BeginUpdate();
+        try
+        {
+            for (var i = 0; i < widths.Length && i < _list.Columns.Count; i++)
+                _list.Columns[i].Width = widths[i];
+        }
+        finally
+        {
+            _list.EndUpdate();
+        }
     }
 
     private static string StateName(SyncTaskState state) => state switch

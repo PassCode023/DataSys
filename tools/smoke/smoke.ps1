@@ -1,13 +1,13 @@
 ﻿# ============================================================
 # DataSys isolated smoke test (lives in the repo since v1.9; pack.cmd runs it automatically).
-# Usage: powershell -File tools\smoke\smoke.ps1 [-Version 1.9.0]  (zip: publish\DataSys.App-<Version>.zip) (real exe from zip).
+# Usage: powershell -File tools\smoke\smoke.ps1 [-Version 1.9.1]  (zip: publish\DataSys.App-<Version>.zip) (real exe from zip).
 # UTF-8 with BOM REQUIRED (Chinese log matching; engine log
 # file is UTF-8, read here with -Encoding UTF8).
 # All paths are per-run %TEMP% sandboxes; every exit path
 # kills the app, lock and writer processes; sandbox kept on
 # failure with diagnostics.
 # ============================================================
-param([string]$Version = '1.9.0')
+param([string]$Version = '1.9.1')
 $ErrorActionPreference = 'Continue'
 $stamp   = Get-Date -Format 'yyyyMMdd-HHmmss'
 $root    = Join-Path $env:TEMP ("datasync-smoke-" + $stamp)
