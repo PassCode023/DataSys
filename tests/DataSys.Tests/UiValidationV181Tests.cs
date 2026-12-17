@@ -219,6 +219,12 @@ public class UiValidationV181Tests
             Assert.Equal(2, form.VersionList.Items.Count);       // 两个版本，时间倒序
 
             Assert.False(form.CanRestoreSelected);   // 未选中具体版本：还原按钮禁用
+            Assert.False(form.SaveAsEnabled);        // v2.0.0 S2-d：另存为同样禁用
+
+            _ = form.VersionList.Handle;             // 离屏窗体无句柄时 Selected=true 是无操作（既有坑）
+            form.VersionList.Items[0].Selected = true;   // 触发 SelectedIndexChanged → UpdateButtons（v2.0.0 已接线）
+            Assert.True(form.SaveAsEnabled);         // 选中具体版本后可另存
+            Assert.True(form.CanRestoreSelected);    // 还原按钮同时点亮（v1.9.0 缺陷回归锁定：此前从未接线）
         }
         finally
         {

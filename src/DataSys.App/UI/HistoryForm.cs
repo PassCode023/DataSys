@@ -25,6 +25,7 @@ public sealed class HistoryForm : Form
     };
     private readonly Button _btnOpen = new() { Text = "打开所在文件夹", AutoSize = true, Enabled = false };
     private readonly Button _btnRestore = new() { Text = "还原此版本", AutoSize = true, Enabled = false };
+    private readonly Button _btnSaveAs = new() { Text = "另存为…", AutoSize = true, Enabled = false };
     private readonly Button _btnClose = new() { Text = "关闭", AutoSize = true };
     private readonly string _localRoot;
     private readonly string _remoteRoot;
@@ -45,6 +46,13 @@ public sealed class HistoryForm : Form
 
     /// <summary>测试访问：「还原此版本」按钮的可用状态（未选中版本时必须禁用）。</summary>
     internal bool CanRestoreSelected => _btnRestore.Enabled;
+
+    /// <summary>测试访问：「另存为…」按钮的可用状态（v2.0.0 S2-d，未选中版本时必须禁用）。</summary>
+    internal bool SaveAsEnabled => _btnSaveAs.Enabled;
+
+    /// <summary>测试访问：离屏窗体句柄已建时 SelectedIndexChanged 会触发刷新，但为确定性起见
+    /// 提供与事件同一入口的显式刷新。</summary>
+    internal void RefreshVersionsForTest() => RefreshVersions();
 
     /// <summary>门禁/设计时用：空窗体。</summary>
     public HistoryForm()
@@ -94,7 +102,7 @@ public sealed class HistoryForm : Form
             Padding = new Padding(12),
             WrapContents = false,
         };
-        buttons.Controls.AddRange([_btnClose, _btnRestore, _btnOpen]);
+        buttons.Controls.AddRange([_btnClose, _btnSaveAs, _btnRestore, _btnOpen]);
 
         var hint = new Label
         {
@@ -112,8 +120,10 @@ public sealed class HistoryForm : Form
         Controls.Add(hint);
 
         _files.SelectedIndexChanged += (_, _) => RefreshVersions();
+        _versions.SelectedIndexChanged += (_, _) => UpdateButtons();   // v2.0.0：此前没接——选中版本后按钮永远不亮（真实缺陷，本测试首次覆盖启用态才暴露）
         _btnOpen.Click += (_, _) => OpenArchiveFolder();
         _btnRestore.Click += (_, _) => RestoreSelected();
+        _btnSaveAs.Click += (_, _) => SaveSelectedAs();
         _btnClose.Click += (_, _) => Close();
 
         Load += (_, _) => Reload(taskName, historyRoot);
@@ -155,6 +165,7 @@ public sealed class HistoryForm : Form
     {
         var hasVersion = _versions.SelectedItems.Count > 0;
         _btnOpen.Enabled = hasVersion;
+        _btnSaveAs.Enabled = hasVersion;
         _btnRestore.Enabled = hasVersion && !string.IsNullOrEmpty(_localRoot) && !string.IsNullOrEmpty(_remoteRoot);
     }
 
@@ -170,6 +181,31 @@ public sealed class HistoryForm : Form
         catch (Exception ex)
         {
             MessageBox.Show(this, FailureText.Notice("打开文件夹失败", ex), "错误",
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    /// <summary>把选中的归档复制到用户指定的位置（v2.0.0 S2-d）：不动同步目录——
+    /// 存到同步目录内会被当成新文件同步到另一端，提示语说明这一点。</summary>
+    private void SaveSelectedAs()
+    {
+        if (SelectedVersion is not { } v) return;
+        using var dialog = new SaveFileDialog
+        {
+            Title = "把历史版本另存为",
+            FileName = Path.GetFileName(v.RelPath),
+            Filter = "所有文件 (*.*)|*.*",
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            File.Copy(v.ArchivePath, dialog.FileName, overwrite: true);
+            MessageBox.Show(this, $"已另存「{v.RelPath}」（{v.ArchivedAt:yyyy-MM-dd HH:mm:ss} 的版本）到：\n{dialog.FileName}",
+                "另存完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, FailureText.Notice("另存失败", ex), "错误",
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
