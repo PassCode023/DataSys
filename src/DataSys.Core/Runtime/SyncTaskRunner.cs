@@ -139,6 +139,17 @@ public sealed class SyncTaskRunner : IDisposable
     private Exec.CumulativeStats _totals = Exec.CumulativeStats.Empty;
     private EchoIndex _echo = EchoIndex.From([]);   // 上一轮受影响路径索引：其事件按回声忽略（不可变整份替换）
 
+    /// <summary>清空运行期累计计数（v2.0.0 S5-b：结果明细窗「清零」按钮入口）。
+    /// 同锁内重发 live 快照，UI 下一秒刷新立即看到归零，不必等下一轮通道。</summary>
+    public void ResetTotals()
+    {
+        lock (_liveGate)
+        {
+            _totals = Exec.CumulativeStats.Empty;
+            _live = _live with { Totals = _totals };
+        }
+    }
+
     /// <summary>状态快照（组合实时进度）。状态与阶段在同一锁内发布/读取，UI 永远拿到一致的 (状态, 阶段) 组合，
     /// 不会出现「状态=空闲 但 阶段=扫描中」的自相矛盾。</summary>
     public SyncTaskStatus Status

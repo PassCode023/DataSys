@@ -17,6 +17,21 @@ public sealed class SyncResultForm : Form
     private string _taskSig = "";
     private string _failSig = "";
     private string _fileSig = "";
+    private Button _btnResetTotals = null!;
+
+    /// <summary>累计口径说明（v2.0.0 S5-b，测试锁定文案）。</summary>
+    internal const string TotalsCaption = "累计 = 本次运行以来的合计，重启后清零";
+    internal Button ResetTotalsButton => _btnResetTotals;
+
+    private void ResetTotalsConfirmed()
+    {
+        var confirm = MessageBox.Show(this, "把全部任务的累计计数清零？", "清零确认",
+            MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        if (confirm != DialogResult.Yes) return;
+        foreach (var runner in _orchestrator?.Tasks ?? [])
+            runner.ResetTotals();
+        RefreshAll();
+    }
 
     public SyncResultForm(SyncOrchestrator? orchestrator = null)
     {
@@ -46,6 +61,21 @@ public sealed class SyncResultForm : Form
             ("task", "任务", 100), ("file", "失败文件/目录", 200), ("reason", "失败原因", 260), ("handling", "处理方式", 200),
         });
 
+        // 累计口径说明 + 清零（v2.0.0 S5-b）：累计是进程内合计，此前既无口径说明也无清零入口
+        var top = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, WrapContents = false, Padding = new Padding(8, 6, 8, 2) };
+        var caption = new Label
+        {
+            Text = TotalsCaption,
+            AutoSize = true,
+            ForeColor = SystemColors.GrayText,
+            Margin = new Padding(3, 6, 12, 3),
+            Anchor = AnchorStyles.Left,
+        };
+        _btnResetTotals = new Button { Text = "清零", AutoSize = true };
+        _btnResetTotals.Click += (_, _) => ResetTotalsConfirmed();
+        top.Controls.Add(caption);
+        top.Controls.Add(_btnResetTotals);
+
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 30));
@@ -55,6 +85,7 @@ public sealed class SyncResultForm : Form
         layout.Controls.Add(_fileGrid, 0, 1);
         layout.Controls.Add(_failGrid, 0, 2);
         Controls.Add(layout);
+        Controls.Add(top);   // Dock 顺序：后加的先填充——top 贴顶，layout 占其余全部
 
         // 路径这类没有空格的长串不会在单元格中间折行、会被列边缘切掉：显示时按列宽插入折行点（见 GridText）
         foreach (var grid in new[] { _fileGrid, _failGrid })
