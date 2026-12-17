@@ -108,7 +108,9 @@ public sealed class SyncTaskRunner : IDisposable
         // 历史版本库与状态库同根（%APPDATA%\DataSys\state\history\任务名\…），测试亦随沙盒目录隔离
         _history = new History.HistoryStore(
             Path.Combine(Path.GetDirectoryName(Path.GetFullPath(stateDbPath))!, "history"),
-            config.Name, config.HistoryMaxVersions, TimeSpan.FromDays(config.HistoryRetentionDays), _log);
+            config.Name, config.HistoryMaxVersions, TimeSpan.FromDays(config.HistoryRetentionDays),
+            maxTotalBytes: config.HistoryMaxMB * 1024L * 1024L,   // v2.0.0 S2-b：总量上限（0=不限）
+            _log);
         _status = new SyncTaskStatus(SyncTaskState.Idle, null, null);
     }
 

@@ -35,6 +35,10 @@ public sealed class TaskEditDialog : Form
     {
         Minimum = 1, Maximum = 3650, Value = 90, Dock = DockStyle.Fill,
     };
+    private readonly NumericUpDown _histMb = new()
+    {
+        Minimum = 0, Maximum = 1_000_000, Value = 2048, Dock = DockStyle.Fill,   // v2.0.0 S2-b：总量上限（0=不限）
+    };
     private readonly TextBox _exclude = new()
     {
         Multiline = true, Height = 88, Dock = DockStyle.Fill,
@@ -49,9 +53,10 @@ public sealed class TaskEditDialog : Form
     /// <summary>编辑后的配置（DialogResult.OK 时有效）。</summary>
     public SyncTaskConfig Config { get; private set; }
 
-    /// <summary>测试访问：数值夹取（越界手写配置不再炸「编辑」按钮）的两个代表字段。</summary>
+    /// <summary>测试访问：数值夹取（越界手写配置不再炸「编辑」按钮）的代表字段。</summary>
     internal NumericUpDown DebounceBox => _debounce;
     internal NumericUpDown HistDaysBox => _histDays;
+    internal NumericUpDown HistMbBox => _histMb;
 
     /// <param name="takenNames">已存在的任务名（v1.8.1 重名拦截：重名任务的第二个此前会被编排器
     /// 静默跳过、永远不同步）。编辑时传入排除自身以外的全部任务名。</param>
@@ -115,7 +120,7 @@ public sealed class TaskEditDialog : Form
         AddRow(advGrid, "排除规则（每行一个）：", ExcludeCell());
         AddRow(advGrid, "", _verifyAfterCopy);
         AddRow(advGrid, "", _enableHistory);
-        AddRow(advGrid, "历史保留份数/天：", VersionsDaysRow());
+        AddRow(advGrid, "历史保留份数/天/总量上限：", VersionsDaysRow());
 
         var advanced = new GroupBox { Text = "高级选项", Dock = DockStyle.Fill, AutoSize = true };
         advanced.Controls.Add(advGrid);
@@ -285,24 +290,30 @@ public sealed class TaskEditDialog : Form
         // v1.8.1：单位标签此前只锚定 Left（垂直居中），实测渲染掉到输入框下一行
         // （输入框 y=513-534、标签 y=547-557，三次门禁一致，自动门禁不查这类错位）。
         // 改为显式单行 + 标签顶部锚定：与输入框同行、文字与框内数字基线对齐。
+        // v2.0.0 S2-b：第三对=历史库总量上限 MB（0=不限）
         var panel = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            ColumnCount = 4,
+            ColumnCount = 6,
             RowCount = 1,
             AutoSize = true,
         };
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 34));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var l1 = new Label { Text = "份数", AutoSize = true, Anchor = AnchorStyles.Left | AnchorStyles.Top, Margin = new Padding(6, 8, 3, 0) };
         var l2 = new Label { Text = "天数", AutoSize = true, Anchor = AnchorStyles.Left | AnchorStyles.Top, Margin = new Padding(6, 8, 3, 0) };
+        var l3 = new Label { Text = "MB（0=不限）", AutoSize = true, Anchor = AnchorStyles.Left | AnchorStyles.Top, Margin = new Padding(6, 8, 3, 0) };
         panel.Controls.Add(_histVersions, 0, 0);
         panel.Controls.Add(l1, 1, 0);
         panel.Controls.Add(_histDays, 2, 0);
         panel.Controls.Add(l2, 3, 0);
+        panel.Controls.Add(_histMb, 4, 0);
+        panel.Controls.Add(l3, 5, 0);
         return panel;
     }
 
@@ -326,6 +337,7 @@ public sealed class TaskEditDialog : Form
         SetClamped(_speedLimit, Config.SpeedLimitKBps);
         SetClamped(_histVersions, Config.HistoryMaxVersions);
         SetClamped(_histDays, Config.HistoryRetentionDays);
+        SetClamped(_histMb, Config.HistoryMaxMB);
         _verifyAfterCopy.Checked = Config.VerifyAfterCopy;
         _enableHistory.Checked = Config.EnableHistory;
         _exclude.Text = string.Join(Environment.NewLine, Config.ExcludePatterns);
@@ -414,6 +426,7 @@ public sealed class TaskEditDialog : Form
             EnableHistory = _enableHistory.Checked,
             HistoryMaxVersions = (int)_histVersions.Value,
             HistoryRetentionDays = (int)_histDays.Value,
+            HistoryMaxMB = (int)_histMb.Value,
             ExcludePatterns = _exclude.Text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
                 .Select(p => p.Trim())
                 .Where(p => p.Length > 0)

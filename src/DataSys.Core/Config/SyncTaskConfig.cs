@@ -35,4 +35,8 @@ public sealed record SyncTaskConfig(
 
     /// <summary>历史版本最大保留天数。</summary>
     public int HistoryRetentionDays { get; init; } = 90;
+
+    /// <summary>历史库总量上限（MB，本任务全部版本合计）。超限从最旧的开始删，每个文件至少保留 1 份。
+    /// 0 = 不限。默认 2048（v2.0.0 S2-b）。</summary>
+    public int HistoryMaxMB { get; init; } = 2048;
 }
