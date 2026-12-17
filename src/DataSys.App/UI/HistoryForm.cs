@@ -27,8 +27,19 @@ public sealed class HistoryForm : Form
     private readonly Button _btnRestore = new() { Text = "还原此版本", AutoSize = true, Enabled = false };
     private readonly Button _btnSaveAs = new() { Text = "另存为…", AutoSize = true, Enabled = false };
     private readonly Button _btnClose = new() { Text = "关闭", AutoSize = true };
+    private readonly TextBox _folderBox = new() { Width = 220 };
+    private readonly DateTimePicker _asOfPicker = new()
+    {
+        Format = DateTimePickerFormat.Custom,
+        CustomFormat = "yyyy-MM-dd HH:mm:ss",
+        ShowUpDown = true,
+        Width = 170,
+    };
+    private readonly Button _btnRestoreFolder = new() { Text = "还原此文件夹到该时间点…", AutoSize = true };
     private readonly string _localRoot;
     private readonly string _remoteRoot;
+    private readonly Func<string, DateTime, bool>? _restoreTrigger;
+    private HistoryStore _store = null!;
 
     private List<HistoryVersion> _all = [];
 
@@ -50,6 +61,10 @@ public sealed class HistoryForm : Form
     /// <summary>测试访问：「另存为…」按钮的可用状态（v2.0.0 S2-d，未选中版本时必须禁用）。</summary>
     internal bool SaveAsEnabled => _btnSaveAs.Enabled;
 
+    /// <summary>测试访问：文件夹时间点还原条（v2.0.0 S2-c；无触发入口时整条隐藏）。</summary>
+    internal bool RestoreStripVisible => _btnRestoreFolder.Visible;
+    internal Button RestoreFolderButton => _btnRestoreFolder;
+
     /// <summary>测试访问：离屏窗体句柄已建时 SelectedIndexChanged 会触发刷新，但为确定性起见
     /// 提供与事件同一入口的显式刷新。</summary>
     internal void RefreshVersionsForTest() => RefreshVersions();
@@ -60,10 +75,12 @@ public sealed class HistoryForm : Form
     {
     }
 
-    public HistoryForm(string taskName, string historyRoot, string localRoot, string remoteRoot)
+    public HistoryForm(string taskName, string historyRoot, string localRoot, string remoteRoot,
+        Func<string, DateTime, bool>? restoreTrigger = null)
     {
         _localRoot = localRoot;
         _remoteRoot = remoteRoot;
+        _restoreTrigger = restoreTrigger;
 
         Text = string.IsNullOrEmpty(taskName) ? "历史版本" : $"历史版本：{taskName}";
         FormBorderStyle = FormBorderStyle.Sizable;
@@ -115,9 +132,31 @@ public sealed class HistoryForm : Form
             ForeColor = SystemColors.GrayText,
         };
 
+        // 文件夹时间点还原（v2.0.0 S2-c）：范围 + 时间 + 预览确认，在通道循环内串行执行
+        var restoreStrip = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            WrapContents = true,   // 最小窗宽下换行成两行（工具条红线：宁可换行不裁切）
+            Padding = new Padding(10, 6, 10, 2),
+        };
+        restoreStrip.Controls.Add(new Label
+        {
+            Text = "文件夹（空=整个任务）：",
+            AutoSize = true,
+            Margin = new Padding(3, 6, 6, 0),
+        });
+        restoreStrip.Controls.Add(_folderBox);
+        restoreStrip.Controls.Add(new Label { Text = "　时间点：", AutoSize = true, Margin = new Padding(6, 6, 3, 0) });
+        restoreStrip.Controls.Add(_asOfPicker);
+        restoreStrip.Controls.Add(_btnRestoreFolder);
+        _btnRestoreFolder.Click += (_, _) => RestoreFolderAsOf();
+        restoreStrip.Visible = _restoreTrigger is not null;   // 无触发入口（门禁空窗）时整行隐藏
+
         Controls.Add(split);
         Controls.Add(buttons);
         Controls.Add(hint);
+        Controls.Add(restoreStrip);   // Dock 顺序：后加的先填充——说明行最上、还原条次之、按钮条再次
 
         _files.SelectedIndexChanged += (_, _) => RefreshVersions();
         _versions.SelectedIndexChanged += (_, _) => UpdateButtons();   // v2.0.0：此前没接——选中版本后按钮永远不亮（真实缺陷，本测试首次覆盖启用态才暴露）
@@ -125,15 +164,53 @@ public sealed class HistoryForm : Form
         _btnRestore.Click += (_, _) => RestoreSelected();
         _btnSaveAs.Click += (_, _) => SaveSelectedAs();
         _btnClose.Click += (_, _) => Close();
+        _files.SelectedIndexChanged += (_, _) =>
+        {
+            // 选中文件顺带预填文件夹框（其所在目录），方便「还原这个文件夹」
+            if (_files.SelectedItem is { } sel)
+                _folderBox.Text = sel.ToString() is { } s && s.Contains('/') ? s[..s.LastIndexOf('/')] : "";
+        };
 
         Load += (_, _) => Reload(taskName, historyRoot);
+    }
+
+    /// <summary>把文件夹（空=整个任务）还原到所选时间点（v2.0.0 S2-c）：先预览将还原的文件数，
+    /// 确认后交通道循环串行执行（还原期间不跑同步）。</summary>
+    private void RestoreFolderAsOf()
+    {
+        if (_restoreTrigger is not { } trigger) return;
+        var folder = _folderBox.Text.Trim().Replace('\\', '/').TrimEnd('/');
+        var asOf = _asOfPicker.Value;
+        var versions = _store.VersionsAsOf(folder, asOf);
+        if (versions.Count == 0)
+        {
+            MessageBox.Show(this, "没有文件在该时间点之后被覆盖/删除——当前内容就是这个时间点的内容，无需还原。",
+                "无需还原", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        var preview = string.Join("\n", versions.Take(5).Select(v => $"  {v.RelPath}（{v.ArchivedAt:yyyy-MM-dd HH:mm:ss} 的版本）"));
+        var confirm = MessageBox.Show(this,
+            $"将还原 {versions.Count} 个文件到 {asOf:yyyy-MM-dd HH:mm:ss} 的内容，写回本地与远程两端：\n" +
+            preview + (versions.Count > 5 ? $"\n  …等共 {versions.Count} 个" : "") +
+            "\n\n当前内容会先存进历史版本（可撤销）；没有晚于该时间点归档的文件保持不动，绝不删除现有文件。\n" +
+            "还原在同步通道内串行执行，期间同步暂停，完成情况见任务详情。",
+            "还原确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        if (confirm != DialogResult.Yes) return;
+        if (!trigger(folder, asOf))
+        {
+            MessageBox.Show(this, "任务未在运行（已暂停或已停止），请先恢复任务再还原。",
+                "无法还原", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        MessageBox.Show(this, "还原已开始（期间同步暂停）。完成后详情面板与日志会显示还原结果。",
+            "还原进行中", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     /// <summary>读取历史库并填充文件清单（可反复调用：还原后刷新）。</summary>
     public void Reload(string taskName, string historyRoot)
     {
-        var store = new HistoryStore(historyRoot, taskName);
-        _all = [.. store.ListAll()];
+        _store = new HistoryStore(historyRoot, taskName);
+        _all = [.. _store.ListAll()];
         _files.BeginUpdate();
         _files.Items.Clear();
         foreach (var rel in _all.Select(v => v.RelPath).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))

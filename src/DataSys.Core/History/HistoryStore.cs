@@ -247,6 +247,24 @@ public sealed class HistoryStore
         @"^(?<name>.+)\.(?<stamp>\d{8}-\d{6}-\d{3})(?:-\d+)?(?<ext>\..+)?$",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
+    /// <summary>
+    /// 「还原文件夹到时间点 T」的版本选取（v2.0.0 S2-c）：范围内每个有历史的文件，
+    /// 取「归档时间晚于 T 的最早一份」——归档保存的是被替换前一刻的内容，晚于 T 的最早归档
+    /// 就是 T 时刻的内容。没有晚于 T 的归档的文件不出现在结果里（当前内容即 T 时刻的内容，保持不动）。
+    /// folderRel 为空串 = 整个任务。
+    /// </summary>
+    public IReadOnlyList<HistoryVersion> VersionsAsOf(string folderRel, DateTime asOf)
+    {
+        var prefix = folderRel.Length == 0 ? "" : folderRel.TrimEnd('/') + "/";
+        return ListAll()
+            .Where(v => v.ArchivedAt > asOf)
+            .Where(v => prefix.Length == 0 || v.RelPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            .GroupBy(v => v.RelPath, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.OrderBy(v => v.ArchivedAt).First())
+            .OrderBy(v => v.RelPath, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
     /// <summary>拆解版本文件名「name.yyyyMMdd-HHmmss-fff[-n].ext」→（原文件名 name.ext，归档时刻）。
     /// 「-n」是并发改名保护的序号后缀；无扩展名（ext 段缺失）同样支持；非版本命名的文件返回 false。
     /// 不用 Path.GetExtension：无扩展名文件的时间戳段会被它整个当成扩展名。</summary>

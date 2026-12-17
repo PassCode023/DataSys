@@ -256,6 +256,22 @@ public sealed class SyncTaskRunner : IDisposable
     /// <summary>兼容入口：触发结果不关心时使用（行为同 TryTriggerNow，只是丢弃返回值）。</summary>
     public void TriggerNow() => TryTriggerNow();
 
+    private (string Folder, DateTime AsOf)? _restoreRequest;   // 历史还原请求（_gate 内读写，v2.0.0 S2-c）
+
+    /// <summary>请求「把文件夹还原到时间点」（v2.0.0 S2-c）：在通道循环内串行执行——
+    /// 还原期间不跑同步通道，避免还原写到一半被同步按新者胜覆盖回去。
+    /// 暂停/停止状态下拒绝并返回 false（与 TryTriggerNow 同口径）。</summary>
+    public bool TryRestoreHistory(string folderRel, DateTime asOf)
+    {
+        lock (_gate)
+        {
+            if (!_running || _paused) return false;
+            _restoreRequest = (folderRel, asOf);
+            Pulse();
+            return true;
+        }
+    }
+
     /// <summary>防抖定时器到点：与用户显式请求分开，产生的旗标允许被收尾清理（回声丢弃）。</summary>
     private void EchoTrigger()
     {
@@ -290,26 +306,36 @@ public sealed class SyncTaskRunner : IDisposable
             bool probe;      // 这一轮走增量复查（声明在锁外：锁块内赋值，锁块外使用）
             bool targeted;   // 这一轮走定点重试（失败动作只重判那些路径，v1.7.6）
             bool eventTriggered;   // 这一轮走增量扫描（纯事件触发且开关开启，v2.0.0 S3）
+            bool restore;    // 这一轮走历史还原（v2.0.0 S2-c，还原期间不跑同步）
+            (string Folder, DateTime AsOf) restoreRequest = default;
             lock (_gate)
             {
-                while (_running && !_passRequested && !_manualSync && !_pollDue && !_retryDue && !_fullPassDue)
+                while (_running && !_passRequested && !_manualSync && !_pollDue && !_retryDue && !_fullPassDue && _restoreRequest is null)
                     Monitor.Wait(_gate, 500);
-            if (!_running) return;   // 已停止：线程退出（原先此处会空转烧 CPU 直到进程退出）
-            run = (_passRequested || _manualSync || _pollDue || _retryDue || _fullPassDue) && !_paused;
-            // 纯重试触发（期间没有手动/监听/轮询/全量补跑请求）时分流：
-            // 只有读不出来的目录 → 增量复查；失败动作满足定点条件 → 定点重试；其余 → 全量通道
-            var pureRetry = _retryDue && !_passRequested && !_manualSync && !_pollDue && !_fullPassDue;
-            probe = pureRetry && ShouldProbeRetry(_pendingScanDirs.Count, _pendingFailedActions.Count, _retryScanErrorsOnly);
-            targeted = pureRetry && !probe && ShouldRetryTargeted(
-                _pendingFailedActions.Count, HasRenameFailure(_pendingFailedActions), _retryArmedForActions);
-            // 纯事件触发（防抖到点，且不掺手动/轮询/全量补跑）才允许增量扫描；其余触发一律全量（v2.0.0 S3）
-            eventTriggered = _passRequested && !_manualSync && !_pollDue && !_fullPassDue && _config.IncrementalSync;
-            _passRequested = _manualSync = _pollDue = _retryDue = _fullPassDue = false;
-        }
-        if (!run) continue;
-        if (probe) RunProbePass();
-        else if (targeted) RunTargetedRetryPass();
-        else RunOnePass(allowIncremental: eventTriggered);
+                if (!_running) return;   // 已停止：线程退出（原先此处会空转烧 CPU 直到进程退出）
+                run = (_passRequested || _manualSync || _pollDue || _retryDue || _fullPassDue || _restoreRequest is not null) && !_paused;
+                // 纯重试触发（期间没有手动/监听/轮询/全量补跑请求）时分流：
+                // 只有读不出来的目录 → 增量复查；失败动作满足定点条件 → 定点重试；其余 → 全量通道
+                var pureRetry = _retryDue && !_passRequested && !_manualSync && !_pollDue && !_fullPassDue;
+                probe = pureRetry && ShouldProbeRetry(_pendingScanDirs.Count, _pendingFailedActions.Count, _retryScanErrorsOnly);
+                targeted = pureRetry && !probe && ShouldRetryTargeted(
+                    _pendingFailedActions.Count, HasRenameFailure(_pendingFailedActions), _retryArmedForActions);
+                // 纯事件触发（防抖到点，且不掺手动/轮询/全量补跑）才允许增量扫描；其余触发一律全量（v2.0.0 S3）
+                eventTriggered = _passRequested && !_manualSync && !_pollDue && !_fullPassDue && _config.IncrementalSync;
+                // 纯还原请求（不与其他触发混合）走历史还原通道；混合时同步先行、还原请求保留到下一拍
+                restore = _restoreRequest is not null && !_passRequested && !_manualSync && !_pollDue && !_retryDue && !_fullPassDue;
+                if (restore)
+                {
+                    restoreRequest = _restoreRequest!.Value;
+                    _restoreRequest = null;
+                }
+                _passRequested = _manualSync = _pollDue = _retryDue = _fullPassDue = false;
+            }
+            if (!run) continue;
+            if (restore) RunRestorePass(restoreRequest.Folder, restoreRequest.AsOf);
+            else if (probe) RunProbePass();
+            else if (targeted) RunTargetedRetryPass();
+            else RunOnePass(allowIncremental: eventTriggered);
         }
     }
 
@@ -462,6 +488,137 @@ public sealed class SyncTaskRunner : IDisposable
         }
         FinishLive(result);   // 本轮收尾：记录受影响路径抑制回声（live/状态已在 CompletePass 原子发布）
         ResetPollPhase();     // 轮询相位重置：下一轮对账从通道结束起等满一个完整间隔
+    }
+
+    /// <summary>
+    /// 历史还原通道（v2.0.0 S2-c）：把 folderRel（空串=整个任务）还原到 asOf 时刻，通道循环内串行执行。
+    /// 每个文件：先把两端当前内容存档（还原本身可撤销）→ 临时文件+改名写回两端、时间戳取归档时刻
+    /// （两端完全一致，下一轮同步按「两端已一致」只补基线，不会重传/产生冲突副本）→ 基线按写入结果更新
+    /// → 写入路径登记进回声清单。存档失败按 S2-a 阻断该文件的还原（旧版绝不无声丢失）。
+    /// </summary>
+    private void RunRestorePass(string folderRel, DateTime asOf)
+    {
+        lock (_liveGate)
+        {
+            _liveLog.Clear();
+            _liveFailures.Clear();
+            _status = _status with { State = SyncTaskState.Syncing };
+            _live = _live with
+            {
+                Phase = Exec.SyncProgressPhase.Execute,
+                Failures = [],
+                ScanErrors = [],
+                UnknownFiles = [],
+                BytesDone = 0,
+                PassStartedUtc = DateTime.UtcNow,
+                PassEndedUtc = null,
+                ScannedItems = 0,
+                CurrentItem = null,
+            };
+        }
+        _inPass = true;
+        var result = new SyncPassResult(0, 0, 0, 0, [], [], []) { ConflictDetails = [], Actions = [] };
+        CancellationTokenSource cts;
+        lock (_gate)
+        {
+            cts = new CancellationTokenSource();
+            _passCts = cts;
+        }
+        try
+        {
+            result = RestoreAsOf(folderRel, asOf, cts.Token);
+            var summary = SyncPassSummary.From(DateTime.UtcNow, result);
+            _log.Info($"任务 {_config.Name}：历史还原完成——{result.ScanNote}");
+            CompletePass(SyncTaskState.Idle, summary, result);
+            PassCompleted?.Invoke(this, new PassCompletedEventArgs(summary));
+        }
+        catch (OperationCanceledException)
+        {
+            CompletePass(SyncTaskState.Idle, null, result);
+        }
+        catch (Exception ex)
+        {
+            _log.Error($"任务 {_config.Name}：历史还原失败——{ex.Message}");
+            CompletePass(SyncTaskState.Error, null, result, errorDetail: SyncExecutor.DescribeFailure(ex, includePath: true));
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (ReferenceEquals(_passCts, cts)) _passCts = null;
+            }
+            cts.Dispose();
+        }
+        FinishLive(result);   // 还原写入登记进回声清单：监听事件按「引擎亲手写入」抑制
+        ResetPollPhase();
+    }
+
+    private SyncPassResult RestoreAsOf(string folderRel, DateTime asOf, CancellationToken ct)
+    {
+        var versions = _history.VersionsAsOf(folderRel, asOf);
+        var log = new List<string>();
+        var affected = new List<Exec.AffectedWrite>();
+        var failures = new List<Exec.FailedAction>();
+        var records = new List<Exec.SyncActionRecord>();
+        var restored = 0;
+        log.Add($"历史还原开始：{(folderRel.Length == 0 ? "整个任务" : folderRel)} → {asOf:yyyy-MM-dd HH:mm:ss}，{versions.Count} 个文件有待还原");
+        foreach (var v in versions)
+        {
+            ct.ThrowIfCancellationRequested();
+            var mtimeUtc = File.GetLastWriteTimeUtc(v.ArchivePath);
+            var bytes = new FileInfo(v.ArchivePath).Length;
+            try
+            {
+                foreach (var sideRoot in new[] { _localRoot, _remoteRoot })
+                {
+                    var target = RestoreFullPath(sideRoot, v.RelPath);
+                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                    if (File.Exists(target))
+                    {
+                        // 先存档当前内容：还原本身可撤销（S2-a 同口径——存档失败即阻断）
+                        var archive = _history.Archive(sideRoot, v.RelPath);
+                        if (!archive.Ok)
+                            throw new IOException($"历史存档失败，为保护当前版本未还原：{archive.Error}");
+                    }
+                    var tmp = target + ".datasync-tmp";
+                    File.Copy(v.ArchivePath, tmp, overwrite: true);
+                    if (File.Exists(target)) MakeRestoreTargetWritable(target);
+                    File.Move(tmp, target, overwrite: true);
+                    File.SetLastWriteTimeUtc(target, mtimeUtc);
+                    affected.Add(Exec.AffectedWrite.Written(target, bytes, mtimeUtc));
+                }
+                _store.Upsert([new FileEntry(v.RelPath, bytes, mtimeUtc, IsDir: false)]);
+                records.Add(new Exec.SyncActionRecord(DateTime.UtcNow, "还原", "两端", v.RelPath, bytes, true,
+                    Detail: v.ArchivePath,
+                    Summary: $"还原（{v.ArchivedAt:yyyy-MM-dd HH:mm:ss} 的版本，写回两端）"));
+                restored++;
+                log.Add($"还原 {v.RelPath}（{v.ArchivedAt:yyyy-MM-dd HH:mm:ss} 的版本）→ 两端已一致");
+            }
+            catch (Exception ex)
+            {
+                var reason = $"还原 {v.RelPath} 失败：{ex.Message}";
+                failures.Add(new Exec.FailedAction(new ActionItem(ActionKind.CopyToLocal, v.RelPath), reason));
+                log.Add(reason + "，该文件保持不动");
+            }
+        }
+        log.Add($"历史还原结束：{restored} 个文件已还原，{failures.Count} 个失败（保持不动），其余文件没有晚于该时间点的归档、保持不动");
+        return new SyncPassResult(0, 0, 0, 0, failures, log, AffectedFiles: affected, ScannedEntries: versions.Count)
+        {
+            ConflictDetails = [],
+            Actions = records,
+            ScanNote = $"历史还原：{restored} 个文件 → {asOf:yyyy-MM-dd HH:mm:ss}",
+        };
+    }
+
+    /// <summary>还原落位路径（与引擎 FullPath 同口径：相对路径统一 '/'，落盘展开分隔符）。</summary>
+    private static string RestoreFullPath(string root, string rel)
+        => Path.GetFullPath(Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar)));
+
+    private static void MakeRestoreTargetWritable(string path)
+    {
+        var attr = File.GetAttributes(path);
+        if (attr.HasFlag(FileAttributes.ReadOnly))
+            File.SetAttributes(path, attr & ~FileAttributes.ReadOnly);
     }
 
     /// <summary>

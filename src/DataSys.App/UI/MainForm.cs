@@ -478,7 +478,9 @@ public sealed class MainForm : Form
         if (name is null) { Info("请先在列表中点选（或勾选）一个任务，再查看它的历史版本。"); return; }
         var config = _configs.FirstOrDefault(c => c.Name == name);
         if (config is null) return;
-        ShowOwned(new HistoryForm(config.Name, Path.Combine(AppPaths.StateDir, "history"), config.LocalPath, config.RemotePath));
+        var runner = _orchestrator?.Find(name);
+        ShowOwned(new HistoryForm(config.Name, Path.Combine(AppPaths.StateDir, "history"), config.LocalPath, config.RemotePath,
+            restoreTrigger: runner is null ? null : (folder, asOf) => runner.TryRestoreHistory(folder, asOf)));   // v2.0.0 S2-c：文件夹时间点还原交通道串行执行
     }
 
     // ---------- 数据 ----------
