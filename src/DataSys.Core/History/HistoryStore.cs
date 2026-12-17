@@ -5,10 +5,20 @@ namespace DataSys.Core.History;
 /// <summary>
 /// 历史版本库：被覆盖/删除的文件旧版集中存到本机
 /// 「root/任务名/原相对路径/文件名.yyyyMMdd-HHmmss-mmm.ext」镜像结构。
-/// 按「每文件最大份数 + 最大保留天数」双限自动清理；存档失败只记日志，绝不阻塞同步主流程。
+/// 按「每文件最大份数 + 最大保留天数」双限自动清理。
+/// v2.0.0 S2-a：存档失败不再被吞——返回 ArchiveOutcome，引擎据此阻断覆盖/删除动作
+/// （安全网失效时继续覆盖等于无声丢失）；源不存在=没有要保护的旧版，不算失败。
 /// </summary>
 public sealed class HistoryStore
 {
+    /// <summary>一次存档的结果：Ok=可以继续覆盖/删除；Archived=是否实际存了档（源不存在=false）；
+    /// Error=失败原因（仅 Ok=false 时有值）。</summary>
+    public sealed record ArchiveOutcome(bool Ok, bool Archived, string? Error = null)
+    {
+        public static readonly ArchiveOutcome NothingToArchive = new(true, Archived: false);
+        public static ArchiveOutcome Fail(string error) => new(false, Archived: false, error);
+    }
+
     private readonly string _taskDir;
     private readonly int _maxVersions;
     private readonly TimeSpan _retention;
@@ -33,15 +43,16 @@ public sealed class HistoryStore
 
     /// <summary>
     /// 把 sideRoot 下的 relPath 现存文件存档为历史版本。
-    /// stampOverride 仅供测试注入归档时刻；返回是否实际存档。
+    /// stampOverride 仅供测试注入归档时刻。返回 ArchiveOutcome：Ok=false 时引擎必须放弃
+    /// 后续的覆盖/删除（v2.0.0 S2-a 安全网阻断），按失败重试。
     /// </summary>
-    public bool Archive(string sideRoot, string relPath, DateTime? stampOverride = null)
+    public ArchiveOutcome Archive(string sideRoot, string relPath, DateTime? stampOverride = null)
     {
         try
         {
             var src = Path.Combine(sideRoot, relPath.Replace('/', Path.DirectorySeparatorChar));
             if (!File.Exists(src))
-                return false;
+                return ArchiveOutcome.NothingToArchive;
 
             var relDir = Path.GetDirectoryName(relPath.Replace('/', Path.DirectorySeparatorChar));
             var destDir = relDir is null ? _taskDir : Path.Combine(_taskDir, relDir);
@@ -60,12 +71,12 @@ public sealed class HistoryStore
             File.SetLastWriteTimeUtc(dest, (stampOverride ?? DateTime.Now).ToUniversalTime());
 
             Prune(relPath);
-            return true;
+            return new ArchiveOutcome(true, Archived: true);
         }
         catch (Exception ex)
         {
             _log.Warn($"历史存档失败 {relPath}：{ex.Message}");
-            return false;
+            return ArchiveOutcome.Fail(ex.Message);
         }
     }
 

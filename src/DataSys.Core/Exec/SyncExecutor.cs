@@ -631,7 +631,9 @@ public static class SyncExecutor
 
         if (Directory.Exists(newPath))
         {
-            ArchiveTree(sideRoot, action.ToPath!, options);   // 顶替前整树存档（与 Copy 顶替同口径，v1.8.1）
+            // v2.0.0 S2-a：整树存档失败必须放弃让位——目标目录原样保留，按失败重试
+            if (!ArchiveTree(sideRoot, action.ToPath!, options))
+                throw new IOException("历史整树存档失败，为保护旧版本未让位：目标目录原样保留，稍后自动重试");
             Directory.Delete(newPath, recursive: true);
         }
         if (File.Exists(newPath))
@@ -726,7 +728,9 @@ public static class SyncExecutor
             // 才动目标：复制失败路径目标整树原样保留、零白存归档。
             if (Directory.Exists(dst))
             {
-                ArchiveTree(dstRoot, rel, options);               // 顶替前整树存档：整树删除不得绕过历史库（v1.7.4）
+                // v2.0.0 S2-a：整树存档失败必须放弃让位——目标目录原样保留，按失败重试
+                if (!ArchiveTree(dstRoot, rel, options))
+                    throw new IOException("历史整树存档失败，为保护旧版本未让位：目标目录原样保留，稍后自动重试");
                 Directory.Delete(dst, recursive: true);
             }
 
@@ -740,7 +744,10 @@ public static class SyncExecutor
                 using (new FileStream(dst, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
                 {
                 }
-                options.History?.Archive(dstRoot, rel);
+                // v2.0.0 S2-a：存档失败必须阻断覆盖（安全网失效时继续覆盖=旧版无声丢失），按失败重试
+                var archive = options.History?.Archive(dstRoot, rel);
+                if (archive is { Ok: false })
+                    throw new IOException($"历史存档失败，为保护旧版本未覆盖：{archive.Error}");
             }
             MakeWritable(dst);                                // 目标可能是只读文件（网盘常见）
             File.Move(tmp, dst, overwrite: true);
@@ -774,7 +781,10 @@ public static class SyncExecutor
 
         if (loserHadFile)
         {
-            options.History?.Archive(loserRoot, rel);         // 败方旧版进历史库
+            // v2.0.0 S2-a：败方旧版必须先进历史库，失败则整个冲突动作失败（旧版原样保留，稍后重试）
+            var archive = options.History?.Archive(loserRoot, rel);
+            if (archive is { Ok: false })
+                throw new IOException($"历史存档失败，为保护旧版本未覆盖：{archive.Error}");
             var conflictPath = ConflictPath(loserPath);
             File.Move(loserPath, conflictPath);
             conflictName = Path.GetFileName(conflictPath);
@@ -815,11 +825,12 @@ public static class SyncExecutor
 
     /// <summary>把 sideRoot 下 relDir 目录树里的现存文件逐个存入历史库（整树顶替/删除前的兜底，
     /// v1.7.4：此前 Directory.Delete(recursive) 整树删除完全不进历史库，目录内容直接丢失）。
-    /// 尽力而为：单个文件存档失败不阻塞主流程（HistoryStore.Archive 内部已吞异常记日志）。</summary>
-    private static void ArchiveTree(string sideRoot, string relDir, SyncPassOptions options)
+    /// v2.0.0 S2-a：返回是否全部存档成功——任一文件失败或枚举失败都返回 false，
+    /// 调用方必须放弃让位（目标树原样保留），绝不「尽力而为」地删掉没存上档的内容。</summary>
+    private static bool ArchiveTree(string sideRoot, string relDir, SyncPassOptions options)
     {
         if (options.History is null)
-            return;
+            return true;
         var root = FullPath(sideRoot, relDir);
         List<string> files;
         try
@@ -828,13 +839,22 @@ public static class SyncExecutor
         }
         catch
         {
-            return;   // 枚举失败（目录正被删/占用）：让位删除照常进行，历史库尽力而为
+            return false;   // 枚举失败：无法保证逐文件存档 → 放弃让位
         }
         foreach (var file in files)
         {
             var rel = Path.GetRelativePath(sideRoot, file).Replace('\\', '/');
-            try { options.History.Archive(sideRoot, rel); } catch { /* 单文件失败不影响让位 */ }
+            try
+            {
+                if (!options.History.Archive(sideRoot, rel).Ok)
+                    return false;
+            }
+            catch
+            {
+                return false;   // 存档异常同按失败处理：宁可整树保留也不删没存上档的内容
+            }
         }
+        return true;
     }
 
     // ---------- 删除 ----------
@@ -875,8 +895,10 @@ public static class SyncExecutor
 
         if (File.Exists(target))
         {
-            // 删除前存旧版（按动作方向定位所属一侧）
-            options.History?.Archive(sideRoot, action.RelPath);
+            // 删除前存旧版（按动作方向定位所属一侧）；v2.0.0 S2-a：存档失败阻断删除
+            var archive = options.History?.Archive(sideRoot, action.RelPath);
+            if (archive is { Ok: false })
+                throw new IOException($"历史存档失败，为保护旧版本未删除：{archive.Error}");
             MakeWritable(target);
             File.Delete(target);
         }
@@ -911,7 +933,10 @@ public static class SyncExecutor
                 }
                 else if (File.Exists(childPath))
                 {
-                    options.History?.Archive(sideRoot, child);
+                    // v2.0.0 S2-a：子项存档失败不静默——抛出让整个目录动作进重试
+                    var archive = options.History?.Archive(sideRoot, child);
+                    if (archive is { Ok: false })
+                        throw new IOException($"{child} 历史存档失败，为保护旧版本未删除：{archive.Error}");
                     MakeWritable(childPath);
                     File.Delete(childPath);
                     affected.Add(AffectedWrite.Gone(childPath));

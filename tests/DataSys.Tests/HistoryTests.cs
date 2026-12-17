@@ -141,7 +141,7 @@ public class HistoryTests : IDisposable
     }
 
     [Fact]
-    public void 历史存档失败不阻塞同步主流程()
+    public void 源文件不存在_存档静默跳过_不算失败()
     {
         var hist = NewStore();
         // 源文件不存在：存档应静默跳过而非抛异常
@@ -188,10 +188,10 @@ public class HistoryTests : IDisposable
         File.WriteAllText(L("docs/sub/a.txt"), "v1");
         File.WriteAllText(L("b.txt"), "v1");
 
-        Assert.True(hist.Archive(_l, "docs/sub/a.txt", t1));
-        Assert.True(hist.Archive(_l, "b.txt", t1));
+        Assert.True(hist.Archive(_l, "docs/sub/a.txt", t1).Ok);
+        Assert.True(hist.Archive(_l, "b.txt", t1).Ok);
         File.WriteAllText(L("docs/sub/a.txt"), "v2");
-        Assert.True(hist.Archive(_l, "docs/sub/a.txt", t2));
+        Assert.True(hist.Archive(_l, "docs/sub/a.txt", t2).Ok);
 
         var all = hist.ListAll();
         Assert.Equal(3, all.Count);

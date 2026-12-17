@@ -206,9 +206,9 @@ public class UiValidationV181Tests
         {
             File.WriteAllText(Path.Combine(l, "doc.txt"), "v1");
             var store = new DataSys.Core.History.HistoryStore(Path.Combine(root, "hist"), "t");
-            Assert.True(store.Archive(l, "doc.txt", new DateTime(2026, 12, 1, 8, 0, 0, DateTimeKind.Utc)));
+            Assert.True(store.Archive(l, "doc.txt", new DateTime(2026, 12, 1, 8, 0, 0, DateTimeKind.Utc)).Ok);
             File.WriteAllText(Path.Combine(l, "doc.txt"), "v2");
-            Assert.True(store.Archive(l, "doc.txt", new DateTime(2026, 12, 2, 8, 0, 0, DateTimeKind.Utc)));
+            Assert.True(store.Archive(l, "doc.txt", new DateTime(2026, 12, 2, 8, 0, 0, DateTimeKind.Utc)).Ok);
 
             using var form = new HistoryForm("t", Path.Combine(root, "hist"), l, r);
             form.Reload("t", Path.Combine(root, "hist"));
