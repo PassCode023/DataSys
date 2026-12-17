@@ -78,28 +78,26 @@ internal static class TestBootstrap
 /// <summary>
 /// 本机全流程 E2E（用户实测口径）：在与生产一致的 Application.Run 消息泵里，屏幕外驱动**真实窗体**——
 /// 点「新增」→ 真实对话框里填路径 → 确定 → 任务行自动勾选 → 点「立即同步」不得弹「请先选中一个任务」
-/// → 文件真实从沙盒盘子目录复制到 E:\TestDes 下的对应子目录。全程窗口定位屏幕外，不打扰前台；
-/// 数据走 DATASYS_HOME 沙盒；任务只指向每个用例独占的子目录（见 SandboxSrcRoot 处注释），不碰用户的文件。
+/// → 文件真实从本地沙盒复制到远程沙盒的对应位置。全程窗口定位屏幕外，不打扰前台；
+/// 数据走 DATASYS_HOME 沙盒；两端用 TestSandbox（v2.0.0 S1-a）独立沙盒，不碰用户的文件。
 /// </summary>
 [Collection("ui-serial")]
 public sealed class LocalJourneyE2ETests : IDisposable
 {
     private const string TaskName = "测试任务";
-    // 用户指定的沙盒盘（D:\TestSrc / E:\TestDes）。每个测试用例在其中独占一个子目录，任务只同步这个子目录，
-    // 测试绝不读写根目录下用户自己的文件——此前任务直接指向根目录且用空基线，一旦两端恰好不一致，
-    // 「跑一遍测试」就会替用户裁决这些差异（复制、覆盖、留冲突副本）
-    private const string SandboxSrcRoot = @"D:\TestSrc";
-    private const string SandboxDstRoot = @"E:\TestDes";
-    private const string JourneyFolderPrefix = ".datasync-journey-";
+    // 两端沙盒（v2.0.0 S1-a）：默认 %TEMP%\datasync-e2e-{guid}\Local|Remote，与生产目录彻底无关；
+    // 设 DATASYS_TEST_ROOTS="本地根;远程根" 可改为真实跨卷。此前写死 D:\TestSrc/E:\TestDes——
+    // 换机器跑不了，且这两个根可能正被用户运行中的真实任务同步
+    private readonly TestSandbox _sandbox;
     private readonly string _src;
     private readonly string _dst;
     private const string ProbeFile = "journey-本机实测.txt";
 
     public LocalJourneyE2ETests()
     {
-        var runId = Guid.NewGuid().ToString("N");
-        _src = Path.Combine(SandboxSrcRoot, JourneyFolderPrefix + runId);
-        _dst = Path.Combine(SandboxDstRoot, JourneyFolderPrefix + runId);
+        _sandbox = TestSandbox.Create();
+        _src = _sandbox.LocalRoot;
+        _dst = _sandbox.RemoteRoot;
         Directory.CreateDirectory(_src);
         Directory.CreateDirectory(_dst);
         File.WriteAllText(Path.Combine(_src, ProbeFile), DateTime.Now.ToString("yyyyMMdd-HHmmss"));
@@ -107,9 +105,8 @@ public sealed class LocalJourneyE2ETests : IDisposable
 
     public void Dispose()
     {
-        // 用完即清：不在用户的沙盒盘上留下任何东西（泄漏的 runner 仍占用文件时删不掉，留给下次人工清理）
-        foreach (var dir in new[] { _src, _dst })
-            try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { }
+        // 用完即清（TestSandbox 整棵删除；泄漏的 runner 仍占用文件时删不掉，留给下次清扫）
+        _sandbox.Dispose();
     }
 
     [Fact]
