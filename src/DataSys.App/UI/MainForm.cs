@@ -105,8 +105,7 @@ public sealed class MainForm : Form
         Visible = false,
     };
     private IReadOnlyList<ConflictResult>? _boundConflicts;
-    private long _prevBytesUp, _prevBytesDown, _prevDone;   // 计算每秒速率用
-    private DateTime _prevSpeedTick = DateTime.MinValue;
+    private readonly SpeedTracker _speed = new();   // v2.0.0 S5-c：速度三数字统一滑动窗口口径
     private readonly HashSet<string> _checkedNames;   // 勾选的任务（跨启动记忆，详情面板跟随）
     private bool _firstRestore = true;
     private List<SyncTaskConfig> _configs = [];   // 配置缓存：只在保存/重载时读盘，每秒刷新不碰 tasks.json
@@ -900,13 +899,17 @@ public sealed class MainForm : Form
         var status = runner.Status;
         var live = status.Live ?? LiveProgress.Empty;
 
+        // 速度采样（v2.0.0 S5-c）：执行阶段每秒采一个样本；非执行阶段清空——旧样本不再外推
+        if (live.Phase == SyncProgressPhase.Execute)
+            _speed.Sample(live.Done, live.BytesDone, live.BytesUp, live.BytesDown);
+        else
+            _speed.Reset();
+
         if (live.Phase == SyncProgressPhase.Execute && live.Total > 0)
         {
             // 状态列已显示「同步中」，头部只呈现进度本身，不重复状态词
             var rest = Math.Max(0, live.Total - live.Done);
-            var speed = BuildSpeedText(live);
-            var dirSpeed = BuildDirectionSpeedText(live);
-            _detailHeader.Text = $"「{runner.Name}」已完成 {live.Done}/{live.Total}（剩余 {rest}）{speed}{dirSpeed}{RemainingEtaText(live)}";
+            _detailHeader.Text = $"「{runner.Name}」已完成 {live.Done}/{live.Total}（剩余 {rest}）{BuildSpeedText(live)}{RemainingEtaText(live)}";
             _detailCurrent.Text = live.CurrentItem is null ? "" : $"正在处理：{live.CurrentItem}";
             _detailBar.Visible = true;
             _detailBar.Maximum = live.Total;
@@ -1070,31 +1073,6 @@ public sealed class MainForm : Form
     public static string PausedSyncHint(string taskName)
         => $"任务「{taskName}」已暂停，请先点「恢复」后再立即同步。";
 
-    /// <summary>同步中的上下行速率（基于相邻两次刷新的字节差值）。首帧数据不足时不显示。</summary>
-    private string BuildDirectionSpeedText(LiveProgress live)
-    {
-        var now = DateTime.UtcNow;
-        var dt = (now - _prevSpeedTick).TotalSeconds;
-        var up = live.BytesUp - _prevBytesUp;
-        var down = live.BytesDown - _prevBytesDown;
-        _prevBytesUp = live.BytesUp;
-        _prevBytesDown = live.BytesDown;
-        _prevSpeedTick = now;
-        if (dt < 0.5) return "";
-
-        string rate(long bytes) => bytes switch
-        {
-            >= 1024 * 1024 => $"{bytes / 1024.0 / 1024 / dt:0.0} MB/s",
-            >= 1024 => $"{bytes / 1024.0 / dt:0} KB/s",
-            > 0 => $"{bytes / dt:0} B/s",
-            _ => "—",
-        };
-        var upText = rate(up);
-        var downText = rate(down);
-        if (up == 0 && down == 0) return "";
-        return $"速度：上行 {upText} · 下行 {downText}";
-    }
-
     private static string Tail(string text, int maxLength)
         => text.Length <= maxLength ? text : "…" + text[^maxLength..];
 
@@ -1129,28 +1107,34 @@ public sealed class MainForm : Form
         return elapsed / fraction * (1 - fraction);
     }
 
-    /// <summary>执行阶段剩余时间：按文件/秒速度外推。数据不足时不显示。</summary>
-    private static string? RemainingEtaText(LiveProgress live)
+    /// <summary>执行阶段剩余时间：按文件/秒速度外推（v2.0.0 S5-c：与速度三数字同一滑动窗口口径，
+    /// 窗口内没有样本时退回通道开始的平均值）。数据不足时不显示。</summary>
+    private string? RemainingEtaText(LiveProgress live)
     {
         if (live.Phase != SyncProgressPhase.Execute || live.Total <= 0 || live.Done <= 0 || live.PassStartedUtc is null)
             return null;
-        var seconds = (DateTime.UtcNow - live.PassStartedUtc.Value).TotalSeconds;
-        if (seconds < 1) return null;
-        var perSecond = live.Done / seconds;
+        double? perSecond = _speed.Rates()?.FilesPerSec;
+        if (perSecond is null or <= 0)
+        {
+            var seconds = (DateTime.UtcNow - live.PassStartedUtc.Value).TotalSeconds;
+            if (seconds < 1) return null;
+            perSecond = live.Done / seconds;
+        }
         if (perSecond <= 0) return null;
-        var remaining = (live.Total - live.Done) / perSecond;
+        var remaining = (live.Total - live.Done) / perSecond.Value;
         if (remaining < 0.5) return null;
         return $"，预计剩余{EtaSecondsToText(remaining)}";
     }
 
-    private static string BuildSpeedText(LiveProgress live)
+    /// <summary>速度三数字（v2.0.0 S5-c）：文件/秒、上行、下行统一按最近 5 秒滑动窗口。
+    /// 启动初期窗口内样本不足时不显示，避免瞎猜。</summary>
+    private string BuildSpeedText(LiveProgress live)
     {
-        if (live.PassStartedUtc is null) return "";
-        var seconds = (DateTime.UtcNow - live.PassStartedUtc.Value).TotalSeconds;
-        if (seconds < 0.5) return "";
-        var filesPerSec = live.Done / seconds;
-        var mbPerSec = live.BytesDone / seconds / (1024 * 1024);
-        return $"　速度：{filesPerSec:F1} 文件/秒（{mbPerSec:F2} MB/s）";
+        if (live.Phase != SyncProgressPhase.Execute) return "";
+        if (_speed.Rates() is not { } r) return "";
+        var up = r.UpBytesPerSec > 0 ? FormatBytes((long)r.UpBytesPerSec) + "/s" : "—";
+        var down = r.DownBytesPerSec > 0 ? FormatBytes((long)r.DownBytesPerSec) + "/s" : "—";
+        return $"　速度：{r.FilesPerSec:F1} 文件/秒 · 上行 {up} · 下行 {down}";
     }
 
     private static string FormatBytes(long bytes) => bytes switch
