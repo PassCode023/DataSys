@@ -24,6 +24,7 @@ public sealed class MainForm : Form
     private readonly Button _btnDelete = new() { Text = "删除", AutoSize = true };
     private readonly Button _btnSyncNow = new() { Text = "立即同步", AutoSize = true };
     private readonly Button _btnPauseResume = new() { Text = "暂停", AutoSize = true };
+    private readonly Button _btnHistory = new() { Text = "历史版本", AutoSize = true };
     private readonly Button _btnLog = new() { Text = "查看日志", AutoSize = true };
     private readonly Button _btnResults = new() { Text = "结果明细", AutoSize = true };
     private readonly CheckBox _autostart = new()
@@ -142,15 +143,16 @@ public sealed class MainForm : Form
         // 实测 1 万行绑定要 9.4 秒、界面全程卡死（DisplayedCells：1 万行不到 1 秒）
         _conflictGrid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.DisplayedCells;
 
-        // 顶部工具条
+        // 顶部工具条。v1.9 起允许换行（WrapContents=true）：按钮加到 9 个后，最小 720 宽下
+        // 排不下会整行裁掉尾部按钮（FlowLayout 不换行且门禁对它失明）；换行只是多占一行，绝不出裁切
         var toolbar = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
-            WrapContents = false,
+            WrapContents = true,
             Padding = new Padding(8),
         };
-        toolbar.Controls.AddRange([_btnAdd, _btnEdit, _btnDelete, _btnSyncNow, _btnPauseResume, _btnResults, _btnLog, _autostart]);
+        toolbar.Controls.AddRange([_btnAdd, _btnEdit, _btnDelete, _btnSyncNow, _btnPauseResume, _btnHistory, _btnResults, _btnLog, _autostart]);
 
         // 任务列表（复选框勾选 = 详情面板跟随该任务；按钮操作跟随点选行，v1.5.0）
         _list.Dock = DockStyle.Fill;
@@ -202,6 +204,7 @@ public sealed class MainForm : Form
         _btnDelete.Click += (_, _) => DeleteSelected();
         _btnSyncNow.Click += (_, _) => SyncNowSelected();
         _btnPauseResume.Click += (_, _) => PauseResumeSelected();
+        _btnHistory.Click += (_, _) => ShowHistory();
         _btnLog.Click += (_, _) => ShowLog();
         _btnResults.Click += (_, _) => ShowResults();
         _btnRescan.Click += (_, _) => ClickRescan();
@@ -292,7 +295,7 @@ public sealed class MainForm : Form
     /// <summary>配置变更后重载编排器。v1.7.4 起在后台线程执行：重载要先取消进行中的通道再 Join（最长 10 秒），
     /// 在 UI 线程上同步等会卡死主窗体（大文件通道取消前甚至要等整个文件传完）。启动失败绝不能静默：
     /// 任务行会照常显示（来自配置文件），用户会误以为任务在跑——必须当场弹窗报真因。</summary>
-    private async Task ReloadOrWarnAsync()
+    private async Task ReloadOrWarnAsync(string? renameFrom = null, string? renameTo = null)
     {
         if (_orchestrator is null) return;
         var orchestrator = _orchestrator;
@@ -300,6 +303,9 @@ public sealed class MainForm : Form
         var reload = Task.Run(async () =>
         {
             try { await prev.ConfigureAwait(false); } catch { /* 前一次的报错已在它自己的 await 处弹窗 */ }
+            // 改名迁移必须在 Reload 之前（旧 runner 的连接池会锁库文件；后台链上做，不卡 UI 线程）
+            if (renameFrom is not null && renameTo is not null)
+                orchestrator.RenameTaskState(renameFrom, renameTo);
             orchestrator.Reload();
         });
         _reloadChain = reload;
@@ -339,7 +345,9 @@ public sealed class MainForm : Form
             configs[idx] = edited;
             return true;
         })) return;   // 写盘失败已在弹窗说明，任务未变更，不重载
-        await ReloadOrWarnAsync();
+        // v1.9：改名时把状态库与历史目录一并迁到新稳定名（基线续用，不重新全量重扫重哈希）
+        var renamed = edited.Name != name;
+        await ReloadOrWarnAsync(renamed ? name : null, renamed ? edited.Name : null);
         RefreshRows();
     }
 
@@ -429,9 +437,28 @@ public sealed class MainForm : Form
             : $"任务「{name}」已保存但未能启动，请点顶部「查看日志」查看失败原因。");
     }
 
-    private void ShowLog()
+    private LogForm? _logForm;
+    private SyncResultForm? _resultForm;
+
+    /// <summary>测试访问：复用后的单例窗口（断言重复打开不再累积实例）。</summary>
+    internal LogForm? OpenedLogForm => _logForm;
+
+    /// <summary>查看日志窗口入口（internal 供测试断言单例复用）。</summary>
+    internal void ShowLog()
     {
-        new LogForm().Show(this);
+        // v1.9：复用单例（旧实现每点一次 new 一个，窗口越积越多）
+        _logForm ??= new LogForm();
+        ShowOwned(_logForm);
+    }
+
+    /// <summary>以主窗体为 Owner 非模态显示（v1.9）：Form.Show(owner) 实为模态——对已可见窗体
+    /// 二次调用会抛「不能显示为模式对话框」，复用单例后必须走 Owner+Show 组合，也与托盘入口口径一致。</summary>
+    private void ShowOwned(Form form)
+    {
+        form.Owner ??= this;
+        if (!form.Visible)
+            form.Show();
+        form.Activate();
     }
 
     private void ShowResults()
@@ -441,7 +468,18 @@ public sealed class MainForm : Form
             Info("当前没有运行中的同步任务数据。");
             return;
         }
-        new SyncResultForm(_orchestrator).Show(this);
+        _resultForm ??= new SyncResultForm(_orchestrator);
+        ShowOwned(_resultForm);
+    }
+
+    /// <summary>历史版本窗体（v1.9）：浏览该任务的旧版存档、还原、打开所在文件夹。</summary>
+    internal void ShowHistory()
+    {
+        var name = SelectedTaskName();
+        if (name is null) { Info("请先在列表中点选（或勾选）一个任务，再查看它的历史版本。"); return; }
+        var config = _configs.FirstOrDefault(c => c.Name == name);
+        if (config is null) return;
+        ShowOwned(new HistoryForm(config.Name, Path.Combine(AppPaths.StateDir, "history"), config.LocalPath, config.RemotePath));
     }
 
     // ---------- 数据 ----------
@@ -950,8 +988,9 @@ public sealed class MainForm : Form
         _rescanRow.Visible = failText.Length > 0 && status.State != SyncTaskState.Syncing;
     }
 
-    /// <summary>红色提示框的文本：读不出来的目录在前（整段子树本轮没处理，比单个动作失败面更大），失败动作在后；
-    /// 都没有时返回空串（空块折叠）。WinForms 文本框内换行必须是 CRLF（裸 LF 不换行）。</summary>
+    /// <summary>红色提示框的文本：读不出来的目录在前（整段子树本轮没处理，比单个动作失败面更大），
+    /// 暂时读不了的文件次之（被占用等，按未知保护），失败动作在后；都没有时返回空串（空块折叠）。
+    /// WinForms 文本框内换行必须是 CRLF（裸 LF 不换行）。</summary>
     internal static string FailureBoxText(LiveProgress live)
     {
         var lines = new List<string>();
@@ -962,6 +1001,14 @@ public sealed class MainForm : Form
             lines.Add($"以下 {scanErrors.Count} 个目录读不出来，已跳过（它们下面的文件这一轮没有同步，其余文件不受影响）。" +
                       $"{hint}问题解决后也可以点「重新扫描同步」立即重来：");
             lines.AddRange(scanErrors.Select(e => $"【{(e.OnLocalSide ? "本地" : "远程")}】{e.RelPath} — {e.Reason}"));
+        }
+        var unknownFiles = live.UnknownFiles ?? [];
+        if (unknownFiles.Count > 0)
+        {
+            lines.Add($"以下 {unknownFiles.Count} 个文件暂时读不了（被占用等），这一轮没有同步、基线未动，稍后自动重试：");
+            lines.AddRange(unknownFiles.Take(20));
+            if (unknownFiles.Count > 20)
+                lines.Add($"……另有 {unknownFiles.Count - 20} 个");
         }
         if (live.Failures.Count > 0)
         {

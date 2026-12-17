@@ -124,6 +124,60 @@ public class SyncOrchestratorTests : IDisposable
         Assert.Single(orch.Tasks.Where(t => t.Name == "重复"));
     }
 
+    /// <summary>v1.9：任务改名后状态库与历史目录迁移到新稳定名（基线续用，不重新全量重扫重哈希）——
+    /// 旧实现改名=基线作废，大树首轮要几十分钟。目标库已存在时跳过迁移绝不覆盖。</summary>
+    [Fact]
+    public void 任务改名_状态库与历史目录迁移_续传照常()
+    {
+        TaskConfigStore.Save(_cfgPath, [new("旧名", SyncMode.ToRemote, _la, _ra)]);
+        using var orch = new SyncOrchestrator(_cfgPath, _stateDir);
+        orch.StartAll();
+        File.WriteAllText(Path.Combine(_la, "a.txt"), "A");
+        Assert.True(WaitUntil(() => File.Exists(Path.Combine(_ra, "a.txt"))), "改名前应先同步建立基线");
+        File.WriteAllText(Path.Combine(_la, "a.txt"), "A2");   // 覆盖一轮：旧版进历史库
+        Assert.True(WaitUntil(() => File.Exists(Path.Combine(_ra, "a.txt")) && File.ReadAllText(Path.Combine(_ra, "a.txt")) == "A2"));
+
+        TaskConfigStore.Save(_cfgPath, [new("新名", SyncMode.ToRemote, _la, _ra)]);
+        orch.RenameTaskState("旧名", "新名");
+        orch.Reload();
+
+        var newDb = Path.Combine(_stateDir, $"{SyncOrchestrator.SafeName("新名")}-{SyncOrchestrator.StableDbStamp("新名")}.db");
+        var oldDb = Path.Combine(_stateDir, $"{SyncOrchestrator.SafeName("旧名")}-{SyncOrchestrator.StableDbStamp("旧名")}.db");
+        Assert.True(File.Exists(newDb), "状态库应迁移到新稳定名");
+        Assert.False(File.Exists(oldDb), "旧稳定库不应残留");
+        var newHist = Path.Combine(_stateDir, "history", DataSys.Core.History.HistoryStore.HistoryDirName("新名"));
+        Assert.True(Directory.Exists(newHist) && Directory.GetFiles(newHist, "*", SearchOption.AllDirectories).Length >= 1,
+            "历史目录应随改名迁移且内容完整");
+        Assert.False(Directory.Exists(Path.Combine(_stateDir, "history", DataSys.Core.History.HistoryStore.HistoryDirName("旧名"))));
+        Assert.NotNull(orch.Find("新名"));
+        Assert.Null(orch.Find("旧名"));
+
+        File.WriteAllText(Path.Combine(_la, "b.txt"), "B");
+        Assert.True(WaitUntil(() => File.Exists(Path.Combine(_ra, "b.txt"))), "改名重载后应照常同步");
+    }
+
+    /// <summary>v1.9：目标状态库已存在（曾建过同名任务又删除）时跳过迁移，绝不覆盖既有库。</summary>
+    [Fact]
+    public void 任务改名_目标库已存在_跳过迁移不覆盖()
+    {
+        var staleDb = Path.Combine(_stateDir, $"{SyncOrchestrator.SafeName("新名")}-{SyncOrchestrator.StableDbStamp("新名")}.db");
+        Directory.CreateDirectory(_stateDir);
+        File.WriteAllText(staleDb, "stale-but-must-not-be-overwritten");
+
+        TaskConfigStore.Save(_cfgPath, [new("旧名", SyncMode.ToRemote, _la, _ra)]);
+        using var orch = new SyncOrchestrator(_cfgPath, _stateDir);
+        orch.StartAll();
+        File.WriteAllText(Path.Combine(_la, "a.txt"), "x");
+        Assert.True(WaitUntil(() => File.Exists(Path.Combine(_ra, "a.txt"))), "先同步一轮建立旧名基线");
+
+        var oldDb = Path.Combine(_stateDir, $"{SyncOrchestrator.SafeName("旧名")}-{SyncOrchestrator.StableDbStamp("旧名")}.db");
+        Assert.True(File.Exists(oldDb));
+        orch.RenameTaskState("旧名", "新名");
+
+        Assert.True(File.Exists(oldDb), "旧库保留（迁移被跳过）");
+        Assert.True(File.ReadAllText(staleDb) == "stale-but-must-not-be-overwritten", "目标库绝不被覆盖");
+    }
+
     public void Dispose()
     {
         foreach (var d in new[] { _la, _ra, _lb, _rb })

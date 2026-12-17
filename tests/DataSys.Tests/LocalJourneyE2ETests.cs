@@ -203,6 +203,119 @@ public sealed class LocalJourneyE2ETests : IDisposable
         }
     }
 
+    /// <summary>v1.9：编辑任务改名 → 状态库与历史目录随新名迁移（基线续用，不重新全量），
+    /// 改名后的任务照常实时同步。旧实现改名=基线作废，大树首轮全量重扫重哈希要几十分钟。</summary>
+    [Fact]
+    public void 全流程_编辑任务改名_基线迁移且续传照常()
+    {
+        if (File.Exists(AppPaths.ConfigPath)) File.Delete(AppPaths.ConfigPath);
+
+        const string oldName = "journey-改名-旧";
+        const string newName = "journey-改名-新";
+        bool synced1 = false, renamed = false, dbMigrated = false, synced2 = false;
+        SyncOrchestrator? orchestrator = null;
+
+        RunJourney((owner, popups) =>
+        {
+            orchestrator = new SyncOrchestrator(AppPaths.ConfigPath, AppPaths.StateDir);
+            var main = Offscreen(() => new MainForm(orchestrator));
+            main.Show(owner);
+
+            var pump = new System.Windows.Forms.Timer { Interval = 120 };
+            var sw = Stopwatch.StartNew();
+            var stage = 0;
+            pump.Tick += (_, _) =>
+            {
+                try
+                {
+                    if (sw.Elapsed > TimeSpan.FromSeconds(30))
+                        throw new TimeoutException("旅程超时");
+                    switch (stage)
+                    {
+                        case 0:   // 新增任务「旧名」
+                            stage = 1;
+                            FindDescendantButton(main, "新增")!.PerformClick();
+                            stage = 2;
+                            break;
+
+                        case 1:   // 模态内：填名与路径 → 确定
+                            var addDialog = Application.OpenForms.OfType<TaskEditDialog>().LastOrDefault();
+                            if (addDialog is null) return;
+                            SetDialogField(addDialog, "_name", oldName);
+                            SetDialogField(addDialog, "_localPath", _src);
+                            SetDialogField(addDialog, "_remotePath", _dst);
+                            ((System.Windows.Forms.Button)addDialog.AcceptButton!).PerformClick();
+                            break;
+
+                        case 2:   // 等首轮落位（建立基线）→ 点「编辑」
+                            if (!File.Exists(Path.Combine(_dst, ProbeFile))) return;
+                            synced1 = true;
+                            main.TaskList.Items[0].Selected = true;
+                            stage = 3;
+                            FindDescendantButton(main, "编辑")!.PerformClick();
+                            stage = 4;
+                            break;
+
+                        case 3:   // 模态内：改名「新名」→ 确定
+                            var editDialog = Application.OpenForms.OfType<TaskEditDialog>().LastOrDefault();
+                            if (editDialog is null) return;
+                            SetDialogField(editDialog, "_name", newName);
+                            ((System.Windows.Forms.Button)editDialog.AcceptButton!).PerformClick();
+                            break;
+
+                        case 4:   // 等改名生效 + 状态库迁移完成（后台重载链）
+                            var configs = DataSys.Core.Config.TaskConfigStore.Load(AppPaths.ConfigPath);
+                            var newDb = Path.Combine(AppPaths.StateDir,
+                                $"{SyncOrchestrator.SafeName(newName)}-{SyncOrchestrator.StableDbStamp(newName)}.db");
+                            var oldDb = Path.Combine(AppPaths.StateDir,
+                                $"{SyncOrchestrator.SafeName(oldName)}-{SyncOrchestrator.StableDbStamp(oldName)}.db");
+                            if (!configs.Any(c => c.Name == newName) || orchestrator.Find(newName) is null) return;
+                            renamed = true;
+                            if (!File.Exists(newDb) || File.Exists(oldDb)) return;
+                            dbMigrated = true;
+                            stage = 5;
+                            break;
+
+                        case 5:   // 改名后写入第二个文件 → 验证续传照常（基线续用）
+                            File.WriteAllText(Path.Combine(_src, "journey-改名后续.txt"), "after-rename");
+                            stage = 6;
+                            break;
+
+                        case 6:
+                            if (File.Exists(Path.Combine(_dst, "journey-改名后续.txt")))
+                            {
+                                synced2 = true;
+                                pump.Stop();
+                                main.Close();
+                                owner.Close();
+                            }
+                            break;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    popups.Add($"异常：{ex.Message}");
+                    pump.Stop();
+                    main.Close();
+                    owner.Close();
+                }
+            };
+            pump.Start();
+        });
+
+        try
+        {
+            Assert.True(synced1, "改名前首轮应真实落盘");
+            Assert.True(renamed, "改名后配置与编排器应切到新名");
+            Assert.True(dbMigrated, "状态库应迁移到新稳定名、旧稳定名不残留");
+            Assert.True(synced2, "改名迁移后续传应照常工作");
+        }
+        finally
+        {
+            try { orchestrator?.Dispose(); } catch { }
+        }
+    }
+
     [Fact]
     public void 全流程_空列表点立即同步_提示指向新增()
     {

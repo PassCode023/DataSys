@@ -608,6 +608,54 @@ public class SyncTaskRunnerTests : IDisposable
         Assert.DoesNotContain(log.Lines, l => l.StartsWith("ERROR"));     // 不再是「通道异常」
     }
 
+    /// <summary>v1.9：哈希/内容裁决暂时读不了的文件（被占用等）此前只写文件日志——任务行永远
+    /// 绿箭、界面零提示，也不触发退避（监听可用时最迟要等约 5 分钟对账）。现在：清单上行红框、
+    /// 待重试计数计入、按既有退避武装重试（全量重判，它们不在失败/目录清单里）。</summary>
+    [Fact]
+    public void 暂时读不了的文件_上行红框与待重试计数_并武装退避()
+    {
+        var log = new CollectingLogger();
+        var passes = 0;
+        using var runner = new SyncTaskRunner(Config(SyncMode.ToRemote, _local, _remote), DbPath(), log,
+            retryDelays: [TimeSpan.FromHours(1)],   // 只验证「已武装」，不等它触发
+            passOverride: _ =>
+            {
+                Interlocked.Increment(ref passes);
+                return new SyncPassResult(0, 0, 0, 0, [], []) { UnknownFiles = ["占用中.docx", "被锁.bin"] };
+            });
+        runner.Start();
+
+        Assert.True(WaitUntil(() => runner.Status.Live is { UnknownFiles.Count: 2 }), "未知文件清单应上行详情面板");
+        var status = runner.Status;
+        Assert.Equal(SyncTaskState.Idle, status.State);
+        Assert.Null(status.LastError);
+        Assert.Equal(2, status.LastSummary!.Failed);                      // 待重试计数含未知文件 → 任务行橙色
+        Assert.Contains("自动重试", status.Live!.NextRetryHint);           // 已武装退避
+        Assert.Equal(1, Volatile.Read(ref passes));                        // 没有立即重扫
+        Assert.Contains(log.Lines, l => l.StartsWith("WARN") && l.Contains("2 个文件暂时读不了"));
+        Assert.DoesNotContain(log.Lines, l => l.StartsWith("ERROR"));
+    }
+
+    /// <summary>v1.9：未知文件在后续轮次恢复可读（占用释放）后，红框清单与待重试计数清零。</summary>
+    [Fact]
+    public void 暂时读不了的文件在后续轮次解决后_清单与待重试计数清零()
+    {
+        var passCount = 0;
+        using var runner = new SyncTaskRunner(Config(SyncMode.ToRemote, _local, _remote), DbPath(), null,
+            retryDelays: [TimeSpan.FromMilliseconds(150)],
+            passOverride: _ => Interlocked.Increment(ref passCount) == 1
+                ? new SyncPassResult(0, 0, 0, 0, [], []) { UnknownFiles = ["占用中.docx"] }
+                : new SyncPassResult(0, 0, 0, 0, [], []));
+        runner.Start();
+
+        Assert.True(WaitUntil(() => runner.Status.LastSummary?.Failed == 1 && runner.Status.Live is { UnknownFiles.Count: 1 }),
+            "首轮：未知文件应上行并计入待重试");
+        Assert.True(WaitUntil(() =>
+                runner.Status.LastSummary?.Failed == 0 && runner.Status.Live is { UnknownFiles.Count: 0 },
+            timeoutMs: 8000),
+            "恢复后的重试轮应清零待重试计数与清单");
+    }
+
     /// <summary>目录恢复可读后的重试轮往往没有任何动作（空轮）。空轮不得把「待重试」标记与清单留在界面上——
     /// 已解决的问题一直挂着，用户分不清哪些还没处理。</summary>
     [Fact]
@@ -956,6 +1004,71 @@ public class SyncTaskRunnerTests : IDisposable
 
         runner.Pause();
         Assert.False(runner.TryTriggerNow(), "暂停状态必须拒绝（托盘据此提示用户先恢复）");
+    }
+    // ---------- v1.9：历史配置接线到引擎（行为级——份数上限与开关必须真实生效） ----------
+
+    [Fact]
+    public void 历史份数上限_接线到引擎_超出份数的旧版被清理()
+    {
+        var dbPath = DbPath();   // 只取一次：DbPath() 每次调用生成新 GUID
+        var cfg = Config(SyncMode.ToRemote, _local, _remote) with { HistoryMaxVersions = 2 };
+        using var runner = new SyncTaskRunner(cfg, dbPath, null, retryDelays: [TimeSpan.FromHours(1)]);
+        var dbDir = Path.GetDirectoryName(Path.GetFullPath(dbPath))!;
+        var taskHistDir = Path.Combine(dbDir, "history", DataSys.Core.History.HistoryStore.HistoryDirName("t"));
+        File.WriteAllText(L("doc.txt"), "v1");
+        runner.Start();
+        try
+        {
+            Assert.True(WaitUntil(() => File.Exists(R("doc.txt"))), "基线轮");
+            Thread.Sleep(1200);   // 越过回声收尾窗口（既有测试同款：窗口内写入会被收尾裁决丢弃）
+            File.WriteAllText(L("doc.txt"), "v2-longer");   // 改长度：同长度+2s 容差内会被判「未变」（既有陷阱）
+            Assert.True(WaitUntil(() => File.ReadAllText(R("doc.txt")) == "v2-longer"), RunnerDiag(runner, "第 1 次覆盖"));
+            File.WriteAllText(L("doc.txt"), "v3-even-longer");
+            Assert.True(WaitUntil(() => File.ReadAllText(R("doc.txt")) == "v3-even-longer"), RunnerDiag(runner, "第 2 次覆盖"));
+            File.WriteAllText(L("doc.txt"), "v4-longest-of-all");
+            Assert.True(WaitUntil(() => File.ReadAllText(R("doc.txt")) == "v4-longest-of-all"), RunnerDiag(runner, "第 3 次覆盖"));
+
+            Assert.True(WaitUntil(() => Directory.GetFiles(taskHistDir, "doc.*", SearchOption.AllDirectories).Length == 2,
+                timeoutMs: 8000), $"份数上限应生效（保留 2 份）：实际 {Directory.GetFiles(taskHistDir, "doc.*", SearchOption.AllDirectories).Length} 份");
+        }
+        finally
+        {
+            runner.Stop();
+        }
+    }
+
+    private static string RunnerDiag(SyncTaskRunner runner, string stage)
+        => $"{stage} 未落位：state={runner.Status.State} lastError={runner.Status.LastError} " +
+           $"failed={runner.Status.LastSummary?.Failed} log=[{string.Join(" | ", runner.Status.Live?.LastLog ?? [])}]";
+
+    [Fact]
+    public void 历史开关_关闭时覆盖不产生任何存档()
+    {
+        var dbPath = DbPath();
+        var cfg = Config(SyncMode.ToRemote, _local, _remote) with { EnableHistory = false };
+        using var runner = new SyncTaskRunner(cfg, dbPath, null, retryDelays: [TimeSpan.FromHours(1)]);
+        var dbDir = Path.GetDirectoryName(Path.GetFullPath(dbPath))!;
+        // %TEMP%\history 是所有 DbPath() 测试共享的（里面全是同类测试的遗留存档），
+        // 断言用「前后快照对比」：只检测本测试运行期间有没有新增存档
+        var histDir = Path.Combine(dbDir, "history");
+        int HistCount() => Directory.Exists(histDir) ? Directory.GetFiles(histDir, "*", SearchOption.AllDirectories).Length : 0;
+        var before = HistCount();
+        File.WriteAllText(L("doc.txt"), "v1");
+        runner.Start();
+        try
+        {
+            Assert.True(WaitUntil(() => File.Exists(R("doc.txt"))), "基线轮");
+            Thread.Sleep(1200);   // 越过回声收尾窗口（既有测试同款）
+            File.WriteAllText(L("doc.txt"), "v2-longer");   // 改长度：同长度+2s 容差内会被判「未变」（既有陷阱）
+            Assert.True(WaitUntil(() => File.ReadAllText(R("doc.txt")) == "v2-longer"), RunnerDiag(runner, "覆盖轮"));
+            Thread.Sleep(800);
+            Assert.True(HistCount() == before,
+                $"历史开关关闭时不得产生任何存档（测试前 {before} 份，测试后 {HistCount()} 份）");
+        }
+        finally
+        {
+            runner.Stop();
+        }
     }
 }
 

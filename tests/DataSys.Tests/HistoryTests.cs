@@ -149,4 +149,101 @@ public class HistoryTests : IDisposable
 
         Assert.Empty(Directory.GetFiles(_hist, "*", SearchOption.AllDirectories));
     }
+
+    // ---------- v1.9 历史版本浏览与还原 ----------
+
+    [Theory]
+    [InlineData("old.20261214-201349-123.txt", "old.txt")]
+    [InlineData("noext.20261214-201349-000", "noext")]                  // 无扩展名
+    [InlineData("dir.data.20261214-201349-001-2.json", "dir.data.json")] // 并发改名保护后缀 -2
+    public void 版本文件名拆解_还原原文件名与归档时刻(string fileName, string expectOriginal)
+    {
+        Assert.True(HistoryStore.TrySplitVersionName(fileName, out var original, out var stamp));
+        Assert.Equal(expectOriginal, original);
+        Assert.Equal(new DateTime(2026, 12, 14, 20, 13, 49), stamp.AddMilliseconds(-stamp.Millisecond));   // 毫秒段不计入比较
+    }
+
+    [Theory]
+    [InlineData("plain.txt")]
+    [InlineData("x.not-a-stamp.txt")]
+    public void 版本文件名拆解_非版本命名返回false(string fileName)
+    {
+        Assert.False(HistoryStore.TrySplitVersionName(fileName, out _, out _));
+    }
+
+    [Fact]
+    public void 目录名安全化_非法字符替换下划线()
+    {
+        Assert.Equal("报表_A", HistoryStore.HistoryDirName("报表:A"));   // 冒号非法
+        Assert.Equal("任务A", HistoryStore.HistoryDirName("任务A"));
+    }
+
+    [Fact]
+    public void 浏览_列出全部版本_按时间倒序且还原原相对路径()
+    {
+        var hist = NewStore();
+        var t1 = new DateTime(2026, 12, 1, 8, 0, 0, DateTimeKind.Utc);
+        var t2 = new DateTime(2026, 12, 2, 8, 0, 0, DateTimeKind.Utc);
+        Directory.CreateDirectory(L("docs/sub"));
+        File.WriteAllText(L("docs/sub/a.txt"), "v1");
+        File.WriteAllText(L("b.txt"), "v1");
+
+        Assert.True(hist.Archive(_l, "docs/sub/a.txt", t1));
+        Assert.True(hist.Archive(_l, "b.txt", t1));
+        File.WriteAllText(L("docs/sub/a.txt"), "v2");
+        Assert.True(hist.Archive(_l, "docs/sub/a.txt", t2));
+
+        var all = hist.ListAll();
+        Assert.Equal(3, all.Count);
+        Assert.Equal("docs/sub/a.txt", all[0].RelPath);   // 最新的在前
+        Assert.Equal(new DateTime(2026, 12, 2, 8, 0, 0), all[0].ArchivedAt);   // 本机时刻口径
+        Assert.Equal(2, all.Count(v => v.RelPath == "docs/sub/a.txt"));
+        Assert.Single(all.Where(v => v.RelPath == "b.txt"));
+        Assert.All(all, v => File.Exists(v.ArchivePath));
+        Assert.Equal(2, all[0].Bytes);   // "v2" 字节数
+    }
+
+    /// <summary>还原的核心不变量（v1.9 历史版本窗体的引擎一致性）：还原把旧版同时写回两端、
+    /// 时间戳取归档时点——两端内容与修改时间完全一致，下一轮同步必须判定「两端已一致」，
+    /// 不得重传、不得产生冲突副本。</summary>
+    [Fact]
+    public void 还原旧版到两端_下一轮同步判定两端一致_零动作零冲突()
+    {
+        var hist = NewStore();
+        using var store = new SqliteStateStore(_db);
+        var history = NewStore();
+
+        File.WriteAllText(L("doc.txt"), "v1");
+        var pass1 = SyncPass.Run(SyncMode.Bidirectional, _l, _r, store, ExcludeMatcher.None,
+            new SyncPassOptions { History = history });
+        Assert.Equal("v1", File.ReadAllText(R("doc.txt")));   // 初始同步
+
+        File.WriteAllText(L("doc.txt"), "v2-longer-content");
+        SyncPass.Run(SyncMode.Bidirectional, _l, _r, store, ExcludeMatcher.None,
+            new SyncPassOptions { History = history });        // v1 进历史库
+        File.WriteAllText(L("doc.txt"), "v3");
+        SyncPass.Run(SyncMode.Bidirectional, _l, _r, store, ExcludeMatcher.None,
+            new SyncPassOptions { History = history });        // v2 进历史库
+
+        var v1 = Assert.Single(history.ListAll().Where(v => v.Bytes == 2));   // "v1" 两个字节
+        HistoryFormForTests.RestoreToBothSides(v1, _l, _r);
+
+        Assert.Equal("v1", File.ReadAllText(L("doc.txt")));
+        Assert.Equal("v1", File.ReadAllText(R("doc.txt")));
+        Assert.Equal(File.GetLastWriteTimeUtc(L("doc.txt")), File.GetLastWriteTimeUtc(R("doc.txt")));
+
+        var pass = SyncPass.Run(SyncMode.Bidirectional, _l, _r, store, ExcludeMatcher.None,
+            new SyncPassOptions { History = history });
+        Assert.Equal(0, pass.Copied + pass.Deleted + pass.Renamed);
+        Assert.Equal(0, pass.Conflicts);
+        Assert.Empty(Directory.GetFiles(_l, "*.conflict-*", SearchOption.AllDirectories));
+        Assert.Empty(Directory.GetFiles(_r, "*.conflict-*", SearchOption.AllDirectories));
+    }
+
+    /// <summary>测试桥：RestoreToBothSides 是 App 工程的 internal 静态方法（InternalsVisibleTo 可见）。</summary>
+    private static class HistoryFormForTests
+    {
+        public static void RestoreToBothSides(HistoryStore.HistoryVersion v, string l, string r)
+            => DataSys.App.UI.HistoryForm.RestoreToBothSides(v, l, r);
+    }
 }

@@ -34,6 +34,14 @@ public sealed class YearRangeDialog : Form
     };
     private readonly Button _btnOk = new() { Text = "生成", AutoSize = true };
     private readonly Button _btnCancel = new() { Text = "取消", AutoSize = true };
+    private Label _hint = new();   // 构造函数内赋值（随年数联动的提示文案）
+
+    /// <summary>提示文案（纯函数，测试锁定）：keepFrom = 今年−N+1，排除 keepFrom−1 及更早（最早 2000 年）。</summary>
+    internal static string YearRangeHint(int nowYear, int years)
+        => $"将排除 {nowYear - years} 年及更早的年份条目（保留 {nowYear - years + 1} 年至今，最早到 2000 年）。格式中 YYYY=年份，?=任意一个字符。";
+
+    private void UpdateHint()
+        => _hint.Text = YearRangeHint(DateTime.Now.Year, (int)_years.Value);
 
     /// <summary>确定后可用：生成的排除规则。</summary>
     public string[] GeneratedRules { get; private set; } = [];
@@ -59,9 +67,12 @@ public sealed class YearRangeDialog : Form
         _format.TextChanged += (_, _) => UpdatePreview();
         UpdatePreview();
 
+        // 提示文案随「最近年数」联动（v1.9）：旧文案写死「将排除 {今年} 年之前」——选 N=3 时
+        // 实际排除到 2023 年，提示却让人以为排除 2026 年之前，范围判断直接错误
+        _years.ValueChanged += (_, _) => UpdateHint();
         var hint = new Label
         {
-            Text = $"将排除 {DateTime.Now.Year} 年之前的所有年份条目（2000 年起）。格式中 YYYY=年份，?=任意一个字符。",
+            Text = YearRangeHint(DateTime.Now.Year, (int)_years.Value),
             Dock = DockStyle.Top,
             AutoSize = false,
             Height = 48,   // 两行：文字在 460px 窗宽下折行，30px 会截掉第二行（截断门禁 v1.7.0 抓出）
@@ -69,6 +80,7 @@ public sealed class YearRangeDialog : Form
             Padding = new Padding(12, 0, 12, 0),
             ForeColor = SystemColors.GrayText,
         };
+        _hint = hint;
 
         var grid = new TableLayoutPanel
         {

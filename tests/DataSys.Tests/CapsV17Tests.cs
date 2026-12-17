@@ -49,7 +49,7 @@ public class CapsV17Tests
         var result = ExecuteDeletes(600);
 
         Assert.Equal(600, result.Deleted);   // 统计口径照常累计
-        Assert.Equal(600, result.Actions.Count + (600 - result.Actions.Count));   // 与展示上限无关
+        Assert.True(result.Actions.Count < 600, "展示清单应被上限截断（截断不得影响统计）");
         Assert.Empty(result.Failures);
     }
 

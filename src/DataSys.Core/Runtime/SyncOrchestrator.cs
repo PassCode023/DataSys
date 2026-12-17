@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using DataSys.Core.Config;
+using DataSys.Core.History;
 using DataSys.Core.Logging;
 
 namespace DataSys.Core.Runtime;
@@ -103,15 +104,78 @@ public sealed class SyncOrchestrator : IDisposable
         => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
             System.Text.Encoding.UTF8.GetBytes(taskName)))[..8];
 
+    /// <summary>任务名的文件名安全化（状态库与历史目录共用口径）。</summary>
+    internal static string SafeName(string taskName)
+        => string.Concat(taskName.Select(c => char.IsLetterOrDigit(c) ? c : '_'));
+
+    /// <summary>状态库稳定路径：安全化任务名 + SHA-256 前 8 位稳定戳（跨重启落在同一文件上）。</summary>
+    private string StableDbPath(string taskName)
+        => Path.Combine(_stateDir, $"{SafeName(taskName)}-{StableDbStamp(taskName)}.db");
+
     private SyncTaskRunner CreateRunner(SyncTaskConfig config)
     {
         // 任务名做文件名安全化 + 稳定戳，避免重名/非法字符冲突；跨进程重启必须落在同一个文件上
-        var safe = string.Concat(config.Name.Select(c => char.IsLetterOrDigit(c) ? c : '_'));
-        var db = Path.Combine(_stateDir, $"{safe}-{StableDbStamp(config.Name)}.db");
-        AdoptLegacyDb(db, safe);
+        var db = StableDbPath(config.Name);
+        AdoptLegacyDb(db, SafeName(config.Name));
         var runner = RunnerFactoryOverride is { } factory ? factory(config, db) : new SyncTaskRunner(config, db, _log);
         runner.PassCompleted += (_, e) => PassCompleted?.Invoke(this, e);
         return runner;
+    }
+
+    /// <summary>
+    /// 任务改名后迁移状态库与历史目录（v1.9）：稳定库名随任务名变，旧实现改名=基线作废——
+    /// 首轮全量重扫重哈希（大树要几十分钟），只能靠首次同步内容比对兜底不丢数据。
+    /// 迁移后基线与历史原样续用。必须在 Reload 前的后台链上调用：旧 runner 的 sqlite 连接池
+    /// 会锁库文件，这里先摘除并 Dispose（含 ClearPool）再移动。目标库已存在（此前建过同名任务
+    /// 又删除过）时跳过迁移绝不覆盖，返回 false；其余情况返回 true。
+    /// </summary>
+    public bool RenameTaskState(string oldName, string newName)
+    {
+        if (oldName == newName) return false;
+
+        // 1) 摘除旧 runner 并释放（Dispose 含最长 10 秒通道 Join + 连接池清空，锁外执行不卡 UI）
+        SyncTaskRunner? runner;
+        lock (_gate)
+        {
+            if (_runners.TryGetValue(oldName, out runner))
+                _runners.Remove(oldName);
+        }
+        runner?.Dispose();
+
+        // 2) 迁移状态库（稳定名）；旧库不存在（从未同步过）视为已迁移
+        var moved = true;
+        var oldDb = StableDbPath(oldName);
+        var newDb = StableDbPath(newName);
+        if (File.Exists(oldDb))
+        {
+            if (File.Exists(newDb))
+            {
+                _log.Warn($"任务改名「{oldName}」→「{newName}」：目标状态库已存在（可能建过同名任务），跳过迁移，新任务按首轮建立基线");
+                moved = false;
+            }
+            else
+            {
+                File.Move(oldDb, newDb);
+                foreach (var sidecar in new[] { oldDb + "-wal", oldDb + "-shm" })
+                    if (File.Exists(sidecar))
+                        try { File.Delete(sidecar); } catch { /* 残留无害 */ }
+            }
+        }
+
+        // 3) 迁移历史目录（state/history/任务名）；目标已存在时两份都保留（历史绝不覆盖）
+        var historyRoot = Path.Combine(_stateDir, "history");
+        var oldDir = Path.Combine(historyRoot, HistoryStore.HistoryDirName(oldName));
+        var newDir = Path.Combine(historyRoot, HistoryStore.HistoryDirName(newName));
+        if (Directory.Exists(oldDir))
+        {
+            if (Directory.Exists(newDir))
+                _log.Warn($"任务改名「{oldName}」→「{newName}」：目标历史目录已存在，两份历史都保留在 {historyRoot} 下");
+            else
+                Directory.Move(oldDir, newDir);
+        }
+
+        _log.Info($"任务改名「{oldName}」→「{newName}」：状态库与历史已迁移，基线续用无需重新全量");
+        return moved;
     }
 
     /// <summary>

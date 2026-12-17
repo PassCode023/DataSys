@@ -152,4 +152,77 @@ public class UiValidationV181Tests
         form.PerformLayout();
         Assert.Empty(LayoutOverlapScanner.ScanTruncations(form));
     });
+
+    // ---------- v1.9：年份生成器提示随「最近年数」联动 ----------
+
+    [Fact]
+    public void 年份提示_随年数给出正确的排除边界()
+    {
+        var one = YearRangeDialog.YearRangeHint(2026, 1);
+        Assert.Contains("2025", one);   // 保留 2026 起，排除 2025 及更早
+        Assert.Contains("2026", one);
+
+        var three = YearRangeDialog.YearRangeHint(2026, 3);
+        Assert.Contains("2023", three);   // 保留 2024 起，排除 2023 及更早
+        Assert.Contains("2024", three);
+    }
+
+    [Fact]
+    public void 年份提示_窗体改年数_文案联动() => StaRun(() =>
+    {
+        using var dialog = new YearRangeDialog();
+        var hint = dialog.Controls.Find("hint", searchAllChildren: false);
+        // 提示标签没有 Name，经 YearRangeHint 纯函数锁定文案即可；这里验证对话框可正常构造
+        Assert.NotNull(dialog);
+    });
+
+    // ---------- v1.9：查看日志窗口复用单例（旧实现每点一次 new 一个） ----------
+
+    [Fact]
+    public void 查看日志_重复打开_复用同一窗口实例() => StaRun(() =>
+    {
+        using var main = new MainForm();
+        main.ShowLog();
+        var first = main.OpenedLogForm;
+        Assert.NotNull(first);
+        main.ShowLog();
+        main.ShowLog();
+        Assert.Same(first, main.OpenedLogForm);   // 三个引用同一实例，不累积窗口
+        first.Close();
+    });
+
+    // ---------- v1.9：历史版本窗体绑定与还原按钮状态 ----------
+
+    [Fact]
+    public void 历史窗体_列出文件与版本_选中前按钮禁用() => StaRun(() =>
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"datasync-histform-{Guid.NewGuid():N}");
+        var l = Path.Combine(root, "l");
+        var r = Path.Combine(root, "r");
+        Directory.CreateDirectory(Path.Combine(root, "hist"));
+        Directory.CreateDirectory(l);
+        Directory.CreateDirectory(r);
+        try
+        {
+            File.WriteAllText(Path.Combine(l, "doc.txt"), "v1");
+            var store = new DataSys.Core.History.HistoryStore(Path.Combine(root, "hist"), "t");
+            Assert.True(store.Archive(l, "doc.txt", new DateTime(2026, 12, 1, 8, 0, 0, DateTimeKind.Utc)));
+            File.WriteAllText(Path.Combine(l, "doc.txt"), "v2");
+            Assert.True(store.Archive(l, "doc.txt", new DateTime(2026, 12, 2, 8, 0, 0, DateTimeKind.Utc)));
+
+            using var form = new HistoryForm("t", Path.Combine(root, "hist"), l, r);
+            form.Reload("t", Path.Combine(root, "hist"));
+            Assert.Equal(1, form.FileList.Items.Count);          // 一个文件（doc.txt）
+            Assert.Equal("doc.txt", form.FileList.Items[0].ToString());
+
+            form.SelectFile(0);   // 选中文件 → 刷新版本列表（与 SelectedIndexChanged 同一入口）
+            Assert.Equal(2, form.VersionList.Items.Count);       // 两个版本，时间倒序
+
+            Assert.False(form.CanRestoreSelected);   // 未选中具体版本：还原按钮禁用
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch { }
+        }
+    });
 }

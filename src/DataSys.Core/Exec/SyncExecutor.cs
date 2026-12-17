@@ -49,6 +49,9 @@ public sealed record SyncPassResult(
 
     /// <summary>哈希/内容裁决读不到的文件数（本轮按「未知」保护：不拷不删、基线不动，下一轮自然重试）。</summary>
     public int UnknownFileCount { get; init; }
+
+    /// <summary>本轮按「未知」保护的文件相对路径清单（v1.9 上行界面：详情面板红框、待重试计数、退避重试）。</summary>
+    public IReadOnlyList<string> UnknownFiles { get; init; } = [];
 }
 
 /// <summary>一条文件级同步动作记录（供 UI「最近同步文件」表展示）。</summary>

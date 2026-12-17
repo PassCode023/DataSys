@@ -43,5 +43,18 @@ if errorlevel 1 (
 )
 
 echo [pack] DONE: publish\DataSys.App.exe (v%VER%) + publish\DataSys.App-%VER%.zip
-echo [pack] NOTE: run isolated-dir smoke test (empty dir + exe only) before delivery.
+
+rem Isolated smoke test (empty dir + exe from the zip; v1.9: automated, lives in tools\smoke).
+rem Pass -SkipSmoke to skip (full delivery requires it green).
+if /i "%~1"=="-SkipSmoke" (
+    echo [pack] smoke skipped by -SkipSmoke ^(manual run: tools\smoke\smoke.ps1 -Version %VER%^)
+    exit /b 0
+)
+echo [pack] running isolated smoke test (takes a few minutes) ...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0smoke\smoke.ps1" -Version "%VER%"
+if errorlevel 1 (
+    echo [pack] SMOKE FAILED
+    exit /b 1
+)
+echo [pack] ALL GREEN: exe + zip + smoke test passed.
 exit /b 0

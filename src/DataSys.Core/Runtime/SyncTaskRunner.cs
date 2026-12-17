@@ -322,6 +322,7 @@ public sealed class SyncTaskRunner : IDisposable
                 Phase = Exec.SyncProgressPhase.Scan,
                 Failures = [],
                 ScanErrors = [],
+                UnknownFiles = [],
                 BytesDone = 0,
                 PassStartedUtc = DateTime.UtcNow,
                 PassEndedUtc = null,
@@ -370,13 +371,14 @@ public sealed class SyncTaskRunner : IDisposable
             // 重试状态必须在 CompletePass 之前更新：它是 Live 快照的唯一发布点，
             // 发布之后再改 _nextRetryHint，UI 永远看不到新值
             // （v1.7.0 前靠回声空轮「再发布一次」意外掩盖，回声空轮修复后暴露）。
-            if (result.Failures.Count > 0 || result.ScanErrors.Count > 0)
+            if (result.Failures.Count > 0 || result.ScanErrors.Count > 0 || result.UnknownFiles.Count > 0)
             {
-                _log.Warn($"任务 {_config.Name}：{result.Failures.Count} 个动作失败、{result.ScanErrors.Count} 个目录读不了，进入重试（第 {_retryIndex + 1} 次）");
+                _log.Warn($"任务 {_config.Name}：{result.Failures.Count} 个动作失败、{result.ScanErrors.Count} 个目录读不了、{result.UnknownFiles.Count} 个文件暂时读不了，进入重试（第 {_retryIndex + 1} 次）");
                 // 只为「读不出来的目录」武装的重试走增量复查（不整树重扫）；
-                // 含失败动作的重试走定点重判（v1.7.6），改名失败/超上限时定点准入自然回退全量
-                var scanOnly = result.Failures.Count == 0 && result.ScanErrors.Count > 0;
-                _retryArmedForActions = !scanOnly;
+                // 含失败动作的重试走定点重判（v1.7.6），改名失败/超上限时定点准入自然回退全量；
+                // 暂时读不了的文件（v1.9）只能全量重判（它们没进失败清单/目录清单）——scanOnly 不成立即回全量
+                var scanOnly = result.Failures.Count == 0 && result.ScanErrors.Count > 0 && result.UnknownFiles.Count == 0;
+                _retryArmedForActions = !scanOnly && result.Failures.Count > 0;
                 ArmRetry(scanErrorsOnly: scanOnly);
             }
             else
@@ -449,6 +451,7 @@ public sealed class SyncTaskRunner : IDisposable
                 Phase = Exec.SyncProgressPhase.Scan,
                 Failures = [],
                 ScanErrors = [],
+                UnknownFiles = [],
                 BytesDone = 0,
                 PassStartedUtc = DateTime.UtcNow,
                 PassEndedUtc = null,
@@ -537,6 +540,7 @@ public sealed class SyncTaskRunner : IDisposable
                 Phase = Exec.SyncProgressPhase.Scan,
                 Failures = [],
                 ScanErrors = [],
+                UnknownFiles = [],
                 BytesDone = 0,
                 PassStartedUtc = DateTime.UtcNow,
                 PassEndedUtc = null,
@@ -627,7 +631,14 @@ public sealed class SyncTaskRunner : IDisposable
     {
         var interval = TimeSpan.FromSeconds(
             CurrentPollIntervalSec = EffectivePollIntervalSec(WatchersProvenAlive, Math.Max(1, _config.PollIntervalSec)));
-        _pollTimer?.Change(interval, interval);
+        try
+        {
+            // 同 FinishLive：Stop 超时路径下计时器可能已被 Teardown Dispose（v1.9 硬化）
+            _pollTimer?.Change(interval, interval);
+        }
+        catch (ObjectDisposedException)
+        {
+        }
         lock (_gate)
         {
             _pollDue = false;
@@ -843,7 +854,7 @@ public sealed class SyncTaskRunner : IDisposable
             // 否则 LastSummary 恒为 null，等摘要的上层逻辑会永远等不到。
             var hasActions = result.Copied > 0 || result.Deleted > 0 || result.Renamed > 0
                 || result.ConflictDetails is { Count: > 0 } || result.Failures.Count > 0
-                || result.ScanErrors.Count > 0;
+                || result.ScanErrors.Count > 0 || result.UnknownFiles.Count > 0;   // v1.9：未知文件轮不算空轮（要上行清单与待重试计数）
             if (!hasActions && _status.LastSummary is not null)
             {
                 _live = _live with { Phase = Exec.SyncProgressPhase.Idle, CurrentItem = null };
@@ -887,7 +898,8 @@ public sealed class SyncTaskRunner : IDisposable
                 Totals: _totals,
                 BytesUp: result.UpBytes,
                 BytesDown: result.DownBytes,
-                ScanErrors: result.ScanErrors.TakeLast(MaxLiveFailures).ToArray());   // 展示清单有上限；待重试计数走摘要，不受截断
+                ScanErrors: result.ScanErrors.TakeLast(MaxLiveFailures).ToArray(),   // 展示清单有上限；待重试计数走摘要，不受截断
+                UnknownFiles: result.UnknownFiles.TakeLast(MaxLiveFailures).ToArray());   // v1.9：未知文件清单上行详情面板
             _status = new SyncTaskStatus(endState,
                 summary?.CompletedAtUtc ?? _status.LastPassAtUtc,
                 summary ?? _status.LastSummary,
@@ -925,9 +937,17 @@ public sealed class SyncTaskRunner : IDisposable
             _debounceArmed = hasRealChange;
             if (hasRealChange)
                 _debounceDeadlineUtc = DateTime.UtcNow + MaxDebounceWait;
-            _debounceTimer?.Change(
-                hasRealChange ? TimeSpan.FromMilliseconds(Math.Max(50, _config.DebounceMs)) : Timeout.InfiniteTimeSpan,
-                Timeout.InfiniteTimeSpan);
+            try
+            {
+                // Stop 超时（IO 卡死 >10 秒）路径下 TeardownTimersAndWatchers 可能已 Dispose 本计时器：
+                // ObjectDisposedException 不得逃出杀死 PassLoop 线程（v1.9 硬化，与复查兜底同一防线）
+                _debounceTimer?.Change(
+                    hasRealChange ? TimeSpan.FromMilliseconds(Math.Max(50, _config.DebounceMs)) : Timeout.InfiniteTimeSpan,
+                    Timeout.InfiniteTimeSpan);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
     }
 

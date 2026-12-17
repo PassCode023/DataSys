@@ -24,7 +24,8 @@ public sealed record LiveProgress(
     Exec.CumulativeStats? Totals = null,
     long BytesUp = 0,
     long BytesDown = 0,
-    IReadOnlyList<ScanError>? ScanErrors = null)
+    IReadOnlyList<ScanError>? ScanErrors = null,
+    IReadOnlyList<string>? UnknownFiles = null)
 {
     public static LiveProgress Empty { get; } = new(SyncProgressPhase.Idle, 0, 0, null, [], []);
 }
@@ -47,10 +48,12 @@ public sealed record SyncPassSummary(
     int Failed,
     IReadOnlyList<string> LogEntries)
 {
-    /// <summary>失败数 = 失败动作 + 扫描时读不出来的目录（两者都要重试，界面上同为「N 项待重试」）。</summary>
+    /// <summary>失败数 = 失败动作 + 扫描时读不出来的目录 + 哈希/内容裁决暂时读不了的文件
+    /// （三者都要按退避重试，界面上同为「N 项待重试」；v1.9 起未知文件不再只写文件日志——
+    /// 那样任务行永远绿箭，用户完全看不见这一轮还有什么没同步）。</summary>
     public static SyncPassSummary From(DateTime completedAtUtc, SyncPassResult result)
         => new(completedAtUtc, result.Copied, result.Deleted, result.Conflicts, result.Renamed,
-            result.Failures.Count + result.ScanErrors.Count, result.LogEntries);
+            result.Failures.Count + result.ScanErrors.Count + result.UnknownFiles.Count, result.LogEntries);
 }
 
 /// <summary>任务当前状态快照（UI 轮询用）。Live=通道进行中/最近一轮的实时进度。

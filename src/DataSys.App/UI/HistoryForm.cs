@@ -1,0 +1,221 @@
+using DataSys.Core.History;
+using HistoryVersion = DataSys.Core.History.HistoryStore.HistoryVersion;
+
+namespace DataSys.App.UI;
+
+/// <summary>
+/// 历史版本窗体（v1.9）：浏览某任务历史库里的全部旧版（镜像相对路径分组、时间倒序），
+/// 支持还原与打开所在文件夹。还原把选定版本同时写回本地与远程两端、时间戳取归档时刻——
+/// 两端内容与修改时间一致，下一轮同步判定「两端已一致」，不会被当成变更重传或产生冲突副本。
+/// </summary>
+public sealed class HistoryForm : Form
+{
+    private readonly ListBox _files = new()
+    {
+        Dock = DockStyle.Fill,
+        IntegralHeight = false,
+    };
+    private readonly ListView _versions = new()
+    {
+        Dock = DockStyle.Fill,
+        View = View.Details,
+        FullRowSelect = true,
+        MultiSelect = false,
+        HideSelection = true,
+    };
+    private readonly Button _btnOpen = new() { Text = "打开所在文件夹", AutoSize = true, Enabled = false };
+    private readonly Button _btnRestore = new() { Text = "还原此版本", AutoSize = true, Enabled = false };
+    private readonly Button _btnClose = new() { Text = "关闭", AutoSize = true };
+    private readonly string _localRoot;
+    private readonly string _remoteRoot;
+
+    private List<HistoryVersion> _all = [];
+
+    /// <summary>测试访问：文件清单与版本列表（ui-serial 测试断言绑定内容）。</summary>
+    internal ListBox FileList => _files;
+    internal ListView VersionList => _versions;
+
+    /// <summary>测试访问：选中文件并刷新版本列表。离屏窗体无句柄时 SelectedIndexChanged 不触发，
+    /// 显式调用与事件同一入口的刷新。</summary>
+    internal void SelectFile(int index)
+    {
+        _files.SelectedIndex = index;
+        RefreshVersions();
+    }
+
+    /// <summary>测试访问：「还原此版本」按钮的可用状态（未选中版本时必须禁用）。</summary>
+    internal bool CanRestoreSelected => _btnRestore.Enabled;
+
+    /// <summary>门禁/设计时用：空窗体。</summary>
+    public HistoryForm()
+        : this("", Path.Combine(Path.GetTempPath(), "datasync-history-gate"), "", "")
+    {
+    }
+
+    public HistoryForm(string taskName, string historyRoot, string localRoot, string remoteRoot)
+    {
+        _localRoot = localRoot;
+        _remoteRoot = remoteRoot;
+
+        Text = string.IsNullOrEmpty(taskName) ? "历史版本" : $"历史版本：{taskName}";
+        FormBorderStyle = FormBorderStyle.Sizable;
+        MinimizeBox = false;
+        MaximizeBox = true;
+        MinimumSize = new Size(700, 420);   // 最小宽要保证右侧版本列表三列（400px）完整可见（门禁的 ListView 列宽检测实测裁决）
+        StartPosition = FormStartPosition.CenterParent;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleDimensions = new SizeF(96F, 96F);   // 96 DPI 设计基准（v1.6.0 高 DPI 适配）
+        ClientSize = new Size(760, 500);
+
+        _versions.Columns.AddRange(
+        [
+            new ColumnHeader { Text = "归档时间", Width = 150 },
+            new ColumnHeader { Text = "归档文件名", Width = 170 },
+            new ColumnHeader { Text = "大小", Width = 70 },
+        ]);
+
+        // 左文件右版本：两列按比例分（不用 SplitContainer——其 SplitterDistance 在窗体缩放时
+        // 按初始比例重分配，右侧面板可能被压到装不下三列，布局门禁实测抓到过 122px 的残宽度）
+        var split = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+        };
+        split.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38));
+        split.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 62));
+        split.Controls.Add(_files, 0, 0);
+        split.Controls.Add(_versions, 1, 0);
+
+        var buttons = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            FlowDirection = FlowDirection.RightToLeft,
+            AutoSize = true,
+            Padding = new Padding(12),
+            WrapContents = false,
+        };
+        buttons.Controls.AddRange([_btnClose, _btnRestore, _btnOpen]);
+
+        var hint = new Label
+        {
+            Text = "被覆盖/删除/冲突替换的旧版自动存档在这里。还原会把选定版本同时写回本地与远程两端，两端恢复一致。",
+            Dock = DockStyle.Bottom,
+            AutoSize = false,
+            Height = 40,   // 两行：文字在 620px 最小窗宽下折行
+            TextAlign = ContentAlignment.MiddleLeft,
+            Padding = new Padding(12, 2, 12, 2),
+            ForeColor = SystemColors.GrayText,
+        };
+
+        Controls.Add(split);
+        Controls.Add(buttons);
+        Controls.Add(hint);
+
+        _files.SelectedIndexChanged += (_, _) => RefreshVersions();
+        _btnOpen.Click += (_, _) => OpenArchiveFolder();
+        _btnRestore.Click += (_, _) => RestoreSelected();
+        _btnClose.Click += (_, _) => Close();
+
+        Load += (_, _) => Reload(taskName, historyRoot);
+    }
+
+    /// <summary>读取历史库并填充文件清单（可反复调用：还原后刷新）。</summary>
+    public void Reload(string taskName, string historyRoot)
+    {
+        var store = new HistoryStore(historyRoot, taskName);
+        _all = [.. store.ListAll()];
+        _files.BeginUpdate();
+        _files.Items.Clear();
+        foreach (var rel in _all.Select(v => v.RelPath).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+            _files.Items.Add(rel);
+        _files.EndUpdate();
+        _versions.Items.Clear();
+        UpdateButtons();
+    }
+
+    private void RefreshVersions()
+    {
+        _versions.BeginUpdate();
+        _versions.Items.Clear();
+        var selected = _files.SelectedItem as string;
+        foreach (var v in _all.Where(v => string.Equals(v.RelPath, selected, StringComparison.OrdinalIgnoreCase))
+                     .OrderByDescending(v => v.ArchivedAt))
+        {
+            _versions.Items.Add(new ListViewItem([
+                v.ArchivedAt.ToString("yyyy-MM-dd HH:mm:ss"),
+                Path.GetFileName(v.ArchivePath),
+                FormatBytes(v.Bytes),
+            ]) { Tag = v });
+        }
+        _versions.EndUpdate();
+        UpdateButtons();
+    }
+
+    private void UpdateButtons()
+    {
+        var hasVersion = _versions.SelectedItems.Count > 0;
+        _btnOpen.Enabled = hasVersion;
+        _btnRestore.Enabled = hasVersion && !string.IsNullOrEmpty(_localRoot) && !string.IsNullOrEmpty(_remoteRoot);
+    }
+
+    private HistoryVersion? SelectedVersion => _versions.SelectedItems.Count > 0 ? _versions.SelectedItems[0].Tag as HistoryVersion : null;
+
+    private void OpenArchiveFolder()
+    {
+        if (SelectedVersion is not { } v) return;
+        try
+        {
+            using var _ = System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{v.ArchivePath}\"");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, FailureText.Notice("打开文件夹失败", ex), "错误",
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private void RestoreSelected()
+    {
+        if (SelectedVersion is not { } v)
+            return;
+        var confirm = MessageBox.Show(this,
+            $"把「{v.RelPath}」还原为 {v.ArchivedAt:yyyy-MM-dd HH:mm:ss} 的版本？\n" +
+            "该版本会同时写回本地与远程两端，两端恢复一致；当前内容将被覆盖。",
+            "还原确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        if (confirm != DialogResult.Yes)
+            return;
+        try
+        {
+            RestoreToBothSides(v, _localRoot, _remoteRoot);
+            MessageBox.Show(this, $"已还原「{v.RelPath}」（{v.ArchivedAt:yyyy-MM-dd HH:mm:ss} 的版本），两端已一致。",
+                "还原完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, FailureText.Notice("还原失败，文件未被改动", ex), "错误",
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    /// <summary>把一个历史版本写回两端（v1.9）：内容与修改时间都取归档时点——两端完全一致，
+    /// 下一轮同步按「两端已一致」只补记基线，不会重传或产生冲突副本。</summary>
+    internal static void RestoreToBothSides(HistoryVersion version, string localRoot, string remoteRoot)
+    {
+        var mtimeUtc = File.GetLastWriteTimeUtc(version.ArchivePath);
+        foreach (var root in new[] { localRoot, remoteRoot })
+        {
+            var target = Path.Combine(root, version.RelPath.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(version.ArchivePath, target, overwrite: true);
+            File.SetLastWriteTimeUtc(target, mtimeUtc);
+        }
+    }
+
+    private static string FormatBytes(long bytes)
+        => bytes switch
+        {
+            >= 1 << 20 => $"{bytes / (double)(1 << 20):F1} MB",
+            >= 1 << 10 => $"{bytes / (double)(1 << 10):F1} KB",
+            _ => $"{bytes} B",
+        };
+}

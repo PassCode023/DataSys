@@ -148,6 +148,7 @@ public static class SyncPass
             LogEntries = log,
             AffectedFiles = (executed.AffectedFiles ?? []).Concat(hashWrites).ToList(),
             UnknownFileCount = unknownFiles.Count,
+            UnknownFiles = unknownFiles,
         };
     }
 
@@ -309,6 +310,7 @@ public static class SyncPass
             ScanErrors = previousScanErrors,   // 目录复查按原有节奏继续
             AffectedFiles = (executed.AffectedFiles ?? []).Concat(retryWrites).ToList(),
             UnknownFileCount = retryUnreadable.Count,
+            UnknownFiles = retryUnreadable,
         };
     }
 

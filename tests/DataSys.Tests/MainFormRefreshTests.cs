@@ -320,6 +320,48 @@ public class MainFormRefreshTests
         Assert.Equal("", MainForm.FailureBoxText(scan with { ScanErrors = [], NextRetryHint = "" }));
     }
 
+    /// <summary>v1.9：哈希/内容裁决暂时读不了的文件（被占用等）此前只写文件日志——任务行永远
+    /// 绿箭、界面零提示，用户完全看不见这一轮还有什么没同步。现在上行红框（目录之后、失败动作之前）。</summary>
+    [Fact]
+    public void 红框_暂时读不了的文件_数量处置方式与清单完整呈现()
+    {
+        var live = new LiveProgress(SyncProgressPhase.Idle, 0, 0, null, [], [],
+            NextRetryHint: "将于 15 秒后自动重试（退避节奏 5秒→15秒→45秒→5分钟）",
+            UnknownFiles: ["占用中.docx", "被锁.bin"]);
+
+        var lines = MainForm.FailureBoxText(live).Split(Environment.NewLine);
+        Assert.StartsWith("以下 2 个文件暂时读不了（被占用等），这一轮没有同步、基线未动，稍后自动重试：", lines[0]);
+        Assert.Contains("占用中.docx", lines);
+        Assert.Contains("被锁.bin", lines);
+        Assert.DoesNotContain("以下动作暂未完成", lines);   // 没有失败动作时不出现那一段
+
+        // 与目录/失败动作同框时顺序：目录 → 未知文件 → 失败动作
+        var all = MainForm.FailureBoxText(live with
+        {
+            ScanErrors = [new ScanError("vault", false, "网络错误")],
+            Failures = [new FailedAction(new ActionItem(ActionKind.CopyToRemote, "a.txt", null), "被占用")],
+        }).Split(Environment.NewLine);
+        var iDir = Array.FindIndex(all, l => l.Contains("目录读不出来"));
+        var iUnknown = Array.FindIndex(all, l => l.Contains("文件暂时读不了"));
+        var iFail = Array.FindIndex(all, l => l.StartsWith("以下动作暂未完成"));
+        Assert.True(iDir < iUnknown && iUnknown < iFail, "红框顺序应为 目录 → 未知文件 → 失败动作");
+    }
+
+    /// <summary>v1.9：轮摘要的待重试计数必须包含暂时读不了的文件——任务行橙色「N 项待重试」
+    /// 与红框同口径（旧实现只计失败动作+读不出的目录，未知文件轮任务行仍显示绿箭）。</summary>
+    [Fact]
+    public void 轮摘要待重试计数_包含暂时读不了的文件()
+    {
+        var result = new SyncPassResult(1, 0, 0, 0,
+            [new FailedAction(new ActionItem(ActionKind.CopyToRemote, "a.txt", null), "被占用")], [])
+        {
+            ScanErrors = [new ScanError("vault", false, "网络错误")],
+            UnknownFiles = ["占用中.docx", "被锁.bin"],
+        };
+        var summary = SyncPassSummary.From(DateTime.UtcNow, result);
+        Assert.Equal(1 + 1 + 2, summary.Failed);
+    }
+
     /// <summary>现场闭环（v1.7.4：一个目录读不出来 → 整轮作废、从头重扫，一个文件都同步不了）：
     /// 读不出来的目录进提示框、按钮出现，其余文件照常落位；点按钮立即重跑；目录恢复后自动补齐、提示收起。</summary>
     [Fact]
