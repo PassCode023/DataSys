@@ -90,6 +90,8 @@ public static class SyncPass
         ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: 0, Current: currentDir));
         Dictionary<string, FileEntry> local, remote;
         string? scanNote = null;
+        IReadOnlyList<string>? incrementalScope = null;
+        Dictionary<string, FileEntry>? incrementalLocalScoped = null, incrementalRemoteScoped = null;
 
         // 增量扫描（v2.0.0 S3 阶段一）：事件触发的通道只重扫脏目录；任一侧回退/失败 → 整轮全量
         //（全量发布快照，两条路径的产出对后续阶段完全同构；读不出来的目录走同一个上报入口）
@@ -114,6 +116,16 @@ public static class SyncPass
                 scanned = local.Count + remote.Count;
                 ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: scanned, Current: currentDir));
                 scanNote = $"增量：重扫 {rl.RescannedDirs + rr.RescannedDirs}/{rl.TotalDirs + rr.TotalDirs} 个目录";
+                // 比对范围（v2.0.0 S3 阶段二）：两侧本轮重扫目录的并集。任一侧出现根目录（""）
+                // 等价于全量，不设范围。范围外的路径两侧快照与上一轮一致，比对/清理都不用碰
+                var scope = rl.ScopeDirs.Concat(rr.ScopeDirs)
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                if (!scope.Contains("") && scope.Count > 0)
+                {
+                    incrementalScope = scope;
+                    incrementalLocalScoped = rl.ScopedEntries;
+                    incrementalRemoteScoped = rr.ScopedEntries;
+                }
                 options.Cancel.ThrowIfCancellationRequested();   // 阶段边界检查点
                 ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff));
                 goto afterScan;
@@ -143,6 +155,27 @@ public static class SyncPass
 
     afterScan:
         var baseline = store.LoadBaseline();
+
+        // 增量比对（v2.0.0 S3 阶段二）：三方（本地/远程/基线）只取范围之内的条目参与比对与基线清理——
+        // 范围外两侧快照自上一轮以来未变，参与比对的结果必然是「无动作」。改名/删除/新文件的全部
+        // 判定输入都在范围之内（改名事件会同时标脏新旧父目录），语义与全量完全一致
+        Dictionary<string, FileEntry> baselineForDiff, localForDiff, remoteForDiff;
+        if (incrementalScope is not null)
+        {
+            var scopeSet = new HashSet<string>(incrementalScope, StringComparer.OrdinalIgnoreCase);
+            baselineForDiff = new Dictionary<string, FileEntry>(StringComparer.OrdinalIgnoreCase);
+            foreach (var p in store.GetBaselinePathsUnder(scopeSet))
+                if (baseline.TryGetValue(p, out var e))
+                    baselineForDiff[p] = e;
+            localForDiff = incrementalLocalScoped!;
+            remoteForDiff = incrementalRemoteScoped!;
+        }
+        else
+        {
+            baselineForDiff = baseline;
+            localForDiff = local;
+            remoteForDiff = remote;
+        }
 
         options.Cancel.ThrowIfCancellationRequested();   // 阶段边界检查点
         ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff));
@@ -174,12 +207,12 @@ public static class SyncPass
 
         // 先清理基线遗留，再比对：单向模式下目标端被删的条目当轮移除，
         // 比对时源端即为「新建」，同轮完成复活（真镜像），无需等下一轮。
-        CleanupBaseline(mode, store, baseline, local.Keys, remote.Keys, unreadable);
+        CleanupBaseline(mode, store, baselineForDiff, localForDiff.Keys, remoteForDiff.Keys, unreadable);
 
-        var actions = SyncDiffer.Diff(mode, baseline, local, remote);
+        var actions = SyncDiffer.Diff(mode, baselineForDiff, localForDiff, remoteForDiff);
         actions.RemoveAll(a => unreadable.Covers(a.RelPath)
                               || (a.ToPath is not null && unreadable.Covers(a.ToPath)));   // 改名：旧路径与新路径都不许碰未知子树
-        var executed = SyncExecutor.Execute(actions, localRoot, remoteRoot, store, options, baseline.Keys) with
+        var executed = SyncExecutor.Execute(actions, localRoot, remoteRoot, store, options, baselineForDiff.Keys) with
         {
             ScannedEntries = scanned,
             ScanErrors = scanErrors,

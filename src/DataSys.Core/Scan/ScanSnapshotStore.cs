@@ -1,12 +1,16 @@
 using DataSys.Core.Model;
+using DataSys.Core.State;
 
 namespace DataSys.Core.Scan;
 
-/// <summary>一次增量扫描的产出：与全量扫描同构的条目字典 + 本轮实际重扫/目录总数（展示用）。</summary>
+/// <summary>一次增量扫描的产出：与全量扫描同构的条目字典 + 本轮实际重扫/目录总数（展示用）
+/// + 范围信息（重扫目录与其下的全部条目，供增量比对只裁决变动范围，v2.0.0 S3 阶段二）。</summary>
 public sealed record IncrementalScanResult(
     Dictionary<string, FileEntry> Entries,
     int RescannedDirs,
-    int TotalDirs);
+    int TotalDirs,
+    IReadOnlyList<string> ScopeDirs,
+    Dictionary<string, FileEntry> ScopedEntries);
 
 /// <summary>
 /// 增量扫描的每侧快照与脏目录（v2.0.0 S3 阶段一）：通道之间常驻。事件触发的通道只重扫脏目录，
@@ -120,6 +124,8 @@ public sealed class ScanSnapshotStore
         var newEntries = new Dictionary<string, FileEntry>(old, StringComparer.OrdinalIgnoreCase);
         var unreadableNow = new List<string>();   // 本轮读不出来的目录（保持脏 + 上报）
         var rescanned = 0;
+        var scopeDirs = new List<string>();       // 本轮实际重扫的目录（含已消失的）＝比对范围
+        var scopedEntries = new Dictionary<string, FileEntry>(StringComparer.OrdinalIgnoreCase);
 
         // 由浅到深重扫：父子同脏时父目录的重扫已覆盖子目录（新子树整棵纳入），子目录再扫一遍幂等
         foreach (var dir in dirty.OrderBy(d => CountSlashes(d)))
@@ -174,6 +180,7 @@ public sealed class ScanSnapshotStore
             foreach (var kv in subtree)
                 newEntries[kv.Key] = kv.Value;
             rescanned++;
+            scopeDirs.Add(dir);
             unreadableNow.AddRange(sideUnreadable);
         }
 
@@ -185,7 +192,11 @@ public sealed class ScanSnapshotStore
                 side.Dirty.Remove(ok);
             foreach (var u in unreadableNow)
                 side.Dirty.Add(u);   // 读不出来的目录保持脏：下一轮事件通道再试（本轮按未知保护）
-            return new IncrementalScanResult(newEntries, rescanned, totalDirs);
+            // 范围条目：重扫目录之下的全部条目（快照其余部分本轮未变，不参与比对）
+            foreach (var kv in newEntries)
+                if (IStateStore.UnderAnyDir(kv.Key, scopeDirs))
+                    scopedEntries[kv.Key] = kv.Value;
+            return new IncrementalScanResult(newEntries, rescanned, totalDirs, scopeDirs, scopedEntries);
         }
     }
 

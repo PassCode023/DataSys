@@ -13,6 +13,7 @@ public sealed class CachedStateStore : IStateStore, IDisposable
     private readonly IStateStore _inner;
     private readonly object _lock = new();
     private Dictionary<string, FileEntry>? _cache;
+    private Dictionary<string, List<string>>? _byDir;   // 父目录 → 直接子路径（v2.0.0 S3 范围查询用，与 _cache 同帧）
 
     public CachedStateStore(IStateStore inner) => _inner = inner;
 
@@ -34,7 +35,10 @@ public sealed class CachedStateStore : IStateStore, IDisposable
             if (_cache is not null)
             {
                 foreach (var e in entries)
+                {
                     _cache[e.RelPath] = e;   // 字典为 OrdinalIgnoreCase，大小写变体同键覆盖
+                    IndexAdd(e.RelPath);
+                }
             }
         }
     }
@@ -47,9 +51,68 @@ public sealed class CachedStateStore : IStateStore, IDisposable
             if (_cache is not null)
             {
                 foreach (var p in relPaths)
-                    _cache.Remove(p);
+                {
+                    if (_cache.Remove(p))
+                        IndexRemove(p);
+                }
             }
         }
+    }
+
+    /// <summary>范围查询（v2.0.0 S3）：从 scope 目录出发沿目录索引广度优先收集（O(范围内)）。</summary>
+    public IReadOnlyCollection<string> GetBaselinePathsUnder(IReadOnlyCollection<string> dirs)
+    {
+        lock (_lock)
+        {
+            if (_cache is null)
+                return _inner.GetBaselinePathsUnder(dirs);   // 缓存未建：底层库走默认遍历
+            EnsureIndex();
+            var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var queue = new Queue<string>(dirs);
+            while (queue.Count > 0)
+            {
+                var dir = queue.Dequeue();
+                if (!_byDir.TryGetValue(dir, out var children)) continue;
+                foreach (var child in children)
+                {
+                    if (!result.Add(child)) continue;
+                    if (_cache.TryGetValue(child, out var e) && e.IsDir)
+                        queue.Enqueue(child);   // 目录：继续下钻收集嵌套内容
+                }
+            }
+            return result;
+        }
+    }
+
+    private void EnsureIndex()
+    {
+        if (_byDir is not null) return;
+        _byDir = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in _cache!.Keys)
+            IndexAdd(p);
+    }
+
+    private void IndexAdd(string relPath)
+    {
+        if (_byDir is null) return;   // 索引未建：LoadBaseline 后 EnsureIndex 会整体重建
+        var parent = ParentDirOf(relPath);
+        if (!_byDir.TryGetValue(parent, out var list))
+            _byDir[parent] = list = new List<string>();
+        list.Add(relPath);
+    }
+
+    private void IndexRemove(string relPath)
+    {
+        if (_byDir is null) return;
+        var parent = ParentDirOf(relPath);
+        if (_byDir.TryGetValue(parent, out var list))
+            list.Remove(relPath);
+    }
+
+    private static string ParentDirOf(string relPath)
+    {
+        var i = relPath.LastIndexOf('/');
+        return i > 0 ? relPath[..i] : "";
     }
 
     public void Dispose()

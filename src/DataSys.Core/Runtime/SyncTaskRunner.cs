@@ -28,10 +28,16 @@ public sealed class SyncTaskRunner : IDisposable
     /// <summary>监听被证明有效时对账间隔的下限（秒）：事件触达是实时路径，对账只是兜底。</summary>
     internal const int ProvenWatcherPollFloorSec = 300;
 
-    /// <summary>对账间隔：监听已被证明能收到变更（两端收到过事件且未出错重建）时拉长到下限 5 分钟，
-    /// 否则（网盘映射盘收不到通知）保持配置值。</summary>
-    internal static int EffectivePollIntervalSec(bool watchersProvenAlive, int configuredSec)
-        => watchersProvenAlive ? Math.Max(configuredSec, ProvenWatcherPollFloorSec) : configuredSec;
+    /// <summary>增量同步开启且监听有效时的对账下限（秒，v2.0.0 S3）：事件是实时路径，
+    /// 增量让兜底对账的成本只剩整树重扫+全量比对，5 分钟一次仍太频繁。</summary>
+    internal const int IncrementalProvenWatcherPollFloorSec = 900;
+
+    /// <summary>对账间隔：监听已被证明能收到变更（两端收到过事件且未出错重建）时拉长到下限，
+    /// 否则（网盘映射盘收不到通知）保持配置值。增量开启时下限放宽到 15 分钟（v2.0.0 S3）。</summary>
+    internal static int EffectivePollIntervalSec(bool watchersProvenAlive, int configuredSec, bool incrementalSync = false)
+        => watchersProvenAlive
+            ? Math.Max(configuredSec, incrementalSync ? IncrementalProvenWatcherPollFloorSec : ProvenWatcherPollFloorSec)
+            : configuredSec;
 
     private readonly SyncTaskConfig _config;
     private readonly string _localRoot;   // 规范化后的任务根（8.3 短名展开、分隔符统一）：监听/扫描/回声键共用
@@ -657,7 +663,7 @@ public sealed class SyncTaskRunner : IDisposable
     private void ResetPollPhase()
     {
         var interval = TimeSpan.FromSeconds(
-            CurrentPollIntervalSec = EffectivePollIntervalSec(WatchersProvenAlive, Math.Max(1, _config.PollIntervalSec)));
+            CurrentPollIntervalSec = EffectivePollIntervalSec(WatchersProvenAlive, Math.Max(1, _config.PollIntervalSec), _config.IncrementalSync));
         try
         {
             // 同 FinishLive：Stop 超时路径下计时器可能已被 Teardown Dispose（v1.9 硬化）
