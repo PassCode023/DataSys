@@ -45,7 +45,9 @@ public static class TreeScanner
     /// <summary>
     /// 扫描一个子树（v2.0.0 S3 增量重扫用）：absDir 为子树根（完整路径），relPrefix 为它相对任务根的
     /// 相对路径（空串 = 任务根本身，产出的键与全量扫描完全一致）。排除/重解析点/逐目录读错误隔离
-    /// 与 <see cref="Scan"/> 同口径。调用方保证目录存在。
+    /// 与 <see cref="Scan"/> 同口径；子树根自己的目录条目也在产出里（relPrefix 非空时；v2.0.1），
+    /// 并与其他目录条目一起过「空壳目录清理」——子内容全被排除的目录必须同样丢弃。
+    /// 调用方保证目录存在。
     /// </summary>
     public static Dictionary<string, FileEntry> ScanSubtree(string absDir, string relPrefix, ExcludeMatcher filter,
         Action<int>? onScanned = null, CancellationToken cancel = default, Action<string, Exception>? onUnreadable = null)
@@ -62,6 +64,11 @@ public static class TreeScanner
         CancellationToken cancel, Action<string, Exception>? onUnreadable)
     {
         var result = new Dictionary<string, FileEntry>(StringComparer.OrdinalIgnoreCase);
+        // 子树根自己的目录条目（v2.0.1）：全量里它来自父目录的枚举，重扫没有父目录视角——在这里补上，
+        // 让它和其他目录条目一起过末尾的「空壳目录清理」。旧实现在调用方无条件补回：子内容全被排除的
+        // 目录（如只剩 skip*.txt 的文件夹）全量会丢弃，增量却留着——下一轮比对把它当成对端多出来的目录
+        if (start.Rel.Length > 0)
+            result[start.Rel] = new FileEntry(start.Rel, 0, Directory.GetLastWriteTimeUtc(start.Full), IsDir: true);
         var filtered = new List<string>();   // 被排除/跳过的路径，用于判定「空壳目录」
         var state = new ScanState(filter, result, filtered, onScanned, cancel);
         // 待读目录（深度优先）：完整路径用来打开，相对路径用来产出快照键。每个目录独立打开，

@@ -55,7 +55,7 @@ public class MainFormRefreshTests
         LayoutGateTests.StaRun(() =>
         {
             ResetUiState();
-            using var main = new MainForm();
+            using var main = DesignSize.Form(new MainForm());
             var disabled = new SyncTaskConfig("任务B", SyncMode.Bidirectional, @"D:\A", @"E:\B") { Enabled = false };
             main.RefreshRows([Config("任务A"), disabled]);
 
@@ -74,7 +74,7 @@ public class MainFormRefreshTests
         LayoutGateTests.StaRun(() =>
         {
             ResetUiState();
-            using var main = new MainForm();
+            using var main = DesignSize.Form(new MainForm());
             var configs = new List<SyncTaskConfig> { Config("任务A"), Config("任务B") };
 
             main.RefreshRows(configs);
@@ -99,7 +99,7 @@ public class MainFormRefreshTests
         LayoutGateTests.StaRun(() =>
         {
             ResetUiState();
-            using var main = new MainForm();
+            using var main = DesignSize.Form(new MainForm());
             main.RefreshRows([Config("任务A"), Config("任务B")]);
             _ = main.TaskList.Handle;
             main.TaskList.Items[1].Checked = true;
@@ -122,14 +122,14 @@ public class MainFormRefreshTests
             var configs = new List<SyncTaskConfig> { Config("任务A"), Config("任务B") };
             TaskConfigStore.Save(AppPaths.ConfigPath, configs);   // 生产中配置文件总是先在
 
-            using (var first = new MainForm())
+            using (var first = DesignSize.Form(new MainForm()))
             {
                 first.RefreshRows(configs);
                 _ = first.TaskList.Handle;                // 离屏无句柄时 ItemChecked 不触发，须先建句柄（生产窗体恒有）
                 first.TaskList.Items[1].Checked = true;   // ItemChecked → 写 ui-state
             }
 
-            using (var second = new MainForm())   // 模拟重启后的新窗口
+            using (var second = DesignSize.Form(new MainForm()))   // 模拟重启后的新窗口
             {
                 second.RefreshRows(configs);
                 Assert.True(second.TaskList.Items[1].Checked, "重启后勾选应从 ui-state 恢复");
@@ -210,7 +210,7 @@ public class MainFormRefreshTests
         LayoutGateTests.StaRun(() =>
         {
             ResetUiState();
-            using var main = new MainForm();
+            using var main = DesignSize.Form(new MainForm());
             ShowOffscreen(main);
             main.RefreshRows([]);
             main.UpdateDetails();
@@ -248,7 +248,7 @@ public class MainFormRefreshTests
                 orch.StartAll();
                 try
                 {
-                    using var main = new MainForm(orch);
+                    using var main = DesignSize.Form(new MainForm(orch));
                     ShowOffscreen(main);
                     main.RefreshRows(configs);
                     main.TaskList.Items[0].Checked = true;
@@ -386,7 +386,7 @@ public class MainFormRefreshTests
                 var configPath = Path.Combine(stateDir, "tasks.json");
                 TaskConfigStore.Save(configPath, configs);
                 using var orch = new SyncOrchestrator(configPath, Path.Combine(stateDir, "db"));
-                using var main = new MainForm(orch);
+                using var main = DesignSize.Form(new MainForm(orch));
                 ShowOffscreen(main);
                 // 先让远程目录读不出来，再启动任务：首轮通道面对的才是现场场景（目录已经在那儿、读不了）。
                 // 顺序反过来的话，改权限本身会触发一轮正常的文件变动同步，验证不到「首轮扫不到也照常同步」
@@ -464,7 +464,7 @@ public class MainFormRefreshTests
         LayoutGateTests.StaRun(() =>
         {
             ResetUiState();
-            using var main = new MainForm();
+            using var main = DesignSize.Form(new MainForm());
             main.RefreshRows([Config("任务A"), Config("任务B")]);
             var list = main.TaskList;
             _ = list.Handle;
@@ -481,7 +481,7 @@ public class MainFormRefreshTests
         LayoutGateTests.StaRun(() =>
         {
             ResetUiState();
-            using var main = new MainForm();
+            using var main = DesignSize.Form(new MainForm());
             main.RefreshRows([Config("任务A"), Config("任务B")]);
             _ = main.TaskList.Handle;
             main.TaskList.Items[1].Checked = true;   // 只勾选，未点选
@@ -516,7 +516,7 @@ public class MainFormRefreshTests
                 orch.StartAll();
                 try
                 {
-                    using var main = new MainForm(orch);
+                    using var main = DesignSize.Form(new MainForm(orch));
                     main.RefreshRows(configs);
                     _ = main.TaskList.Handle;
                     main.TaskList.Items[0].Checked = true;   // ItemChecked → 详情面板跟随
@@ -559,7 +559,7 @@ public class MainFormRefreshTests
                 orch.StartAll();
                 try
                 {
-                    using var main = new MainForm(orch);
+                    using var main = DesignSize.Form(new MainForm(orch));
                     main.RefreshRows(configs);
                     _ = main.TaskList.Handle;
                     main.TaskList.Items[0].Checked = true;
@@ -602,7 +602,7 @@ public class MainFormRefreshTests
                 orch.StartAll();
                 try
                 {
-                    using var main = new MainForm(orch);
+                    using var main = DesignSize.Form(new MainForm(orch));
                     main.RefreshRows(configs);
                     _ = main.TaskList.Handle;
                     main.TaskList.Items[0].Checked = true;
@@ -629,7 +629,7 @@ public class MainFormRefreshTests
     /// <summary>离屏显示主窗体并放入一行任务，返回各列单元格内的一个点（HitTest 需要已建句柄、已排版的真实列表）。</summary>
     private static (MainForm Main, Point Name, Point Mode, Point Local) ShownMainWithRow(SyncTaskConfig config)
     {
-        var main = new MainForm();
+        var main = DesignSize.Form(new MainForm());
         main.StartPosition = FormStartPosition.Manual;
         main.Location = new Point(-20000, -20000);
         main.Show();                 // 屏幕外
@@ -732,7 +732,7 @@ public class MainFormRefreshTests
                 orch.StartAll();
                 try
                 {
-                    using var main = new MainForm(orch);
+                    using var main = DesignSize.Form(new MainForm(orch));
                     main.StartPosition = FormStartPosition.Manual;
                     main.Location = new Point(-20000, -20000);
                     main.Show();
@@ -781,7 +781,7 @@ public class MainFormRefreshTests
         LayoutGateTests.StaRun(() =>
         {
             ResetUiState();
-            using var main = new MainForm();
+            using var main = DesignSize.Form(new MainForm());
             main.StartPosition = FormStartPosition.Manual;
             main.Location = new Point(-20000, -20000);
             main.Show();
@@ -813,7 +813,7 @@ public class MainFormRefreshTests
         LayoutGateTests.StaRun(() =>
         {
             ResetUiState();
-            using var main = new MainForm();
+            using var main = DesignSize.Form(new MainForm());
             var configs = new List<SyncTaskConfig> { Config("任务A"), Config("任务B") };
             main.RefreshRows(configs);
             _ = main.TaskList.Handle;
@@ -844,7 +844,7 @@ public class MainFormRefreshTests
         LayoutGateTests.StaRun(() =>
         {
             ResetUiState();
-            using var main = new MainForm();
+            using var main = DesignSize.Form(new MainForm());
             main.RefreshRows([Config("任务A"), Config("任务B")]);
             _ = main.TaskList.Handle;
             var itemB = main.TaskList.Items[1];
@@ -864,7 +864,7 @@ public class MainFormRefreshTests
         LayoutGateTests.StaRun(() =>
         {
             ResetUiState();
-            using var main = new MainForm();
+            using var main = DesignSize.Form(new MainForm());
             main.StartPosition = FormStartPosition.Manual;
             main.Location = new Point(-20000, -20000);   // 离屏显示，不打扰桌面
             Assert.False(main.RefreshTimerEnabled, "隐藏时计时器应停止（旧实现托盘状态下仍每秒全量刷新）");
@@ -884,7 +884,7 @@ public class MainFormRefreshTests
         // （实测「等待文件变化（3 项待重试）」需 155px）。列宽按实际渲染宽度度量，不凭估算。
         LayoutGateTests.StaRun(() =>
         {
-            using var main = new MainForm();
+            using var main = DesignSize.Form(new MainForm());
             _ = main.TaskList.Handle;
             var col = main.TaskList.Columns[4];   // 状态列
             foreach (var text in new[] { "等待文件变化（3 项待重试）", "等待文件变化（128 项待重试）" })

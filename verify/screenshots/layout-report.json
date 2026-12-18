@@ -7,6 +7,8 @@
   "SyncResultForm": "OK",
   "HistoryForm": "OK",
   "MainForm(data-min)": "OK",
+  "HistoryForm(restore)": "OK",
+  "screen": "1920x1080",
   "layout_overlap_count": 0,
   "text_truncation_count": 0,
   "size_overflow_count": 0,

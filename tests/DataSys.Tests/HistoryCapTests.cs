@@ -95,7 +95,7 @@ public class HistoryCapTests
         LayoutGateTests.StaRun(() =>
         {
             var cfg = new SyncTaskConfig("丙", SyncMode.Bidirectional, @"D:\a", @"E:\b") { HistoryMaxMB = 9_999_999 };
-            using var dlg = new TaskEditDialog(existing: cfg);
+            using var dlg = DesignSize.Form(new TaskEditDialog(existing: cfg));
             Assert.Equal(1_000_000m, dlg.HistMbBox.Value);   // 手写配置越界 → 夹到界面最大值
         });
     }

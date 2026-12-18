@@ -27,7 +27,7 @@ public class FailureNoticeTests
             Directory.CreateDirectory(AppPaths.LogDir);
             File.WriteAllText(today, "line");
             using var hold = new FileStream(today, FileMode.Open, FileAccess.Read, FileShare.None);   // 独占：读不出来
-            using var form = new LogForm();
+            using var form = DesignSize.Form(new LogForm());
 
             Assert.Equal("读取日志失败：文件正被其他程序占用，暂时无法读写", form.ContentText);
         });

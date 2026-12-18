@@ -482,24 +482,43 @@ public sealed class MainForm : Form
         if (config is null) return;
         var runner = _orchestrator?.Find(name);
         ShowOwned(new HistoryForm(config.Name, Path.Combine(AppPaths.StateDir, "history"), config.LocalPath, config.RemotePath,
-            restoreTrigger: runner is null ? null : (folder, asOf) => runner.TryRestoreHistory(folder, asOf)));   // v2.0.0 S2-c：文件夹时间点还原交通道串行执行
+            restoreTrigger: runner is null ? null : (folder, asOf) => runner.TryRestoreHistory(folder, asOf),   // v2.0.0 S2-c：文件夹时间点还原交通道串行执行
+            restoreVersionTrigger: runner is null ? null : v => runner.TryRestoreVersion(v)));   // v2.0.1：单版本还原同一条路径
     }
 
     /// <summary>全量内容校验（v2.0.0 S4，仅手动触发）：确认代价后交通道执行——把两端元数据一致的
-    /// 文件各读一遍比对内容，发现「大小和修改时间都没变」的偏差并按语义修复。</summary>
+    /// 文件各读一遍比对内容，发现「大小和修改时间都没变」的偏差并按语义修复。
+    /// 校验排队中或执行中时，同一个按钮改为取消（v2.0.1）。</summary>
     private void VerifyContentSelected()
     {
         var runner = SelectedRunner();
         if (runner is null) { Info("请先在列表中点选（或勾选）一个任务，再做内容校验。"); return; }
+        if (runner.IsVerifyPendingOrRunning)
+        {
+            var cancel = MessageBox.Show(this,
+                $"取消任务「{runner.Name}」的内容校验？\n\n" +
+                "校验立即结束，任务本身继续同步；已经发现的偏差本次不修复，下次校验时会重新发现并修复。",
+                "取消内容校验", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (cancel == DialogResult.Yes && !runner.TryCancelVerify())
+                Info("校验已经结束，无需取消。");
+            UpdateVerifyButtonText();
+            return;
+        }
         var confirm = MessageBox.Show(this,
             $"对任务「{runner.Name}」做全量内容校验？\n\n" +
             "把两端元数据一致的每个文件各读一遍并比对内容哈希，能发现并修复「大小和修改时间都没变」的内容偏差。\n" +
-            "耗时与文件总量成正比（网络盘上可能非常久），期间同步照常、可随时停止；确认后开始。",
+            "耗时与文件总量成正比（网络盘上可能非常久）。校验期间同步暂停，可随时点「取消校验」中止；确认后开始。",
             "内容校验确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (confirm != DialogResult.Yes) return;
         if (!runner.TryVerifyContentNow())
             Info("任务已暂停或已停止，请先恢复后再做内容校验。");
+        UpdateVerifyButtonText();
     }
+
+    /// <summary>校验排队中/执行中时同一个按钮变成「取消校验」（v2.0.1：此前没有取消入口——
+    /// 百万文件级的校验以小时计，点错了只能等它跑完）。两个文案等宽，切换不引起工具条重排。</summary>
+    private void UpdateVerifyButtonText()
+        => _btnVerifyContent.Text = SelectedRunner() is { IsVerifyPendingOrRunning: true } ? "取消校验" : "内容校验";
 
     // ---------- 数据 ----------
 
@@ -881,6 +900,7 @@ public sealed class MainForm : Form
                 configs.Count(c => _orchestrator?.Find(c.Name)?.Status.State == SyncTaskState.Error));
             // v1.8.1：文案与动作取同一个任务（SelectedRunner = 点选优先、勾选回退，与 PauseResumeSelected 同源）
             _btnPauseResume.Text = PauseResumeButtonText(SelectedRunner()?.Status.State ?? SyncTaskState.Idle);
+            UpdateVerifyButtonText();
         }
         finally
         {
@@ -920,8 +940,12 @@ public sealed class MainForm : Form
         var live = status.Live ?? LiveProgress.Empty;
 
         // 速度采样（v2.0.0 S5-c）：执行阶段每秒采一个样本；非执行阶段清空——旧样本不再外推
+        // 全量内容校验（带总数）也是「逐个文件推进」的阶段：与执行阶段同样采样，头部才给得出速率和剩余时间
+        var verifying = live.Phase == SyncProgressPhase.Diff && live.PhaseTotal > 0;
         if (live.Phase == SyncProgressPhase.Execute)
             _speed.Sample(live.Done, live.BytesDone, live.BytesUp, live.BytesDown);
+        else if (verifying)
+            _speed.Sample(live.ScannedItems, 0, 0, 0);
         else
             _speed.Reset();
 
@@ -940,7 +964,9 @@ public sealed class MainForm : Form
             var head = live.Phase switch
             {
                 SyncProgressPhase.Scan => $"扫描中：已扫描 {Math.Max(0, live.ScannedItems):N0} 项",
-                SyncProgressPhase.Diff => $"比对校验中：已校验 {Math.Max(0, live.ScannedItems):N0} 个文件",
+                SyncProgressPhase.Diff => verifying
+                    ? VerifyHead(live)   // 全量内容校验：已校验 N/M（v2.0.1：此前只有 N、没有总数和剩余时间）
+                    : $"比对校验中：已校验 {Math.Max(0, live.ScannedItems):N0} 个文件",
                 _ => "执行变更中…",
             };
             if (live.Phase == SyncProgressPhase.Scan)
@@ -1127,6 +1153,33 @@ public sealed class MainForm : Form
         var elapsed = (DateTime.UtcNow - live.PassStartedUtc.Value).TotalSeconds;
         if (elapsed <= 0) return null;
         return elapsed / fraction * (1 - fraction);
+    }
+
+    /// <summary>内容校验头部的速率与剩余时间：优先滑动窗口；窗口内样本不足时退回通道开始的平均值
+    /// （校验排在常规通道之后，这个平均值偏低——宁可把剩余时间说长，不说短）。数据不足时不显示。</summary>
+    private string VerifyHead(LiveProgress live)
+    {
+        double? rate = _speed.Rates()?.FilesPerSec;
+        if (rate is null or <= 0)
+        {
+            rate = null;
+            if (live.PassStartedUtc is { } start)
+            {
+                var seconds = (DateTime.UtcNow - start).TotalSeconds;
+                if (seconds >= 2) rate = live.ScannedItems / seconds;
+            }
+        }
+        double? eta = rate is { } r ? Math.Max(0, live.PhaseTotal - live.ScannedItems) / r : null;
+        return BuildVerifyHead(live.ScannedItems, live.PhaseTotal, rate, eta);
+    }
+
+    /// <summary>内容校验阶段的头部文案（纯函数，测试锁定）：总数、速率、剩余时间都齐全。</summary>
+    public static string BuildVerifyHead(int done, int total, double? filesPerSecond, double? etaSeconds)
+    {
+        var head = $"全量内容校验：已校验 {Math.Max(0, done):N0}/{Math.Max(0, total):N0} 个文件";
+        if (filesPerSecond is { } rate && rate > 0) head += $"（{rate:N0} 个/秒）";
+        if (etaSeconds is { } eta && eta >= 1) head += $"，预计剩余{EtaSecondsToText(eta)}";
+        return head;
     }
 
     /// <summary>执行阶段剩余时间：按文件/秒速度外推（v2.0.0 S5-c：与速度三数字同一滑动窗口口径，

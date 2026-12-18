@@ -203,47 +203,6 @@ public class HistoryTests : IDisposable
         Assert.Equal(2, all[0].Bytes);   // "v2" 字节数
     }
 
-    /// <summary>还原的核心不变量（v1.9 历史版本窗体的引擎一致性）：还原把旧版同时写回两端、
-    /// 时间戳取归档时点——两端内容与修改时间完全一致，下一轮同步必须判定「两端已一致」，
-    /// 不得重传、不得产生冲突副本。</summary>
-    [Fact]
-    public void 还原旧版到两端_下一轮同步判定两端一致_零动作零冲突()
-    {
-        var hist = NewStore();
-        using var store = new SqliteStateStore(_db);
-        var history = NewStore();
-
-        File.WriteAllText(L("doc.txt"), "v1");
-        var pass1 = SyncPass.Run(SyncMode.Bidirectional, _l, _r, store, ExcludeMatcher.None,
-            new SyncPassOptions { History = history });
-        Assert.Equal("v1", File.ReadAllText(R("doc.txt")));   // 初始同步
-
-        File.WriteAllText(L("doc.txt"), "v2-longer-content");
-        SyncPass.Run(SyncMode.Bidirectional, _l, _r, store, ExcludeMatcher.None,
-            new SyncPassOptions { History = history });        // v1 进历史库
-        File.WriteAllText(L("doc.txt"), "v3");
-        SyncPass.Run(SyncMode.Bidirectional, _l, _r, store, ExcludeMatcher.None,
-            new SyncPassOptions { History = history });        // v2 进历史库
-
-        var v1 = Assert.Single(history.ListAll().Where(v => v.Bytes == 2));   // "v1" 两个字节
-        HistoryFormForTests.RestoreToBothSides(v1, _l, _r);
-
-        Assert.Equal("v1", File.ReadAllText(L("doc.txt")));
-        Assert.Equal("v1", File.ReadAllText(R("doc.txt")));
-        Assert.Equal(File.GetLastWriteTimeUtc(L("doc.txt")), File.GetLastWriteTimeUtc(R("doc.txt")));
-
-        var pass = SyncPass.Run(SyncMode.Bidirectional, _l, _r, store, ExcludeMatcher.None,
-            new SyncPassOptions { History = history });
-        Assert.Equal(0, pass.Copied + pass.Deleted + pass.Renamed);
-        Assert.Equal(0, pass.Conflicts);
-        Assert.Empty(Directory.GetFiles(_l, "*.conflict-*", SearchOption.AllDirectories));
-        Assert.Empty(Directory.GetFiles(_r, "*.conflict-*", SearchOption.AllDirectories));
-    }
-
-    /// <summary>测试桥：RestoreToBothSides 是 App 工程的 internal 静态方法（InternalsVisibleTo 可见）。</summary>
-    private static class HistoryFormForTests
-    {
-        public static void RestoreToBothSides(HistoryStore.HistoryVersion v, string l, string r)
-            => DataSys.App.UI.HistoryForm.RestoreToBothSides(v, l, r);
-    }
+    // 「还原旧版到两端 → 下一轮同步零动作零冲突」的核心不变量自 v2.0.1 起由 HistoryRestoreTests 的
+    // runner 级测试覆盖（单版本还原下沉到同步通道内，界面线程直接覆盖两端的静态入口已移除）
 }

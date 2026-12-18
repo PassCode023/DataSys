@@ -96,7 +96,6 @@ public static class SyncPass
         Dictionary<string, FileEntry> local, remote;
         string? scanNote = null;
         IReadOnlyList<string>? incrementalScope = null;
-        Dictionary<string, FileEntry>? incrementalLocalScoped = null, incrementalRemoteScoped = null;
 
         // 增量扫描（v2.0.0 S3 阶段一）：事件触发的通道只重扫脏目录；任一侧回退/失败 → 整轮全量
         //（全量发布快照，两条路径的产出对后续阶段完全同构；读不出来的目录走同一个上报入口）
@@ -122,27 +121,34 @@ public static class SyncPass
                 ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: scanned, Current: currentDir));
                 scanNote = $"增量：重扫 {rl.RescannedDirs + rr.RescannedDirs}/{rl.TotalDirs + rr.TotalDirs} 个目录";
                 // 比对范围（v2.0.0 S3 阶段二）：两侧本轮重扫目录的并集。任一侧出现根目录（""）
-                // 等价于全量，不设范围。范围外的路径两侧快照与上一轮一致，比对/清理都不用碰
+                // 等价于全量，不设范围。范围外的路径两侧快照自上一轮以来未变，比对/清理都不用碰
                 var scope = rl.ScopeDirs.Concat(rr.ScopeDirs)
                     .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
                 if (!scope.Contains("") && scope.Count > 0)
-                {
                     incrementalScope = scope;
-                    incrementalLocalScoped = rl.ScopedEntries;
-                    incrementalRemoteScoped = rr.ScopedEntries;
-                }
                 options.Cancel.ThrowIfCancellationRequested();   // 阶段边界检查点
                 ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff));
                 goto afterScan;
             }
-            // 任一侧回退 → 落到下面的全量扫描（快照随后由全量发布）
+            // 任一侧回退 → 落到下面的全量扫描（快照随后由全量发布）。增量尝试期间上报的「读不了的目录」
+            // 作废：全量会按完整视角重新上报，不清会在这里留下重复条目（清单与待重试计数翻倍）
+            lock (scanErrors) scanErrors.Clear();
         }
 
         // 双端并行扫描：扫描墙钟 ≈ 较慢一端（顺序扫描是 120 万级通道耗时的最大单项）
-        var scanLocal = Task.Run(() => TreeScanner.Scan(localRoot, filter, OnEntry, OnDirectory, options.Cancel,
-            (rel, ex) => ReportUnreadable(isLocal: true, rel, ex)));
-        var scanRemote = Task.Run(() => TreeScanner.Scan(remoteRoot, filter, OnEntry, OnDirectory, options.Cancel,
-            (rel, ex) => ReportUnreadable(isLocal: false, rel, ex)));
+        // v2.0.1：全量扫描开始前清脏标记（BeginFullScan），扫描期间到达的标脏活到发布之后
+        var scanLocal = Task.Run(() =>
+        {
+            options.Incremental?.BeginFullScan(localRoot);
+            return TreeScanner.Scan(localRoot, filter, OnEntry, OnDirectory, options.Cancel,
+                (rel, ex) => ReportUnreadable(isLocal: true, rel, ex));
+        });
+        var scanRemote = Task.Run(() =>
+        {
+            options.Incremental?.BeginFullScan(remoteRoot);
+            return TreeScanner.Scan(remoteRoot, filter, OnEntry, OnDirectory, options.Cancel,
+                (rel, ex) => ReportUnreadable(isLocal: false, rel, ex));
+        });
         try
         {
             Task.WaitAll(scanLocal, scanRemote);
@@ -155,6 +161,12 @@ public static class SyncPass
         remote = scanRemote.Result;
         scanned = local.Count + remote.Count;
         ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Scan, ScannedItems: scanned, Current: currentDir));
+        // 全量扫描里读不出来的目录标脏（v2.0.1）：它们不是经事件变脏的，不标的话之后的增量通道不再回访——
+        // 从「读不了的目录」清单与重试武装里消失，界面显示一切正常，实际要等下一次对账才重新出现。
+        // 标脏后每轮增量都重新试探：仍读不了就继续上报，恢复可读就当轮重扫补齐
+        lock (scanErrors)
+            foreach (var e in scanErrors)
+                options.Incremental?.MarkDirDirty(e.OnLocalSide ? localRoot : remoteRoot, e.RelPath);
         options.Incremental?.PublishFull(localRoot, local);    // v2.0.0 S3：全量完成后发布快照
         options.Incremental?.PublishFull(remoteRoot, remote);
 
@@ -163,7 +175,12 @@ public static class SyncPass
 
         // 增量比对（v2.0.0 S3 阶段二）：三方（本地/远程/基线）只取范围之内的条目参与比对与基线清理——
         // 范围外两侧快照自上一轮以来未变，参与比对的结果必然是「无动作」。改名/删除/新文件的全部
-        // 判定输入都在范围之内（改名事件会同时标脏新旧父目录），语义与全量完全一致
+        // 判定输入都在范围之内（改名事件会同时标脏新旧父目录），语义与全量完全一致。
+        // 范围 = 两侧重扫目录的并集，两侧快照都按它裁剪（v2.0.1 修复）：没重扫的那一侧，范围内目录
+        // 自上一轮以来没有变动（事件、引擎自己的写入都会标脏），快照就是现状。旧实现各侧只取
+        // 「自己重扫过的目录」——只有一侧的子目录变动时，另一侧参与比对的条目为空，被比对器当成
+        // 「整个文件夹被删」：双向模式删掉本侧未变的文件、单向模式整目录重拷。
+        // 目录条目本身也算范围内（「目录本身或其后代」）：子目录被删/被顶替时，对端的目录条目要像全量一样处置。
         Dictionary<string, FileEntry> baselineForDiff, localForDiff, remoteForDiff;
         if (incrementalScope is not null)
         {
@@ -172,8 +189,12 @@ public static class SyncPass
             foreach (var p in store.GetBaselinePathsUnder(scopeSet))
                 if (baseline.TryGetValue(p, out var e))
                     baselineForDiff[p] = e;
-            localForDiff = incrementalLocalScoped!;
-            remoteForDiff = incrementalRemoteScoped!;
+            foreach (var d in incrementalScope)
+                if (baseline.TryGetValue(d, out var dirEntry))
+                    baselineForDiff[d] = dirEntry;
+            // 两侧快照都按同一个范围裁剪，经快照的目录索引取（不遍历整份快照）
+            localForDiff = options.Incremental!.EntriesUnder(localRoot, incrementalScope);
+            remoteForDiff = options.Incremental.EntriesUnder(remoteRoot, incrementalScope);
         }
         else
         {
@@ -186,6 +207,8 @@ public static class SyncPass
         ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff));
 
         // 按需哈希：size 相同而 mtime 变了 → 哈希裁决内容是否真变（大目录下此阶段耗时最长，逐文件上报进度）
+        // 只做比对范围内的条目（v2.0.1）：范围外的条目自上一轮以来没变，当时已裁决过；当时读不了的
+        // 文件所在目录已被标脏（见 MarkPendingDirty），本轮必在范围之内——读不了的文件不会被漏掉
         var hashed = 0;
         void OnHashed(string path)
         {
@@ -194,12 +217,12 @@ public static class SyncPass
             ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff,
                 ScannedItems: hashed, Current: path));
         }
-        var (hashWrites, hashUnreadable) = ResolveHashes(baseline, local, remote, localRoot, remoteRoot, OnHashed, options);
+        var (hashWrites, hashUnreadable) = ResolveHashes(baselineForDiff, localForDiff, remoteForDiff, localRoot, remoteRoot, OnHashed, options);
 
         // 首次同步内容比对（v1.7.6）：两端同尺寸、时间戳超出容差、基线没有哈希的候选文件，
         // 判冲突前先读内容——相同只补记基线（带哈希），不再产生「内容完全相同」的冲突副本。
         // 不是强制全量校验：只读准备判冲突/覆盖的候选，工作量与候选数成正比。
-        var candidateUnreadable = ResolveContentCandidates(baseline, local, remote, localRoot, remoteRoot, OnHashed, options);
+        var candidateUnreadable = ResolveContentCandidates(baselineForDiff, localForDiff, remoteForDiff, localRoot, remoteRoot, OnHashed, options);
 
         // 读不出来的目录（v1.7.5）：其下路径本轮「未知」。快照里缺了一棵子树，比对器会把它当成「这一端已删除」
         // 并向对端传播——单向模式下目标端的文件被源端「删除」带走，双向模式下两端互相删。所以这些路径
@@ -238,7 +261,9 @@ public static class SyncPass
             UnknownFiles = unknownFiles,
             ScanNote = scanNote,
         };
-        return options.VerifyAllContent ? VerifyPhase(normal) : normal;
+        var final = options.VerifyAllContent ? VerifyPhase(normal) : normal;
+        MarkPendingDirty(options.Incremental, localRoot, remoteRoot, final);
+        return final;
 
         // ---------- 全量内容校验（v2.0.0 S4，仅手动触发） ----------
 
@@ -261,12 +286,14 @@ public static class SyncPass
             var unreadable = new List<string>();
             var hashVerified = 0;
             var hashBackfill = new List<FileEntry>();
-            var baselineScoped = baseline;   // 用完整基线（校验本来就要全量读）
 
             foreach (var path in candidates)
             {
                 ct.ThrowIfCancellationRequested();
-                ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff, ScannedItems: ++hashVerified, Current: path));
+                hashVerified++;
+                // 带上总数：界面显示「全量内容校验：已校验 N/M 个文件」并估算剩余时间（v2.0.1）
+                ReportProgress(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Diff,
+                    ScannedItems: hashVerified, Current: path, Total: candidates.Count, Done: hashVerified));
                 var l = local[path];
                 var r = remote[path];
                 var hashL = HashFile(options, Path.Combine(localRoot, path.Replace('/', Path.DirectorySeparatorChar)), ct);
@@ -320,6 +347,9 @@ public static class SyncPass
 
             var note = $"全量内容校验：{candidates.Count} 个候选，修复 {actions.Count(a => a.Kind is ActionKind.CopyToLocal or ActionKind.CopyToRemote)} 个" +
                        (unreadable.Count > 0 ? $"，{unreadable.Count} 个未校验" : "");
+            // 常规通道里「暂时读不了」的文件必须带上（v2.0.1）：旧实现用校验清单覆盖了它——常规通道的
+            // 未知文件从详情清单与待重试计数里消失，退避重试也不再武装，只能等下一次对账
+            var mergedUnknown = normal.UnknownFiles.Concat(unreadable).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             return normal with
             {
                 Copied = normal.Copied + (repaired?.Copied ?? 0),
@@ -333,10 +363,37 @@ public static class SyncPass
                 Actions = [.. normal.Actions ?? [], .. repaired?.Actions ?? []],
                 UpBytes = normal.UpBytes + (repaired?.UpBytes ?? 0),
                 DownBytes = normal.DownBytes + (repaired?.DownBytes ?? 0),
-                UnknownFileCount = unreadable.Count,
-                UnknownFiles = unreadable,
+                UnknownFileCount = mergedUnknown.Count,
+                UnknownFiles = mergedUnknown,
                 ScanNote = note,
             };
+        }
+    }
+
+    /// <summary>按范围裁剪条目：只留「范围目录本身或其后代」的条目（v2.0.1）。一趟遍历、祖先链上逐级查表，
+    /// 开销与条目数 × 路径深度成正比，不随范围目录个数增长。</summary>
+    /// <summary>把「还有未完成工作」的路径所在的目录在两端标脏（v2.0.1）：失败的动作、读不了的文件。
+    /// 与上面「全量扫描时读不出来的目录标脏」合起来是一条不变量：一轮通道结束后，凡是还有未完成工作的
+    /// 目录都是脏的——下一轮增量通道必然回访。否则下一轮无关变动触发的增量通道本轮「零失败」，
+    /// 待重试清单被清空、退避重试解除武装，只能等下一次对账。正因如此，哈希裁决可以只做比对范围内的事。</summary>
+    private static void MarkPendingDirty(ScanSnapshotStore? snapshots, string localRoot, string remoteRoot,
+        Exec.SyncPassResult result)
+    {
+        if (snapshots is null) return;
+        foreach (var f in result.Failures)
+        {
+            MarkPath(f.Action.RelPath);
+            if (f.Action.ToPath is { } to) MarkPath(to);
+        }
+        foreach (var u in result.UnknownFiles)
+            MarkPath(u);
+
+        void MarkPath(string rel)
+        {
+            var cut = rel.LastIndexOf('/');
+            var dir = cut > 0 ? rel[..cut] : "";
+            snapshots.MarkDirDirty(localRoot, dir);
+            snapshots.MarkDirDirty(remoteRoot, dir);
         }
     }
 
@@ -561,8 +618,9 @@ public static class SyncPass
         var cancel = options.Cancel;
         var writebacks = new List<Exec.AffectedWrite>();
         var unreadable = new List<string>();
-        foreach (var (path, entry) in side.ToList())
+        foreach (var path in side.Keys.ToList())   // 只快照键：循环内只改值、不增删键（整表 ToList 每轮多分配一倍）
         {
+            var entry = side[path];
             if (entry.IsDir || entry.Hash is not null)
                 continue;
             if (!baseline.TryGetValue(path, out var b) || b.Hash is null || b.IsDir)
@@ -614,8 +672,9 @@ public static class SyncPass
     {
         var cancel = options.Cancel;
         var unreadable = new List<string>();
-        foreach (var (path, l) in local.ToList())
+        foreach (var path in local.Keys.ToList())   // 只快照键：循环内只改值、不增删键
         {
+            var l = local[path];
             if (l.IsDir || !remote.TryGetValue(path, out var r) || r.IsDir)
                 continue;
             if (l.Size != r.Size)
@@ -690,17 +749,33 @@ internal sealed class UnreadableScope
 {
     private readonly HashSet<string> _dirs = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string>.AlternateLookup<ReadOnlySpan<char>> _lookup;
+    private readonly string[]? _small;   // 目录数很少（事件通道的范围通常只有一到几个）：直比不走祖先哈希
 
     public UnreadableScope(IEnumerable<string> directories)
     {
         foreach (var dir in directories)
             _dirs.Add(dir);
         _lookup = _dirs.GetAlternateLookup<ReadOnlySpan<char>>();
+        _small = _dirs.Count is > 0 and <= 16 ? [.. _dirs] : null;
     }
 
     public bool Covers(string relPath)
     {
         if (_dirs.Count == 0) return false;
+        if (_small is { } small)
+        {
+            // 增量通道每轮要用它裁剪两端整份快照（20 万条目）：逐级祖先哈希一轮几十毫秒，
+            // 直比只做几次向量化前缀比较
+            var k = relPath.AsSpan();
+            foreach (var d in small)
+            {
+                if (d.Length == 0) return true;   // 范围含根目录：全部覆盖
+                if (k.Equals(d, StringComparison.OrdinalIgnoreCase)) return true;
+                if (k.Length > d.Length && k[d.Length] == '/'
+                    && k.StartsWith(d, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
         if (_lookup.Contains(relPath.AsSpan())) return true;
         // 自尾向头取每个祖先前缀：命中任一祖先即在该目录之下（开销只与路径深度有关，与目录个数无关）
         for (var cut = relPath.LastIndexOf('/'); cut > 0; cut = relPath.LastIndexOf('/', cut - 1))

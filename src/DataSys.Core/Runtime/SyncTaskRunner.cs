@@ -137,6 +137,22 @@ public sealed class SyncTaskRunner : IDisposable
     /// <summary>双端监听是否都被真实事件证明可用（未出错重建且收到过事件）。</summary>
     internal bool WatchersProvenAlive => Volatile.Read(ref _localAlive) != 0 && Volatile.Read(ref _remoteAlive) != 0;
 
+    // ---------- 增量同步的测试钩子（生产代码不用） ----------
+
+    /// <summary>测试诊断：一侧当前的脏目录。</summary>
+    internal HashSet<string> DirtyDirsForTest(bool isLocal)
+        => _snapshots.DirtyForTest(isLocal ? _localRoot : _remoteRoot);
+
+    internal bool RootDirtyForTest(bool isLocal)
+        => _snapshots.IsRootDirtyForTest(isLocal ? _localRoot : _remoteRoot);
+
+    internal bool SnapshotPublishedForTest(bool isLocal)
+        => _snapshots.IsPublishedForTest(isLocal ? _localRoot : _remoteRoot);
+
+    /// <summary>测试入口：模拟一侧的监听事件 / 监听出错（私有处理逻辑与生产同一入口）。</summary>
+    internal void RaiseFsEventForTest(bool isLocal, FileSystemEventArgs e) => OnFsEvent(isLocal, e);
+    internal void RaiseWatcherErrorForTest() => OnWatcherError(this, new ErrorEventArgs(new IOException("测试注入的监听中断")));
+
     private SyncTaskStatus _status;
     private LiveProgress _live = LiveProgress.Empty;
     private readonly object _liveGate = new();
@@ -256,8 +272,57 @@ public sealed class SyncTaskRunner : IDisposable
     /// <summary>兼容入口：触发结果不关心时使用（行为同 TryTriggerNow，只是丢弃返回值）。</summary>
     public void TriggerNow() => TryTriggerNow();
 
-    private (string Folder, DateTime AsOf)? _restoreRequest;   // 历史还原请求（_gate 内读写，v2.0.0 S2-c）
+    /// <summary>历史还原请求（_gate 内读写）。Single 非 null = 只还原这一个版本（「还原此版本」入口）；
+    /// 否则按 Folder + AsOf 取「归档时间晚于 AsOf 的最早一份」（「还原文件夹到时间点」入口）。</summary>
+    internal readonly record struct RestoreRequest(string Folder, DateTime AsOf, History.HistoryStore.HistoryVersion? Single);
+
+    private RestoreRequest? _restoreRequest;   // 历史还原请求（_gate 内读写，v2.0.0 S2-c）
     private bool _verifyDue;   // 全量内容校验请求（v2.0.0 S4，仅手动触发）
+    private int _verifyRunning;   // 校验通道执行中（Volatile）
+
+    /// <summary>全量内容校验已排队或正在执行（v2.0.1：界面据此把「内容校验」按钮切换成「取消校验」）。
+    /// 「执行中」以通道确实在进行中为准：状态是在通道收尾时发布的，而执行标志要等通道循环回到外层才清——
+    /// 只看标志的话，收尾之后的一小段时间里状态已是空闲、按钮却还停在「取消校验」。</summary>
+    public bool IsVerifyPendingOrRunning
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _verifyDue
+                       || (Volatile.Read(ref _verifyRunning) != 0 && _status.State == SyncTaskState.Syncing);
+            }
+        }
+    }
+
+    /// <summary>取消排队中或执行中的全量内容校验（v2.0.1：百万文件级的校验以小时计，必须能停）。
+    /// 排队中：直接撤销，不影响正在跑的普通通道；执行中：取消当前通道——与「停止任务」走同一条
+    /// 取消路径（已完成动作的基线已落库、临时文件清理、快照作废），任务本身继续运行。
+    /// 返回是否真的取消了（没有排队/执行中的校验时为 false）。</summary>
+    public bool TryCancelVerify()
+    {
+        bool running;
+        lock (_gate)
+        {
+            var due = _verifyDue;
+            _verifyDue = false;
+            running = Volatile.Read(ref _verifyRunning) != 0;
+            if (!due && !running) return false;
+        }
+        if (running) TryCancelCurrentPass();
+        return true;
+    }
+
+    /// <summary>取消当前正在执行的通道（不停止任务）。没有进行中的通道时返回 false。</summary>
+    public bool TryCancelCurrentPass()
+    {
+        CancellationTokenSource? cts;
+        lock (_gate) cts = _passCts;
+        if (cts is null) return false;
+        try { cts.Cancel(); }
+        catch (ObjectDisposedException) { return false; }
+        return true;
+    }
 
     /// <summary>请求一轮「全量内容校验」（v2.0.0 S4）：先跑一轮全量同步，再对两端元数据一致的
     /// 文件逐个比对内容哈希、按语义修复偏差。把两端全部文件各读一遍，耗时可能很长；可随时取消。
@@ -281,7 +346,23 @@ public sealed class SyncTaskRunner : IDisposable
         lock (_gate)
         {
             if (!_running || _paused) return false;
-            _restoreRequest = (folderRel, asOf);
+            _restoreRequest = new RestoreRequest(folderRel, asOf, null);
+            Pulse();
+            return true;
+        }
+    }
+
+    /// <summary>请求「还原这一个历史版本」（v2.0.1：单版本还原同样下沉到通道循环内串行执行）。
+    /// v1.9 起这个入口一直在界面线程上直接往两端覆盖——不存档、不原子、与同步通道并发，
+    /// 总纲 S2-c 指出的竞态与 2.0 的「每个被改写的文件都先存历史」口径都只修了文件夹还原。
+    /// 暂停/停止状态下拒绝并返回 false。</summary>
+    public bool TryRestoreVersion(History.HistoryStore.HistoryVersion version)
+    {
+        lock (_gate)
+        {
+            if (!_running || _paused) return false;
+            if (!_history.Owns(version.ArchivePath)) return false;   // 只接受本任务历史库里的归档
+            _restoreRequest = new RestoreRequest(version.RelPath, version.ArchivedAt, version);
             Pulse();
             return true;
         }
@@ -323,7 +404,7 @@ public sealed class SyncTaskRunner : IDisposable
             bool eventTriggered;   // 这一轮走增量扫描（纯事件触发且开关开启，v2.0.0 S3）
             bool restore;    // 这一轮走历史还原（v2.0.0 S2-c，还原期间不跑同步）
             bool verify;     // 这一轮走全量内容校验（v2.0.0 S4，手动触发）
-            (string Folder, DateTime AsOf) restoreRequest = default;
+            RestoreRequest restoreRequest = default;
             lock (_gate)
             {
                 while (_running && !_passRequested && !_manualSync && !_pollDue && !_retryDue && !_fullPassDue && _restoreRequest is null && !_verifyDue)
@@ -336,8 +417,10 @@ public sealed class SyncTaskRunner : IDisposable
                 probe = pureRetry && ShouldProbeRetry(_pendingScanDirs.Count, _pendingFailedActions.Count, _retryScanErrorsOnly);
                 targeted = pureRetry && !probe && ShouldRetryTargeted(
                     _pendingFailedActions.Count, HasRenameFailure(_pendingFailedActions), _retryArmedForActions);
-                // 纯事件触发（防抖到点，且不掺手动/轮询/全量补跑）才允许增量扫描；其余触发一律全量（v2.0.0 S3）
-                eventTriggered = _passRequested && !_manualSync && !_pollDue && !_fullPassDue && _config.IncrementalSync;
+                // 纯事件触发（防抖到点，且不掺手动/轮询/全量补跑）且两侧监听都被真实事件证明可用，
+                // 才允许增量扫描；其余触发一律全量（v2.0.0 S3；v2.0.1 补「监听有效」门控）
+                eventTriggered = AllowIncrementalPass(_passRequested, _manualSync, _pollDue, _fullPassDue,
+                    _config.IncrementalSync, WatchersProvenAlive);
                 // 纯还原请求（不与其他触发混合）走历史还原通道；混合时同步先行、还原请求保留到下一拍
                 restore = _restoreRequest is not null && !_passRequested && !_manualSync && !_pollDue && !_retryDue && !_fullPassDue && !_verifyDue;
                 if (restore)
@@ -347,16 +430,59 @@ public sealed class SyncTaskRunner : IDisposable
                 }
                 // 纯校验请求走内容校验通道；混合时先跑普通通道、校验请求保留到下一拍
                 verify = _verifyDue && !_passRequested && !_manualSync && !_pollDue && !_retryDue && !_fullPassDue && _restoreRequest is null;
-                _passRequested = _manualSync = _pollDue = _retryDue = _fullPassDue = _verifyDue = false;
+                _passRequested = _manualSync = _pollDue = _retryDue = _fullPassDue = false;
+                if (verify) _verifyDue = false;   // v2.0.1：只有真的被执行才清——旧实现无条件清零，与其他触发撞拍时用户点的校验被静默丢弃
             }
             if (!run) continue;
-            if (restore) RunRestorePass(restoreRequest.Folder, restoreRequest.AsOf);
-            else if (verify) RunOnePass(allowIncremental: false, verifyContent: true);
+            if (restore) RunRestorePass(restoreRequest);
+            else if (verify)
+            {
+                Volatile.Write(ref _verifyRunning, 1);   // 界面据此把「内容校验」切成「取消校验」
+                try { RunOnePass(allowIncremental: false, verifyContent: true); }
+                finally { Volatile.Write(ref _verifyRunning, 0); }
+            }
             else if (probe) RunProbePass();
             else if (targeted) RunTargetedRetryPass();
             else RunOnePass(allowIncremental: eventTriggered);
         }
     }
+
+    /// <summary>事件通道是否走增量扫描（纯函数，测试锁定）：纯事件触发 + 任务开启增量 + 两侧监听都被真实事件
+    /// 证明可用。监听不可用的那一侧永远等不到标脏，它的快照是过期的——增量通道会拿过期快照比对，
+    /// 所以宁可全量（没有变更通知的网盘：轮询/事件通道都是全量，与 2.0 之前行为一致）。</summary>
+    internal static bool AllowIncrementalPass(bool passRequested, bool manualSync, bool pollDue, bool fullPassDue,
+        bool incrementalSync, bool watchersProvenAlive)
+        => passRequested && !manualSync && !pollDue && !fullPassDue && incrementalSync && watchersProvenAlive;
+
+    /// <summary>监听事件的标脏规则（v2.0.1 抽成静态：生产与测试同一入口）。条目变动 → 父目录；
+    /// 改名 → 新父目录 + 旧父目录（跨目录移动/文件夹改名时，旧子树的条目靠旧父目录的重扫移出、
+    /// 新子树靠新父目录的重扫纳入；只标新父目录时旧目录的快照一直是旧的，改名被拆成「复制 + 延迟删除」）。</summary>
+    internal static void MarkEventDirty(Scan.ScanSnapshotStore snapshots, string localRoot, string remoteRoot,
+        bool isLocal, string fullPath, string? oldFullPath = null)
+    {
+        var root = isLocal ? localRoot : remoteRoot;
+        snapshots.MarkDirtyByFullPath(root, fullPath);
+        if (!string.IsNullOrEmpty(oldFullPath))
+            snapshots.MarkDirtyByFullPath(root, oldFullPath.Replace('/', Path.DirectorySeparatorChar));
+    }
+
+    /// <summary>通道收尾：引擎自己写过的路径（复制落位/改名/删除/建目录/时间戳写回）把父目录标脏。
+    /// 不依赖这些写入的监听事件——事件异步到达，下一轮通道若先开始，对端目录的快照就是旧的
+    /// （旧快照 + 并集范围 = 把「刚同步过去的文件」当成对端已删除）。</summary>
+    internal static void MarkWrittenDirty(Scan.ScanSnapshotStore snapshots, string localRoot, string remoteRoot,
+        IReadOnlyList<Exec.AffectedWrite>? writes)
+    {
+        if (writes is null) return;
+        foreach (var w in writes)
+        {
+            var p = w.Path.Replace('/', Path.DirectorySeparatorChar);
+            if (UnderRoot(p, localRoot)) snapshots.MarkDirtyByFullPath(localRoot, p);
+            else if (UnderRoot(p, remoteRoot)) snapshots.MarkDirtyByFullPath(remoteRoot, p);
+        }
+    }
+
+    private static bool UnderRoot(string fullPath, string root)
+        => fullPath.Length > root.Length && fullPath.StartsWith(root, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>增量复查的准入条件（纯函数，测试锁定）：这一轮重试只为「读不出来的目录」而武装，
     /// 且上一轮没有失败动作——有失败动作时定点重试/全量优先；根目录不可达等通道级错误武装的重试
@@ -388,6 +514,7 @@ public sealed class SyncTaskRunner : IDisposable
             _live = _live with
             {
                 Phase = Exec.SyncProgressPhase.Scan,
+                PhaseTotal = 0,   // 上一轮若是内容校验，候选总数不得带进新一轮
                 Failures = [],
                 ScanErrors = [],
                 UnknownFiles = [],
@@ -515,12 +642,13 @@ public sealed class SyncTaskRunner : IDisposable
     }
 
     /// <summary>
-    /// 历史还原通道（v2.0.0 S2-c）：把 folderRel（空串=整个任务）还原到 asOf 时刻，通道循环内串行执行。
-    /// 每个文件：先把两端当前内容存档（还原本身可撤销）→ 临时文件+改名写回两端、时间戳取归档时刻
-    /// （两端完全一致，下一轮同步按「两端已一致」只补基线，不会重传/产生冲突副本）→ 基线按写入结果更新
+    /// 历史还原通道（v2.0.0 S2-c）：在通道循环内串行执行（还原期间不跑同步通道）。两种入口：
+    /// 文件夹 → 时间点（取「归档时间晚于 AsOf 的最早一份」）或单个指定版本（v2.0.1）。
+    /// 每个文件：先把要还原的内容取到临时文件 → 把两端当前内容存档（还原本身可撤销）→ 改名落位、
+    /// 时间戳取归档时刻（两端完全一致，下一轮同步按「两端已一致」只补基线）→ 基线按写入结果更新
     /// → 写入路径登记进回声清单。存档失败按 S2-a 阻断该文件的还原（旧版绝不无声丢失）。
     /// </summary>
-    private void RunRestorePass(string folderRel, DateTime asOf)
+    private void RunRestorePass(RestoreRequest request)
     {
         lock (_liveGate)
         {
@@ -550,7 +678,7 @@ public sealed class SyncTaskRunner : IDisposable
         }
         try
         {
-            result = RestoreAsOf(folderRel, asOf, cts.Token);
+            result = RestoreVersions(request, cts.Token);
             var summary = SyncPassSummary.From(DateTime.UtcNow, result);
             _log.Info($"任务 {_config.Name}：历史还原完成——{result.ScanNote}");
             CompletePass(SyncTaskState.Idle, summary, result);
@@ -577,39 +705,60 @@ public sealed class SyncTaskRunner : IDisposable
         ResetPollPhase();
     }
 
-    private SyncPassResult RestoreAsOf(string folderRel, DateTime asOf, CancellationToken ct)
+    private SyncPassResult RestoreVersions(RestoreRequest request, CancellationToken ct)
     {
-        var versions = _history.VersionsAsOf(folderRel, asOf);
+        var versions = request.Single is { } one
+            ? new List<History.HistoryStore.HistoryVersion> { one }
+            : [.. _history.VersionsAsOf(request.Folder, request.AsOf)];
+        var scope = request.Single is { } s
+            ? $"单个版本 {s.RelPath}"
+            : $"{(request.Folder.Length == 0 ? "整个任务" : request.Folder)} → {request.AsOf:yyyy-MM-dd HH:mm:ss}";
         var log = new List<string>();
         var affected = new List<Exec.AffectedWrite>();
         var failures = new List<Exec.FailedAction>();
         var records = new List<Exec.SyncActionRecord>();
         var restored = 0;
-        log.Add($"历史还原开始：{(folderRel.Length == 0 ? "整个任务" : folderRel)} → {asOf:yyyy-MM-dd HH:mm:ss}，{versions.Count} 个文件有待还原");
+        log.Add($"历史还原开始：{scope}，{versions.Count} 个文件有待还原");
         foreach (var v in versions)
         {
             ct.ThrowIfCancellationRequested();
-            var mtimeUtc = File.GetLastWriteTimeUtc(v.ArchivePath);
-            var bytes = new FileInfo(v.ArchivePath).Length;
             try
             {
-                foreach (var sideRoot in new[] { _localRoot, _remoteRoot })
+                // 归档文件可能已被清理（枚举与执行之间）：读不到按该文件失败处理，不拖垮整次还原
+                var mtimeUtc = File.GetLastWriteTimeUtc(v.ArchivePath);
+                var bytes = new FileInfo(v.ArchivePath).Length;
+                var sides = new[] { _localRoot, _remoteRoot };
+                var targets = sides.Select(sideRoot => RestoreFullPath(sideRoot, v.RelPath)).ToArray();
+                var tmps = targets.Select(t => t + ".datasync-tmp").ToArray();
+                try
                 {
-                    var target = RestoreFullPath(sideRoot, v.RelPath);
-                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                    if (File.Exists(target))
+                    // 两端都先把要还原的内容取到临时文件，再去动历史库：下面的存档会触发份数清理，
+                    // 这个文件的版本已满时被淘汰的正是「晚于时间点的最早一份」——也就是手里这一份。
+                    // 必须两端都取完再存档：否则本地一侧的清理会删掉远程一侧还要读的那一份
+                    for (var i = 0; i < targets.Length; i++)
                     {
-                        // 先存档当前内容：还原本身可撤销（S2-a 同口径——存档失败即阻断）
-                        var archive = _history.Archive(sideRoot, v.RelPath);
-                        if (!archive.Ok)
-                            throw new IOException($"历史存档失败，为保护当前版本未还原：{archive.Error}");
+                        Directory.CreateDirectory(Path.GetDirectoryName(targets[i])!);
+                        File.Copy(v.ArchivePath, tmps[i], overwrite: true);
                     }
-                    var tmp = target + ".datasync-tmp";
-                    File.Copy(v.ArchivePath, tmp, overwrite: true);
-                    if (File.Exists(target)) MakeRestoreTargetWritable(target);
-                    File.Move(tmp, target, overwrite: true);
-                    File.SetLastWriteTimeUtc(target, mtimeUtc);
-                    affected.Add(Exec.AffectedWrite.Written(target, bytes, mtimeUtc));
+                    for (var i = 0; i < targets.Length; i++)
+                    {
+                        if (File.Exists(targets[i]))
+                        {
+                            // 存档当前内容：还原本身可撤销（S2-a 同口径——存档失败即阻断）
+                            var archive = _history.Archive(sides[i], v.RelPath);
+                            if (!archive.Ok)
+                                throw new IOException($"历史存档失败，为保护当前版本未还原：{archive.Error}");
+                        }
+                        if (File.Exists(targets[i])) MakeRestoreTargetWritable(targets[i]);
+                        File.Move(tmps[i], targets[i], overwrite: true);
+                        File.SetLastWriteTimeUtc(targets[i], mtimeUtc);
+                        affected.Add(Exec.AffectedWrite.Written(targets[i], bytes, mtimeUtc));
+                    }
+                }
+                finally
+                {
+                    foreach (var tmp in tmps)
+                        TryDeleteFile(tmp);   // 失败不留半截（同步目录里不落临时文件）
                 }
                 _store.Upsert([new FileEntry(v.RelPath, bytes, mtimeUtc, IsDir: false)]);
                 records.Add(new Exec.SyncActionRecord(DateTime.UtcNow, "还原", "两端", v.RelPath, bytes, true,
@@ -630,8 +779,22 @@ public sealed class SyncTaskRunner : IDisposable
         {
             ConflictDetails = [],
             Actions = records,
-            ScanNote = $"历史还原：{restored} 个文件 → {asOf:yyyy-MM-dd HH:mm:ss}",
+            ScanNote = request.Single is null
+                ? $"历史还原：{restored} 个文件 → {request.AsOf:yyyy-MM-dd HH:mm:ss}"
+                : $"历史还原：{restored} 个文件（{request.Single.ArchivedAt:yyyy-MM-dd HH:mm:ss} 的版本）",
         };
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch
+        {
+            // 清不掉的临时文件按同步排除规则（*.datasync-tmp）不会被同步，留给下一次清理
+        }
     }
 
     /// <summary>还原落位路径（与引擎 FullPath 同口径：相对路径统一 '/'，落盘展开分隔符）。</summary>
@@ -919,9 +1082,15 @@ public sealed class SyncTaskRunner : IDisposable
         //    会把「用户删了刚同步的文件」判成真实改动，不在这里补）。
         if (e.ChangeType == WatcherChangeTypes.Changed && !File.Exists(path))
             return;
-        // 增量扫描标脏（v2.0.0 S3）：任何非忽略事件把条目父目录标脏（回声事件也标——引擎写入的
-        // 目录随后由受影响清单标脏，重复标脏只是多扫一个目录，换来「绝不漏」的保守口径）
-        _snapshots.MarkDirtyByFullPath(isLocal ? _localRoot : _remoteRoot, path);
+        // 增量扫描标脏（v2.0.0 S3；v2.0.1 收敛成静态规则 MarkEventDirty）：任何非忽略事件把条目父目录
+        // 标脏，改名事件连旧父目录一起。回声事件也标——引擎写入的目录收尾时还会按受影响清单再标一次
+        // （不依赖事件的到达时序），重复标脏只是多扫一个目录，换来「绝不漏」的保守口径。
+        // 增量关闭的任务不标：快照不参与任何通道，标脏只会在内存里无限累积
+        if (_config.IncrementalSync)
+        {
+            MarkEventDirty(_snapshots, _localRoot, _remoteRoot, isLocal, path,
+                e is RenamedEventArgs renamed ? renamed.OldFullPath : null);
+        }
         if (IsEcho(path)) return;   // 上一轮自己写入的路径：忽略回声
         if (_inPass)
         {
@@ -1026,10 +1195,12 @@ public sealed class SyncTaskRunner : IDisposable
                 if (e.Phase != Exec.SyncProgressPhase.Execute)
                 {
                     // 扫描/比对阶段：保留上一轮动作计数与日志，只更新阶段与已扫描条目数
+                    // （PhaseTotal：全量内容校验带上候选总数，界面显示「已校验 N/M」）
                     owner._live = owner._live with
                     {
                         Phase = e.Phase,
                         ScannedItems = e.ScannedItems >= 0 ? e.ScannedItems : owner._live.ScannedItems,
+                        PhaseTotal = e.Total,
                         CurrentItem = null,
                     };
                     return;
@@ -1133,6 +1304,10 @@ public sealed class SyncTaskRunner : IDisposable
     /// 保留上一轮的回声索引，其登记的监听事件照旧按旧索引裁决。</summary>
     private void FinishLive(SyncPassResult result, bool publishEcho = true)
     {
+        // 引擎写入过的目录先标脏（在任何收尾动作之前）：下一轮增量必须重扫它们，
+        // 不能等这些写入的监听事件——事件晚于下一轮通道到达时，对端目录的快照就是旧的
+        if (_config.IncrementalSync)
+            MarkWrittenDirty(_snapshots, _localRoot, _remoteRoot, result.AffectedFiles);
         if (publishEcho)
         {
             var echo = EchoIndex.From(result.AffectedFiles ?? []);

@@ -68,12 +68,12 @@ public class LayoutGateTests
     [Fact]
     public void 交付窗体全部通过重叠门禁() => StaRun(() =>
     {
-        using var main = new MainForm();
-        using var edit = new TaskEditDialog();
-        using var log = new LogForm();
-        using var pick = new FolderPickDialog();
+        using var main = DesignSize.Form(new MainForm());
+        using var edit = DesignSize.Form(new TaskEditDialog());
+        using var log = DesignSize.Form(new LogForm());
+        using var pick = DesignSize.Form(new FolderPickDialog());
         using var year = new YearRangeDialog();
-        using var result = new SyncResultForm();
+        using var result = DesignSize.Form(new SyncResultForm());
 
         Assert.Equal(0, LayoutOverlapScanner.CountOverlaps(main));
         Assert.Equal(0, LayoutOverlapScanner.CountOverlaps(edit));
@@ -151,13 +151,13 @@ public class LayoutGateTests
     {
         StaRun(() =>
         {
-            using var main = ScaleBy150(new MainForm());
-            using var edit = ScaleBy150(new TaskEditDialog());
-            using var log = ScaleBy150(new LogForm());
-            using var pick = ScaleBy150(new FolderPickDialog());
-            using var year = ScaleBy150(new YearRangeDialog());
-            using var result = ScaleBy150(new SyncResultForm());
-            using var history = ScaleBy150(new HistoryForm());   // v1.9 新增窗体，纳入同一口径
+            using var main = ScaleBy150(DesignSize.Form(new MainForm()));
+            using var edit = ScaleBy150(DesignSize.Form(new TaskEditDialog()));
+            using var log = ScaleBy150(DesignSize.Form(new LogForm()));
+            using var pick = ScaleBy150(DesignSize.Form(new FolderPickDialog()));
+            using var year = ScaleBy150(DesignSize.Form(new YearRangeDialog()));
+            using var result = ScaleBy150(DesignSize.Form(new SyncResultForm()));
+            using var history = ScaleBy150(DesignSize.Form(new HistoryForm()));   // v1.9 新增窗体，纳入同一口径
 
             foreach (Form f in new Form[] { main, edit, log, pick, year, result, history })
             {
@@ -179,7 +179,7 @@ public class LayoutGateTests
     {
         StaRun(() =>
         {
-            using var main = ScaleBy150(new MainForm());
+            using var main = ScaleBy150(DesignSize.Form(new MainForm()));
             var list = main.TaskList;
             var needed = TextRenderer.MeasureText("等待文件变化（3 项待重试）", list.Font,
                 new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
@@ -251,12 +251,12 @@ public class LayoutGateTests
     [Fact]
     public void 交付窗体全部通过截断门禁() => StaRun(() =>
     {
-        using var main = new MainForm();
-        using var edit = new TaskEditDialog();
-        using var log = new LogForm();
-        using var pick = new FolderPickDialog();
+        using var main = DesignSize.Form(new MainForm());
+        using var edit = DesignSize.Form(new TaskEditDialog());
+        using var log = DesignSize.Form(new LogForm());
+        using var pick = DesignSize.Form(new FolderPickDialog());
         using var year = new YearRangeDialog();
-        using var result = new SyncResultForm();
+        using var result = DesignSize.Form(new SyncResultForm());
 
         Assert.Empty(LayoutOverlapScanner.ScanTruncations(main));
         Assert.Empty(LayoutOverlapScanner.ScanTruncations(edit));

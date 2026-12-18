@@ -64,7 +64,7 @@ public class SyncResultFormTests : IDisposable
 
                 using var owner = new Form { StartPosition = FormStartPosition.Manual, Location = new Point(-20000, -20000) };
                 owner.Show();
-                using var form = new SyncResultForm(orchestrator);
+                using var form = DesignSize.Form(new SyncResultForm(orchestrator));
                 form.Show(owner);
 
                 Assert.True(WaitUntil(() => form.FailGrid.Rows.Count >= 1, "失败明细应出现被占用文件"));
@@ -139,7 +139,7 @@ public class SyncResultFormTests : IDisposable
 
             using var owner = new Form { StartPosition = FormStartPosition.Manual, Location = new Point(-20000, -20000) };
             owner.Show();
-            using var form = new SyncResultForm(orchestrator);
+            using var form = DesignSize.Form(new SyncResultForm(orchestrator));
             form.Show(owner);
 
             Assert.True(WaitUntil(() => form.FailGrid.Rows.Count >= 1, "失败明细应出现读不出来的目录"));
@@ -188,7 +188,7 @@ public class SyncResultFormTests : IDisposable
             using var orchestrator = new SyncOrchestrator(AppPaths.ConfigPath, _stateDir);
             orchestrator.StartAll();
 
-            using var main = new MainForm(orchestrator);
+            using var main = DesignSize.Form(new MainForm(orchestrator));
             main.StartPosition = FormStartPosition.Manual;
             main.Location = new Point(-20000, -20000);
             main.Show();   // 离屏显示一帧：布局/绘制/勾选恢复全部生效
@@ -221,7 +221,7 @@ public class SyncResultFormTests : IDisposable
     {
         LayoutGateTests.StaRun(() =>
         {
-            using var form = new SyncResultForm();
+            using var form = DesignSize.Form(new SyncResultForm());
             form.StartPosition = FormStartPosition.Manual;
             form.Location = new Point(-20000, -20000);   // 离屏显示，不打扰桌面
             Assert.False(form.RefreshTimerEnabled, "隐藏时计时器应停止（旧实现关到后台仍每秒重绑三张网格）");

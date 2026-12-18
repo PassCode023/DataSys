@@ -5,8 +5,9 @@ namespace DataSys.App.UI;
 
 /// <summary>
 /// 历史版本窗体（v1.9）：浏览某任务历史库里的全部旧版（镜像相对路径分组、时间倒序），
-/// 支持还原与打开所在文件夹。还原把选定版本同时写回本地与远程两端、时间戳取归档时刻——
-/// 两端内容与修改时间一致，下一轮同步判定「两端已一致」，不会被当成变更重传或产生冲突副本。
+/// 支持还原、另存为与打开所在文件夹。还原（单个版本 / 文件夹到时间点）都交给同步通道串行执行：
+/// 当前内容先存档、把选定版本同时写回本地与远程两端、时间戳取归档时刻——两端内容与修改时间一致，
+/// 下一轮同步判定「两端已一致」，不会被当成变更重传或产生冲突副本。
 /// </summary>
 public sealed class HistoryForm : Form
 {
@@ -27,7 +28,7 @@ public sealed class HistoryForm : Form
     private readonly Button _btnRestore = new() { Text = "还原此版本", AutoSize = true, Enabled = false };
     private readonly Button _btnSaveAs = new() { Text = "另存为…", AutoSize = true, Enabled = false };
     private readonly Button _btnClose = new() { Text = "关闭", AutoSize = true };
-    private readonly TextBox _folderBox = new() { Width = 220 };
+    private readonly TextBox _folderBox = new() { Width = 190 };
     private readonly DateTimePicker _asOfPicker = new()
     {
         Format = DateTimePickerFormat.Custom,
@@ -35,10 +36,16 @@ public sealed class HistoryForm : Form
         ShowUpDown = true,
         Width = 170,
     };
-    private readonly Button _btnRestoreFolder = new() { Text = "还原此文件夹到该时间点…", AutoSize = true };
+    // 宽度经过实测（96 DPI，Microsoft YaHei UI 9pt）：标签 150 + 输入框 190 + 时间标签 66 + 时间选择器 170 +
+    // 按钮 111，连同边距一行右缘到 730px，默认窗宽下可用 750px（余量 20px，由测试锁定）；
+    // 最小窗宽下（可用 674px）按钮换到第二行。输入框取 220 时一行 760px——默认宽度下也会换行
+    private readonly Button _btnRestoreFolder = new() { Text = "还原到该时间点…", AutoSize = true };
     private readonly string _localRoot;
     private readonly string _remoteRoot;
+    /// <summary>「文件夹还原到时间点」的触发入口（v2.0.0 S2-c）；null = 无入口（门禁空窗），还原条整行隐藏。</summary>
     private readonly Func<string, DateTime, bool>? _restoreTrigger;
+    /// <summary>「还原此版本」的触发入口（v2.0.1：下沉到同步通道串行执行）；null = 无入口，按钮禁用。</summary>
+    private readonly Func<HistoryVersion, bool>? _restoreVersionTrigger;
     private HistoryStore _store = null!;
 
     private List<HistoryVersion> _all = [];
@@ -55,7 +62,7 @@ public sealed class HistoryForm : Form
         RefreshVersions();
     }
 
-    /// <summary>测试访问：「还原此版本」按钮的可用状态（未选中版本时必须禁用）。</summary>
+    /// <summary>测试访问：「还原此版本」按钮的可用状态（未选中版本、或没有触发入口时必须禁用）。</summary>
     internal bool CanRestoreSelected => _btnRestore.Enabled;
 
     /// <summary>测试访问：「另存为…」按钮的可用状态（v2.0.0 S2-d，未选中版本时必须禁用）。</summary>
@@ -76,11 +83,13 @@ public sealed class HistoryForm : Form
     }
 
     public HistoryForm(string taskName, string historyRoot, string localRoot, string remoteRoot,
-        Func<string, DateTime, bool>? restoreTrigger = null)
+        Func<string, DateTime, bool>? restoreTrigger = null,
+        Func<HistoryVersion, bool>? restoreVersionTrigger = null)
     {
         _localRoot = localRoot;
         _remoteRoot = remoteRoot;
         _restoreTrigger = restoreTrigger;
+        _restoreVersionTrigger = restoreVersionTrigger;
 
         Text = string.IsNullOrEmpty(taskName) ? "历史版本" : $"历史版本：{taskName}";
         FormBorderStyle = FormBorderStyle.Sizable;
@@ -243,7 +252,7 @@ public sealed class HistoryForm : Form
         var hasVersion = _versions.SelectedItems.Count > 0;
         _btnOpen.Enabled = hasVersion;
         _btnSaveAs.Enabled = hasVersion;
-        _btnRestore.Enabled = hasVersion && !string.IsNullOrEmpty(_localRoot) && !string.IsNullOrEmpty(_remoteRoot);
+        _btnRestore.Enabled = hasVersion && _restoreVersionTrigger is not null;
     }
 
     private HistoryVersion? SelectedVersion => _versions.SelectedItems.Count > 0 ? _versions.SelectedItems[0].Tag as HistoryVersion : null;
@@ -262,8 +271,8 @@ public sealed class HistoryForm : Form
         }
     }
 
-    /// <summary>把选中的归档复制到用户指定的位置（v2.0.0 S2-d）：不动同步目录——
-    /// 存到同步目录内会被当成新文件同步到另一端，提示语说明这一点。</summary>
+    /// <summary>把选中的归档复制到用户指定的位置（v2.0.0 S2-d）：默认不动同步目录——
+    /// 存到同步目录内的文件会被同步到另一端，落盘前先确认（v2.0.1：此前这句话只在代码注释里）。</summary>
     private void SaveSelectedAs()
     {
         if (SelectedVersion is not { } v) return;
@@ -274,10 +283,17 @@ public sealed class HistoryForm : Form
             Filter = "所有文件 (*.*)|*.*",
         };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        var insideRoot = SyncRootContaining(dialog.FileName);
+        if (insideRoot is not null
+            && MessageBox.Show(this,
+                $"保存位置在同步目录内：\n{insideRoot}\n\n这个文件会被同步到另一端。仍要保存到这里？",
+                "保存到同步目录", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+            return;
         try
         {
             File.Copy(v.ArchivePath, dialog.FileName, overwrite: true);
-            MessageBox.Show(this, $"已另存「{v.RelPath}」（{v.ArchivedAt:yyyy-MM-dd HH:mm:ss} 的版本）到：\n{dialog.FileName}",
+            MessageBox.Show(this, $"已另存「{v.RelPath}」（{v.ArchivedAt:yyyy-MM-dd HH:mm:ss} 的版本）到：\n{dialog.FileName}"
+                                 + (insideRoot is null ? "" : "\n\n该文件在同步目录内，会被同步到另一端。"),
                 "另存完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (Exception ex)
@@ -287,41 +303,42 @@ public sealed class HistoryForm : Form
         }
     }
 
+    /// <summary>还原选中的单个版本：与文件夹还原同一条路径——交通道循环串行执行（v2.0.1）。
+    /// v1.9 起这个入口是在界面线程上直接往两端覆盖的：不存档、非原子（先写一端再写另一端）、
+    /// 与同步通道并发（还原到一半的文件会被下一轮同步当成新变更传回去）。</summary>
     private void RestoreSelected()
     {
-        if (SelectedVersion is not { } v)
+        if (SelectedVersion is not { } v || _restoreVersionTrigger is not { } trigger)
             return;
         var confirm = MessageBox.Show(this,
             $"把「{v.RelPath}」还原为 {v.ArchivedAt:yyyy-MM-dd HH:mm:ss} 的版本？\n" +
-            "该版本会同时写回本地与远程两端，两端恢复一致；当前内容将被覆盖。",
+            "该版本会同时写回本地与远程两端，两端恢复一致。\n" +
+            "当前内容会先存进历史版本（可撤销）。",
             "还原确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (confirm != DialogResult.Yes)
             return;
-        try
+        if (!trigger(v))
         {
-            RestoreToBothSides(v, _localRoot, _remoteRoot);
-            MessageBox.Show(this, $"已还原「{v.RelPath}」（{v.ArchivedAt:yyyy-MM-dd HH:mm:ss} 的版本），两端已一致。",
-                "还原完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, "任务未在运行（已暂停或已停止），请先恢复任务再还原。",
+                "无法还原", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
         }
-        catch (Exception ex)
-        {
-            MessageBox.Show(this, FailureText.Notice("还原失败，文件未被改动", ex), "错误",
-                MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
+        MessageBox.Show(this, "还原已开始（期间同步暂停）。完成后详情面板与日志会显示还原结果。",
+            "还原进行中", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
-    /// <summary>把一个历史版本写回两端（v1.9）：内容与修改时间都取归档时点——两端完全一致，
-    /// 下一轮同步按「两端已一致」只补记基线，不会重传或产生冲突副本。</summary>
-    internal static void RestoreToBothSides(HistoryVersion version, string localRoot, string remoteRoot)
+    /// <summary>路径是否落在某一端同步目录内（S2-d 提示用）：返回命中的那一端根目录，都不在返回 null。
+    /// 只认「根目录及其子路径」——前缀相同的兄弟目录（D:\数据 与 D:\数据2）不算。</summary>
+    internal string? SyncRootContaining(string path)
     {
-        var mtimeUtc = File.GetLastWriteTimeUtc(version.ArchivePath);
-        foreach (var root in new[] { localRoot, remoteRoot })
+        var full = Path.GetFullPath(path);
+        foreach (var root in new[] { _localRoot, _remoteRoot })
         {
-            var target = Path.Combine(root, version.RelPath.Replace('/', Path.DirectorySeparatorChar));
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            File.Copy(version.ArchivePath, target, overwrite: true);
-            File.SetLastWriteTimeUtc(target, mtimeUtc);
+            if (string.IsNullOrEmpty(root)) continue;
+            var baseDir = Path.GetFullPath(root).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+            if (full.StartsWith(baseDir, StringComparison.OrdinalIgnoreCase)) return root;
         }
+        return null;
     }
 
     private static string FormatBytes(long bytes)

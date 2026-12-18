@@ -24,8 +24,11 @@ public sealed class HistoryStore
     private readonly TimeSpan _retention;
     private readonly long _maxTotalBytes;   // 0 = 不限（v2.0.0 S2-b）
     private readonly ISyncLogger _log;
+    private readonly object _gate = new();   // v2.0.1：存档/清理/记账串行化——小文件并行复制（并发 4）会并发调用 Archive，
+                                             // 不加锁时 _usageBytes 的加减会丢更新（总量上限悄悄失效）、两路清理会各删一遍
     private long _usageBytes;
     private bool _usageLoaded;
+    private bool _capWarned;   // 总量超限且无可清理版本：只告警一次（回到上限内之后重新允许告警）
 
     public HistoryStore(string root, string taskName, int maxVersions = 10,
         TimeSpan? retention = null, long maxTotalBytes = 0, ISyncLogger? logger = null)
@@ -52,39 +55,81 @@ public sealed class HistoryStore
     /// </summary>
     public ArchiveOutcome Archive(string sideRoot, string relPath, DateTime? stampOverride = null)
     {
+        lock (_gate)
+        {
+            try
+            {
+                EnsureUsageLoaded();   // 先装载存量口径（目录此刻还不含新文件），之后只增量记账
+                var src = Path.Combine(sideRoot, relPath.Replace('/', Path.DirectorySeparatorChar));
+                if (!File.Exists(src))
+                {
+                    // File.Exists 把「读不到属性」也报成 false（与 SyncPass.StatPath 同一个坑）：那种文件
+                    // 不能当成「没有要保护的旧版」放行删除——读不了现状就按失败阻断，稍后重试
+                    var stat = StatSource(src);
+                    if (stat is not null)
+                        return ArchiveOutcome.Fail($"读不了源文件现状，无法确认旧版本是否安全：{stat.Message}");
+                    return ArchiveOutcome.NothingToArchive;   // 源不存在=没有要保护的旧版，不算失败
+                }
+
+                var relDir = Path.GetDirectoryName(relPath.Replace('/', Path.DirectorySeparatorChar));
+                var destDir = relDir is null ? _taskDir : Path.Combine(_taskDir, relDir);
+                Directory.CreateDirectory(destDir);
+
+                // 归档完成时刻只取一次：文件名里的时间戳与副本的修改时间是同一时刻（还原写回的时间戳、按天清理、
+                // 界面显示三处口径一致）
+                var now = stampOverride ?? DateTime.Now;
+                var name = Path.GetFileNameWithoutExtension(relPath);
+                var ext = Path.GetExtension(relPath);
+                var stamp = now.ToString("yyyyMMdd-HHmmss-fff");
+                var dest = Path.Combine(destDir, $"{name}.{stamp}{ext}");
+
+                for (var i = 0; File.Exists(dest); i++)
+                    dest = Path.Combine(destDir, $"{name}.{stamp}-{i}{ext}");
+
+                File.Copy(src, dest);
+                // 副本时间戳记为归档时刻（File.Copy 会继承源文件时间，按天清理需要版本时间）
+                File.SetLastWriteTimeUtc(dest, now.ToUniversalTime());
+
+                AddUsage(new FileInfo(dest).Length);
+                var freed = Prune(relPath);
+                _usageBytes -= freed;
+                return new ArchiveOutcome(true, Archived: true);
+            }
+            catch (Exception ex)
+            {
+                _log.Warn($"历史存档失败 {relPath}：{ex.Message}");
+                return ArchiveOutcome.Fail(ex.Message);
+            }
+        }
+    }
+
+    /// <summary>File.Exists 报 false 时区分「确实不存在」与「读不了现状」：null = 不存在，非 null = 读不了的原因。</summary>
+    private static Exception? StatSource(string src)
+    {
         try
         {
-            EnsureUsageLoaded();   // 先装载存量口径（目录此刻还不含新文件），之后只增量记账
-            var src = Path.Combine(sideRoot, relPath.Replace('/', Path.DirectorySeparatorChar));
-            if (!File.Exists(src))
-                return ArchiveOutcome.NothingToArchive;
-
-            var relDir = Path.GetDirectoryName(relPath.Replace('/', Path.DirectorySeparatorChar));
-            var destDir = relDir is null ? _taskDir : Path.Combine(_taskDir, relDir);
-            Directory.CreateDirectory(destDir);
-
-            var name = Path.GetFileNameWithoutExtension(relPath);
-            var ext = Path.GetExtension(relPath);
-            var stamp = (stampOverride ?? DateTime.Now).ToString("yyyyMMdd-HHmmss-fff");
-            var dest = Path.Combine(destDir, $"{name}.{stamp}{ext}");
-
-            for (var i = 0; File.Exists(dest); i++)
-                dest = Path.Combine(destDir, $"{name}.{stamp}-{i}{ext}");
-
-            File.Copy(src, dest);
-            // 副本时间戳记为归档时刻（File.Copy 会继承源文件时间，按天清理需要版本时间）
-            File.SetLastWriteTimeUtc(dest, (stampOverride ?? DateTime.Now).ToUniversalTime());
-
-            AddUsage(new FileInfo(dest).Length);
-            var freed = Prune(relPath);
-            _usageBytes -= freed;
-            return new ArchiveOutcome(true, Archived: true);
+            _ = new FileInfo(src).Length;
+            return null;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
-            _log.Warn($"历史存档失败 {relPath}：{ex.Message}");
-            return ArchiveOutcome.Fail(ex.Message);
+            return null;
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return ex;
+        }
+    }
+
+    /// <summary>归档文件是否位于本任务的历史目录里（v2.0.1 单版本还原入口的校验：
+    /// 只接受本任务历史库里的归档，不把任意路径的内容写进同步目录）。</summary>
+    internal bool Owns(string archivePath)
+    {
+        var taskDir = Path.GetFullPath(_taskDir);
+        var full = Path.GetFullPath(archivePath);
+        return full.Length > taskDir.Length
+               && full.StartsWith(taskDir, StringComparison.OrdinalIgnoreCase)
+               && full[taskDir.Length] == Path.DirectorySeparatorChar;
     }
 
     /// <summary>按「份数 + 天数 + 总量」三限清理 relPath 的历史版本，返回本次释放的字节数（供总量记账）。</summary>
@@ -100,23 +145,30 @@ public sealed class HistoryStore
 
             var name = Path.GetFileNameWithoutExtension(relPath);
             var ext = Path.GetExtension(relPath);
+            // 只认「原文件名完全一致」的版本：旧判定只看「以 name. 开头、后面像时间戳」，把
+            // report.20240101-120000-000.txt 的版本也算成 report.txt 的——report.txt 的份数清理
+            // 会把它们当最旧的先删掉（带时间戳的文件名在采集/导出场景里很常见）
+            var original = name + ext;
             var mine = Directory.GetFiles(dir, $"{name}.*{ext}")
-                .Where(f => LooksLikeVersion(Path.GetFileName(f), name, ext))
+                .Where(f => TrySplitVersionName(Path.GetFileName(f), out var mineName, out _)
+                            && string.Equals(mineName, original, StringComparison.OrdinalIgnoreCase))
                 .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
             var cutoff = DateTime.Now - _retention;
             foreach (var f in mine.Where(f => File.GetLastWriteTimeUtc(f) < cutoff.ToUniversalTime()).ToList())
             {
-                freed += new FileInfo(f).Length;
+                var len = new FileInfo(f).Length;
                 File.Delete(f);
+                freed += len;   // 删成功才记账：删失败时不能把还占着空间的版本算成已释放
             }
             mine = mine.Where(f => File.Exists(f)).ToList();
 
             for (var i = 0; i < mine.Count - _maxVersions; i++)
             {
-                freed += new FileInfo(mine[i]).Length;
+                var len = new FileInfo(mine[i]).Length;
                 File.Delete(mine[i]);
+                freed += len;
             }
 
             freed += PruneTotal();
@@ -179,7 +231,15 @@ public sealed class HistoryStore
         }
 
         if (_usageBytes - freed > _maxTotalBytes)
-            _log.Warn($"历史总量已超上限 {_maxTotalBytes / 1024 / 1024} MB：各文件至少保留一份后已无可清理的版本");
+        {
+            if (!_capWarned)
+            {
+                _log.Warn($"历史总量已超上限 {_maxTotalBytes / 1024 / 1024} MB：各文件至少保留一份后已无可清理的版本");
+                _capWarned = true;
+            }
+        }
+        else
+            _capWarned = false;   // 回到上限以内：下次再超时重新告警一次
         return freed;
     }
 
@@ -187,6 +247,19 @@ public sealed class HistoryStore
         => (Path.GetDirectoryName(path) ?? "") + "|" + originalName;
 
     private void AddUsage(long bytes) => _usageBytes += bytes;
+
+    /// <summary>测试诊断：当前的已用字节合计（应始终等于历史目录里现有文件的大小之和）。</summary>
+    internal long UsageBytesForTest
+    {
+        get
+        {
+            lock (_gate)
+            {
+                EnsureUsageLoaded();
+                return _usageBytes;
+            }
+        }
+    }
 
     /// <summary>首次使用时对历史目录求和一次，之后增删记账（大目录只全量算一次）。</summary>
     private void EnsureUsageLoaded()
@@ -204,18 +277,6 @@ public sealed class HistoryStore
         {
             _log.Warn($"历史总量统计失败（本轮跳过总量清理）：{ex.Message}");
         }
-    }
-
-    private static bool LooksLikeVersion(string fileName, string name, string ext)
-    {
-        // name.yyyyMMdd-HHmmss-fff[-n]ext
-        var stem = fileName.EndsWith(ext, StringComparison.OrdinalIgnoreCase)
-            ? fileName[..^ext.Length]
-            : fileName;
-        if (!stem.StartsWith(name + ".", StringComparison.OrdinalIgnoreCase))
-            return false;
-        var stamp = stem[(name.Length + 1)..];
-        return stamp.Length >= 18 && char.IsDigit(stamp[0]);
     }
 
     // ---------- 历史版本浏览（v1.9 历史版本窗体用） ----------

@@ -448,12 +448,16 @@ public static class SyncExecutor
                 renamed++;
                 records.Add(new SyncActionRecord(DateTime.UtcNow, "重命名", "本地→远程", $"{action.RelPath} → {action.ToPath}", 0, true, null, Summary: "重命名远程的文件"));
                 affected.Add(AffectedWrite.Written(FullPath(remoteRoot, action.ToPath!), action.Source!.Size, action.Source.MtimeUtc));
+                // v2.0.1：旧路径也要进清单——移动改动了两个目录，收尾按清单给引擎写过的目录标脏时，
+                // 旧目录不能漏（漏了下一轮增量会拿旧目录的过期快照比对，凭空多出一个「幽灵文件」）
+                affected.Add(AffectedWrite.Gone(FullPath(remoteRoot, action.RelPath)));
                 break;
             case ActionKind.RenameLocal:
                 Rename(localRoot, action, baseline, log, options);
                 renamed++;
                 records.Add(new SyncActionRecord(DateTime.UtcNow, "重命名", "远程→本地", $"{action.RelPath} → {action.ToPath}", 0, true, null, Summary: "重命名本地的文件"));
                 affected.Add(AffectedWrite.Written(FullPath(localRoot, action.ToPath!), action.Source!.Size, action.Source.MtimeUtc));
+                affected.Add(AffectedWrite.Gone(FullPath(localRoot, action.RelPath)));   // 同上：旧目录也要标脏
                 break;
             case ActionKind.MarkSynced:
                 baseline.Upsert(action.Source!);   // 仅补记基线，无文件操作
@@ -641,8 +645,13 @@ public static class SyncExecutor
         }
         if (File.Exists(newPath))
         {
+            // 目标名被占（扫描之后对端才出现的文件，或重试）：与覆盖/删除同口径——先存档再让位。
+            // v2.0.1：这是历史开启时唯一一处绕过存档的覆盖路径（S2-a 的漏网点），存档失败即放弃
+            var occupied = options.History?.Archive(sideRoot, action.ToPath!);
+            if (occupied is { Ok: false })
+                throw new IOException($"历史存档失败，为保护旧版本未覆盖/未删除：{occupied.Error}");
             MakeWritable(newPath);
-            File.Delete(newPath);   // 目标名被占 → 源端权威覆盖
+            File.Delete(newPath);
         }
         Directory.CreateDirectory(Path.GetDirectoryName(newPath)!);
 

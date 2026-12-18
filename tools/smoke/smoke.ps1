@@ -1,13 +1,13 @@
 ﻿# ============================================================
 # DataSys isolated smoke test (lives in the repo since v1.9; pack.cmd runs it automatically).
-# Usage: powershell -File tools\smoke\smoke.ps1 [-Version 2.0.0]  (zip: publish\DataSys.App-<Version>.zip) (real exe from zip).
+# Usage: powershell -File tools\smoke\smoke.ps1 [-Version 2.0.1]  (zip: publish\DataSys.App-<Version>.zip) (real exe from zip).
 # UTF-8 with BOM REQUIRED (Chinese log matching; engine log
 # file is UTF-8, read here with -Encoding UTF8).
 # All paths are per-run %TEMP% sandboxes; every exit path
 # kills the app, lock and writer processes; sandbox kept on
 # failure with diagnostics.
 # ============================================================
-param([string]$Version = '2.0.0')
+param([string]$Version = '2.0.1')
 $ErrorActionPreference = 'Continue'
 $stamp   = Get-Date -Format 'yyyyMMdd-HHmmss'
 $root    = Join-Path $env:TEMP ("datasync-smoke-" + $stamp)
@@ -27,7 +27,9 @@ $a4      = Join-Path $root 'A4'
 $b4      = Join-Path $root 'B4'
 $a5      = Join-Path $root 'A5'
 $b5      = Join-Path $root 'B5'
-foreach ($d in @($appDir,$homeDir,$a,$b,$aslow,$bslow,$alive,$blive,$a2,$b2,$a3,$b3,$a4,$b4,$a5,$b5)) {
+$a6      = Join-Path $root 'A6'
+$b6      = Join-Path $root 'B6'
+foreach ($d in @($appDir,$homeDir,$a,$b,$aslow,$bslow,$alive,$blive,$a2,$b2,$a3,$b3,$a4,$b4,$a5,$b5,$a6,$b6)) {
   New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 
@@ -60,6 +62,15 @@ function Log-FailureWarnCount {   # WARN lines reporting a NON-ZERO action failu
   foreach ($l in (Get-LogLines)) {
     if ($l -match '\[WARN\].*?(\d+) 个动作失败' -and [int]$Matches[1] -gt 0) { $n++ }
   }
+  return $n
+}
+function Hist-Count([string]$task) {   # archived versions of one task (history is on by default)
+  $d = Join-Path $homeDir ('state\history\' + $task)
+  if (Test-Path $d) { return @(Get-ChildItem $d -Recurse -File -ErrorAction SilentlyContinue).Count }
+  return 0
+}
+function Incr-NoteCount([string]$task) {   # incremental passes logged for one task ("增量：重扫 N/M 个目录")
+  $n = @(Get-LogLines | Where-Object { $_.Contains('任务 ' + $task + '：增量：重扫') }).Count
   return $n
 }
 function Stop-App {
@@ -159,7 +170,9 @@ $tasks = @{
     @{ Name='t-hist'; Mode='ToRemote'; LocalPath=$a4; RemotePath=$b4; Enabled=$true;
        DebounceMs=500; PollIntervalSec=3 },
     @{ Name='t-inc'; Mode='ToRemote'; LocalPath=$a5; RemotePath=$b5; Enabled=$true;
-       DebounceMs=400; PollIntervalSec=3600; IncrementalSync=$true }   # 纯事件驱动：轮询不掺入，事件通道才是增量
+       DebounceMs=400; PollIntervalSec=3600; IncrementalSync=$true },  # 纯事件驱动：轮询不掺入，事件通道才是增量
+    @{ Name='t-inc2'; Mode='Bidirectional'; LocalPath=$a6; RemotePath=$b6; Enabled=$true;
+       DebounceMs=400; PollIntervalSec=3600; IncrementalSync=$true }   # v2.0.1：双向增量（单侧子目录变动场景）
   )
 }
 
@@ -359,6 +372,47 @@ try {
   Set-Content -Path (Join-Path $a5 'inc-new.txt') -Value 'inc2' -NoNewline -Encoding ASCII   # event-triggered pass -> incremental
   Check 'incr-note-in-log' (WaitUntil { ((Get-LogLines) -join "`n") -match '任务 t-inc：增量：重扫' } 30)
   Check 'incr-new-synced' (WaitUntil { (Get-Content (Join-Path $b5 'inc-new.txt') -ErrorAction SilentlyContinue) -eq 'inc2' } 20)
+
+  # ---------- 13b. v2.0.1: a one-sided SUBFOLDER change syncs only the changed file (one-way) ----------
+  # v2.0.0 P0: the incremental pass compared just the changed side's folder against a baseline cut
+  # down to that same folder, so the unchanged siblings looked "missing on the other side" and the
+  # whole folder was copied again (each overwrite archived). Only root-level changes were smoked before.
+  $sub5 = Join-Path $a5 'sub'
+  New-Item -ItemType Directory -Path $sub5 -Force | Out-Null
+  foreach ($n in 's1','s2','s3') { Set-Content -Path (Join-Path $sub5 ($n + '.txt')) -Value $n -NoNewline -Encoding ASCII }
+  Check 'incr-subfolder-synced' (WaitUntil { ((Test-Path (Join-Path $b5 'sub\s1.txt')) -and (Test-Path (Join-Path $b5 'sub\s3.txt'))) } 30)
+  Start-Sleep -Seconds 2   # let that pass finish and its log line land
+  $incA0  = Incr-NoteCount 't-inc'
+  $histA0 = Hist-Count 't-inc'
+  Set-Content -Path (Join-Path $sub5 's1.txt') -Value 's1-edited-longer' -NoNewline -Encoding ASCII
+  Check 'incr-subfolder-edit-synced' (WaitUntil { (Get-Content (Join-Path $b5 'sub\s1.txt') -ErrorAction SilentlyContinue) -eq 's1-edited-longer' } 30)
+  Check 'incr-subfolder-pass-was-incremental' (WaitUntil { (Incr-NoteCount 't-inc') -gt $incA0 } 15)
+  Start-Sleep -Seconds 3   # a whole-folder re-copy would show up as extra archives
+  Check 'incr-subfolder-only-changed-file-archived' ((Hist-Count 't-inc') -eq ($histA0 + 1))
+  Check 'incr-subfolder-siblings-intact' `
+    (((Get-Content (Join-Path $b5 'sub\s2.txt') -ErrorAction SilentlyContinue) -eq 's2') -and
+     ((Get-Content (Join-Path $b5 'sub\s3.txt') -ErrorAction SilentlyContinue) -eq 's3') -and
+     (Test-Path (Join-Path $a5 'sub\s2.txt')) -and (Test-Path (Join-Path $a5 'sub\s3.txt')))
+
+  # ---------- 13c. v2.0.1: same shape in BIDIRECTIONAL mode ----------
+  # The v2.0.0 defect deleted the unchanged siblings on the changed side here.
+  $sub6 = Join-Path $a6 'sub'
+  New-Item -ItemType Directory -Path $sub6 -Force | Out-Null
+  foreach ($n in 'd1','d2','d3') { Set-Content -Path (Join-Path $sub6 ($n + '.txt')) -Value $n -NoNewline -Encoding ASCII }
+  Check 'incr-bidi-subfolder-synced' (WaitUntil { ((Test-Path (Join-Path $b6 'sub\d1.txt')) -and (Test-Path (Join-Path $b6 'sub\d3.txt'))) } 30)
+  Start-Sleep -Seconds 2
+  $incB0 = Incr-NoteCount 't-inc2'
+  Set-Content -Path (Join-Path $sub6 'd1.txt') -Value 'd1-edited-longer' -NoNewline -Encoding ASCII
+  Check 'incr-bidi-subfolder-edit-synced' (WaitUntil { (Get-Content (Join-Path $b6 'sub\d1.txt') -ErrorAction SilentlyContinue) -eq 'd1-edited-longer' } 30)
+  Check 'incr-bidi-pass-was-incremental' (WaitUntil { (Incr-NoteCount 't-inc2') -gt $incB0 } 15)
+  Start-Sleep -Seconds 3
+  Check 'incr-bidi-sibling-kept-local' `
+    (((Get-Content (Join-Path $a6 'sub\d2.txt') -ErrorAction SilentlyContinue) -eq 'd2') -and
+     ((Get-Content (Join-Path $a6 'sub\d3.txt') -ErrorAction SilentlyContinue) -eq 'd3'))
+  Check 'incr-bidi-sibling-kept-remote' `
+    (((Get-Content (Join-Path $b6 'sub\d2.txt') -ErrorAction SilentlyContinue) -eq 'd2') -and
+     ((Get-Content (Join-Path $b6 'sub\d3.txt') -ErrorAction SilentlyContinue) -eq 'd3'))
+  Check 'incr-bidi-only-changed-file-archived' ((Hist-Count 't-inc2') -eq 1)
 
   # ---------- 14. global cleanliness ----------
   Start-Sleep -Seconds 5

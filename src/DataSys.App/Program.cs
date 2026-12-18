@@ -25,7 +25,8 @@ static class Program
 
     /// <summary>
     /// 诊断模式（--verify-layout）只做离屏渲染：把数据根指向 %TEMP% 下一个固定的目录名，
-    /// 门禁不往里写任何东西（设置了 DATASYS_HOME 就既不读真实配置、也不触发便携迁移）。
+    /// 门禁不往里写任务数据（设置了 DATASYS_HOME 就既不读真实配置、也不触发便携迁移）；
+    /// 仅往这个一次性目录里放一条假历史记录（历史窗体还原条场景用）。
     /// 必须在任何 AppPaths 访问之前调用：v1.7.1 的门禁进程曾因不带沙盒变量运行 bin\Debug 下的 exe，
     /// 把用户真实 %APPDATA% 配置「首次便携迁移」进了编译输出目录。
     /// </summary>
@@ -61,13 +62,23 @@ static class Program
         const int MaxFitWidth = 1280, MaxFitHeight = 688;
 
         using var main = new MainForm();
-        var mainDefaultSize = main.Size;   // 默认尺寸（下面的循环会把窗体停在最小尺寸，带数据场景要先缩放）
         using var edit = new TaskEditDialog();
         using var log = new LogForm();
         using var pick = new FolderPickDialog();
         using var year = new YearRangeDialog();
         using var result = new SyncResultForm();
         using var history = new HistoryForm();
+
+        // 门禁按「设计尺寸」渲染：默认与最小尺寸（能否放进常见小屏另由 size_overflow_count 对照
+        // 1280×688 预算检查）。Windows 默认把窗口大小限制在屏幕的最大跟踪尺寸内——显示器休眠、
+        // 远程会话断开时系统可能回落到 640×480，那时窗体到不了设计尺寸，门禁量到的是被系统压扁的窗体
+        //（v2.0.1 打包前实测：屏幕回落到 640×480 后主窗体 960×680 被压到 660×477，四计数全部失真）。
+        // 放开最大尺寸只解除这一项限制，不参与布局；当前屏幕尺寸写进报告备查
+        const int GateMax = 5000;
+        foreach (var form in new Form[] { main, edit, log, pick, year, result, history })
+            form.MaximumSize = new Size(GateMax, GateMax);
+        var screen = Screen.PrimaryScreen.Bounds;
+        var mainDefaultSize = main.Size;   // 默认尺寸（下面的循环会把窗体停在最小尺寸，带数据场景要先缩放）
 
         (string Name, Form Form)[] forms =
         {
@@ -152,6 +163,36 @@ static class Program
         }
         main.Visible = false;
 
+        // 带还原入口的历史窗体（v2.0.1）：上面那架是不带触发入口的空窗体——还原条整行隐藏，
+        // v2.0.0 S2-c 新增的这一行从来没被门禁扫描/截图过。这里预填一条历史记录并选中它，
+        // 让版本列表与按钮的启用态也进画面；先显示一帧（Load 读历史库，与真实打开一致）再扫描
+        var gateHistoryRoot = Path.Combine(Path.GetTempPath(), "datasync-layout-gate", "history");
+        var gateTaskDir = Path.Combine(gateHistoryRoot, "样例任务A");
+        Directory.CreateDirectory(gateTaskDir);
+        File.WriteAllBytes(Path.Combine(gateTaskDir, "年度汇总表.20261217-080000-000.xlsx"), "gate-sample"u8.ToArray());
+        using var historyRestore = new HistoryForm("样例任务A", gateHistoryRoot, @"C:\数据A", @"C:\数据B",
+            restoreTrigger: (_, _) => true, restoreVersionTrigger: _ => true);
+        historyRestore.MaximumSize = new Size(GateMax, GateMax);
+        historyRestore.StartPosition = FormStartPosition.Manual;
+        historyRestore.Location = new Point(-20000, -20000);
+        historyRestore.Visible = true;
+        Application.DoEvents();
+        historyRestore.SelectFile(0);
+        historyRestore.VersionList.Items[0].Selected = true;   // 再选中版本：三个按钮的启用态进画面
+        historyRestore.Visible = false;
+        (string SizeTag, string Shot)[] restoreShots = [("默认", "HistoryForm-restore.png"), ("最小", "HistoryForm-restore-min.png")];
+        foreach (var (sizeTag, shot) in restoreShots)
+        {
+            historyRestore.PerformLayout();
+            var (ovR, trR, ofR) = ScanAndCollect("HistoryForm(restore)", historyRestore, sizeTag, [], report);
+            totalOverlaps += ovR;
+            totalTruncations += trR;
+            totalControlOverflows += ofR;
+            Shot(historyRestore, Path.Combine(outDir, shot));
+            historyRestore.Size = historyRestore.MinimumSize;
+        }
+
+        report["screen"] = $"{screen.Width}x{screen.Height}";   // 门禁在什么屏幕下渲染（窗体本身按设计尺寸，不受屏幕限制）
         report["layout_overlap_count"] = totalOverlaps;
         report["text_truncation_count"] = totalTruncations;
         report["size_overflow_count"] = totalSizeOverflows;

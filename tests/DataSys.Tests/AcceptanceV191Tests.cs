@@ -28,7 +28,7 @@ public class AcceptanceV191Tests
     {
         LayoutGateTests.StaRun(() =>
         {
-            using var log = new LogForm();
+            using var log = DesignSize.Form(new LogForm());
             log.StartPosition = FormStartPosition.Manual;
             log.Location = new Point(-20000, -20000);
             log.Size = log.MinimumSize;   // 最小窗宽 640：真实日志行（时间前缀 + 路径/副本名）轻易超出
@@ -55,7 +55,7 @@ public class AcceptanceV191Tests
                 new SyncTaskConfig("任务A", SyncMode.Bidirectional, @"D:\A", @"E:\B"),
                 new SyncTaskConfig("任务B", SyncMode.ToRemote, @"D:\C", @"E:\D"),
             };
-            using var main = new MainForm();
+            using var main = DesignSize.Form(new MainForm());
             main.RefreshRows(configs);
             main.StartPosition = FormStartPosition.Manual;
             main.Location = new Point(-20000, -20000);

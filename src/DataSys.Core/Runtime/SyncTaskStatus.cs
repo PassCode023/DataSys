@@ -27,6 +27,10 @@ public sealed record LiveProgress(
     IReadOnlyList<ScanError>? ScanErrors = null,
     IReadOnlyList<string>? UnknownFiles = null)
 {
+    /// <summary>非执行阶段的总数（v2.0.1）：全量内容校验的候选文件数——界面显示「已校验 N/M 个文件」
+    /// 并估算剩余时间。扫描/常规比对/执行阶段恒为 0。</summary>
+    public int PhaseTotal { get; init; }
+
     public static LiveProgress Empty { get; } = new(SyncProgressPhase.Idle, 0, 0, null, [], []);
 }
 

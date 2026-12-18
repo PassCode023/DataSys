@@ -82,7 +82,7 @@ public class UiValidationV181Tests
     [Fact]
     public void 越界配置_打开编辑对话框_数值夹取到范围内而不抛异常() => StaRun(() =>
     {
-        using var dialog = new TaskEditDialog(Config(debounceMs: 50, histDays: 9999));
+        using var dialog = DesignSize.Form(new TaskEditDialog(Config(debounceMs: 50, histDays: 9999)));
         Assert.Equal(100m, dialog.DebounceBox.Value);   // 下限夹取（范围 100~60000）
         Assert.Equal(3650m, dialog.HistDaysBox.Value);  // 上限夹取（范围 1~3650）
     });
@@ -90,7 +90,7 @@ public class UiValidationV181Tests
     [Fact]
     public void 范围内配置_打开编辑对话框_数值原样保留() => StaRun(() =>
     {
-        using var dialog = new TaskEditDialog(Config(debounceMs: 1500, histDays: 60));
+        using var dialog = DesignSize.Form(new TaskEditDialog(Config(debounceMs: 1500, histDays: 60)));
         Assert.Equal(1500m, dialog.DebounceBox.Value);
         Assert.Equal(60m, dialog.HistDaysBox.Value);
     });
@@ -181,7 +181,7 @@ public class UiValidationV181Tests
     [Fact]
     public void 查看日志_重复打开_复用同一窗口实例() => StaRun(() =>
     {
-        using var main = new MainForm();
+        using var main = DesignSize.Form(new MainForm());
         main.ShowLog();
         var first = main.OpenedLogForm;
         Assert.NotNull(first);
@@ -210,7 +210,7 @@ public class UiValidationV181Tests
             File.WriteAllText(Path.Combine(l, "doc.txt"), "v2");
             Assert.True(store.Archive(l, "doc.txt", new DateTime(2026, 12, 2, 8, 0, 0, DateTimeKind.Utc)).Ok);
 
-            using var form = new HistoryForm("t", Path.Combine(root, "hist"), l, r);
+            using var form = DesignSize.Form(new HistoryForm("t", Path.Combine(root, "hist"), l, r, restoreVersionTrigger: _ => true));
             form.Reload("t", Path.Combine(root, "hist"));
             Assert.Equal(1, form.FileList.Items.Count);          // 一个文件（doc.txt）
             Assert.Equal("doc.txt", form.FileList.Items[0].ToString());

@@ -58,7 +58,7 @@ public class TotalsResetTests
     {
         LayoutGateTests.StaRun(() =>
         {
-            using var form = new SyncResultForm();
+            using var form = DesignSize.Form(new SyncResultForm());
             Assert.Contains("本次运行以来", SyncResultForm.TotalsCaption);
             Assert.Contains("重启后清零", SyncResultForm.TotalsCaption);
             Assert.Equal("清零", form.ResetTotalsButton.Text);

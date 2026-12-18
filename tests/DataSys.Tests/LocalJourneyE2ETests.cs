@@ -122,7 +122,7 @@ public sealed class LocalJourneyE2ETests : IDisposable
         RunJourney((owner, popups) =>
         {
             orchestrator = new SyncOrchestrator(AppPaths.ConfigPath, AppPaths.StateDir);
-            var main = Offscreen<MainForm>(() => new MainForm(orchestrator));
+            var main = Offscreen<MainForm>(() => DesignSize.Form(new MainForm(orchestrator)));
             main.Show(owner);
 
             var pump = new System.Windows.Forms.Timer { Interval = 120 };
@@ -215,7 +215,7 @@ public sealed class LocalJourneyE2ETests : IDisposable
         RunJourney((owner, popups) =>
         {
             orchestrator = new SyncOrchestrator(AppPaths.ConfigPath, AppPaths.StateDir);
-            var main = Offscreen(() => new MainForm(orchestrator));
+            var main = Offscreen(() => DesignSize.Form(new MainForm(orchestrator)));
             main.Show(owner);
 
             var pump = new System.Windows.Forms.Timer { Interval = 120 };
@@ -321,7 +321,7 @@ public sealed class LocalJourneyE2ETests : IDisposable
         var (popups, _) = RunJourney((owner, popups) =>
         {
             var orchestrator = new SyncOrchestrator(AppPaths.ConfigPath, AppPaths.StateDir);
-            var main = Offscreen(() => new MainForm(orchestrator));
+            var main = Offscreen(() => DesignSize.Form(new MainForm(orchestrator)));
             main.Show(owner);
             var pump = new System.Windows.Forms.Timer { Interval = 120 };
             var clicked = false;
@@ -350,7 +350,7 @@ public sealed class LocalJourneyE2ETests : IDisposable
     {
         var (popups, _) = RunJourney((owner, popups) =>
         {
-            var edit = Offscreen(() => new TaskEditDialog());   // 路径留空（用户陷阱场景）
+            var edit = Offscreen(() => DesignSize.Form(new TaskEditDialog()));   // 路径留空（用户陷阱场景）
             var pickBtn = FindDescendantButton(edit, "勾选要同步的内容…");
             Assert.NotNull(pickBtn);
             edit.Show(owner);   // 必须真实显示（屏幕外）：归属不可见窗体的 MessageBox 会直接返回、不显示
@@ -397,7 +397,7 @@ public sealed class LocalJourneyE2ETests : IDisposable
         var (popups, _) = RunJourney((owner, popups) =>
         {
             var orchestrator = new SyncOrchestrator(AppPaths.ConfigPath, AppPaths.StateDir);
-            var main = Offscreen<MainForm>(() => new MainForm(orchestrator));
+            var main = Offscreen<MainForm>(() => DesignSize.Form(new MainForm(orchestrator)));
             main.Show(owner);
 
             var pump = new System.Windows.Forms.Timer { Interval = 120 };
@@ -483,7 +483,7 @@ public sealed class LocalJourneyE2ETests : IDisposable
             var (popups, _) = RunJourney((owner, popups) =>
             {
                 orchestrator = new SyncOrchestrator(AppPaths.ConfigPath, AppPaths.StateDir);
-                var main = Offscreen<MainForm>(() => new MainForm(orchestrator));
+                var main = Offscreen<MainForm>(() => DesignSize.Form(new MainForm(orchestrator)));
                 main.Show(owner);
 
                 var pump = new System.Windows.Forms.Timer { Interval = 120 };
