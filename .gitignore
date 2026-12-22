@@ -480,3 +480,8 @@ $RECYCLE.BIN/
 
 # Vim temporary swap files
 *.swp
+
+# 本地规划/设计文档与 GitHub Actions 工作流：只保留本地，不同步到 GitHub（2026-12-22）
+.zcode/plans/
+docs/superpowers/
+.github/workflows/
