@@ -85,6 +85,9 @@ public class E2EDemoDrivesTests : IDisposable
         Directory.Delete(L("项目A"), true);
         Assert.True(WaitUntil(() => !Directory.Exists(R("项目A"))), "目录删除应实时传播远程");
 
+        // 落盘先于通道收尾（CompletePass 尚在发布状态）：CI 慢机上立即断言会撞到 Syncing，
+        // 等状态回到空闲再断言（v2.0.2 CI 稳定性）
+        Assert.True(WaitUntil(() => runner.Status.State == SyncTaskState.Idle), "目录删除传播后应回到空闲");
         Assert.Equal(SyncTaskState.Idle, runner.Status.State);
     }
 

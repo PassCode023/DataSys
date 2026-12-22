@@ -210,6 +210,7 @@ public class SyncResultFormTests : IDisposable
         while (Environment.TickCount64 < deadline)
         {
             if (condition()) return true;
+            Application.DoEvents();   // v2.0.2：界面测试等在 STA 线程，必须泵消息让窗体定时刷新跑起来（CI 慢机首次暴露）
             Thread.Sleep(100);
         }
         Assert.Fail(failMessage);
