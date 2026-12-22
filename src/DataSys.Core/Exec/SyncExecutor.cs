@@ -941,7 +941,13 @@ public static class SyncExecutor
             {
                 if (Directory.Exists(childPath))
                 {
-                    Directory.Delete(childPath, recursive: false);   // 只删空壳；非空（含未知内容）留给保留判定
+                    // 只删空壳；非空（含目标自建/冲突副本/排除文件等未知内容）保留该子目录，
+                    // 留给外层「文件夹保留」判定——旧实现直接 Directory.Delete 非递归抛 IOException，
+                    // 整个父目录删除动作被记失败并退避重跑（v2.0.2）
+                    if (!DirectoryIsEmpty(childPath)) continue;
+                    Directory.Delete(childPath, recursive: false);
+                    affected.Add(AffectedWrite.Gone(childPath));
+                    baseline.Remove(child);
                 }
                 else if (File.Exists(childPath))
                 {

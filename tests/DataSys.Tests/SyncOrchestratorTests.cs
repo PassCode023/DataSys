@@ -178,6 +178,103 @@ public class SyncOrchestratorTests : IDisposable
         Assert.True(File.ReadAllText(staleDb) == "stale-but-must-not-be-overwritten", "目标库绝不被覆盖");
     }
 
+    // ---------- v2.0.2：配置校验与重载语义 ----------
+
+    private sealed class CapturingLogger : DataSys.Core.Logging.ISyncLogger
+    {
+        public List<string> Lines { get; } = [];
+        public void Info(string message) { lock (Lines) Lines.Add("INFO " + message); }
+        public void Warn(string message) { lock (Lines) Lines.Add("WARN " + message); }
+        public void Error(string message) { lock (Lines) Lines.Add("ERROR " + message); }
+    }
+
+    [Fact]
+    public void 配置内容未变的任务_重载后不重建Runner_仅修改的任务重建()
+    {
+        // 旧实现用 record 默认相等比较 string[] ExcludePatterns（引用比较）：JSON 每次重载都是新数组，
+        // 于是所有任务都被判「配置变了」→ 全部重建、进行中的同步被打断、首轮又全量扫描
+        TaskConfigStore.Save(_cfgPath,
+        [
+            new("A", SyncMode.ToRemote, _la, _ra),
+            new("B", SyncMode.ToRemote, _lb, _rb),
+        ]);
+        using var orch = new SyncOrchestrator(_cfgPath, _stateDir);
+        orch.StartAll();
+        Assert.True(WaitUntil(() => orch.Find("A")!.Status.LastSummary is not null && orch.Find("B")!.Status.LastSummary is not null),
+            "等待两个任务首轮完成");
+        var a = orch.Find("A");
+        var b = orch.Find("B");
+        Assert.NotNull(a);
+        Assert.NotNull(b);
+
+        // 只改 B
+        TaskConfigStore.Save(_cfgPath,
+        [
+            new("A", SyncMode.ToRemote, _la, _ra),
+            new("B", SyncMode.ToRemote, _lb, _rb) { DebounceMs = 1500 },
+        ]);
+        orch.Reload();
+        Assert.Same(a, orch.Find("A"));
+        Assert.NotSame(b, orch.Find("B"));
+
+        // 原样保存（数组引用必然不同、内容一致）：也不得重建
+        var a2 = orch.Find("A");
+        var b2 = orch.Find("B");
+        TaskConfigStore.Save(_cfgPath,
+        [
+            new("A", SyncMode.ToRemote, _la, _ra),
+            new("B", SyncMode.ToRemote, _lb, _rb) { DebounceMs = 1500 },
+        ]);
+        orch.Reload();
+        Assert.Same(a2, orch.Find("A"));
+        Assert.Same(b2, orch.Find("B"));
+    }
+
+    [Fact]
+    public void 非法配置任务_跳过并记日志_其余任务照常启动()
+    {
+        var logger = new CapturingLogger();
+        TaskConfigStore.Save(_cfgPath,
+        [
+            new("坏任务", SyncMode.ToRemote, "bad\0path", _ra),
+            new("好任务", SyncMode.ToRemote, _lb, _rb),
+        ]);
+        using var orch = new SyncOrchestrator(_cfgPath, _stateDir, logger);
+        orch.StartAll();   // 不得因坏配置抛异常中断其余任务
+
+        Assert.Null(orch.Find("坏任务"));
+        Assert.NotNull(orch.Find("好任务"));
+        File.WriteAllText(Path.Combine(_lb, "ok.txt"), "ok");
+        Assert.True(WaitUntil(() => File.Exists(Path.Combine(_rb, "ok.txt"))), "合法任务应照常同步");
+        Assert.True(logger.Lines.Any(l => l.Contains("坏任务") && l.Contains("跳过")), "跳过必须写日志、让用户可见");
+    }
+
+    [Fact]
+    public void 越界数值任务_启动时归一化_负保留天数夹到1()
+    {
+        TaskConfigStore.Save(_cfgPath,
+        [
+            new("边界值", SyncMode.ToRemote, _la, _ra)
+            {
+                DebounceMs = 0,
+                PollIntervalSec = -1,
+                HistoryRetentionDays = -7,
+                HistoryMaxVersions = 0,
+                HistoryMaxMB = -5,
+            },
+        ]);
+        using var orch = new SyncOrchestrator(_cfgPath, _stateDir);
+        orch.StartAll();
+
+        var runner = orch.Find("边界值");
+        Assert.NotNull(runner);
+        Assert.Equal(100, runner.Config.DebounceMs);
+        Assert.Equal(1, runner.Config.PollIntervalSec);
+        Assert.Equal(1, runner.Config.HistoryRetentionDays);
+        Assert.Equal(1, runner.Config.HistoryMaxVersions);
+        Assert.Equal(0, runner.Config.HistoryMaxMB);
+    }
+
     public void Dispose()
     {
         foreach (var d in new[] { _la, _ra, _lb, _rb })

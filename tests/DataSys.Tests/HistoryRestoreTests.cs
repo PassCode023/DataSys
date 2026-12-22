@@ -430,6 +430,8 @@ public class HistoryRestoreTests
                 lock (summaries) restore = summaries.First(s => s.ScanNote?.Contains("历史还原") == true);
                 Assert.Equal(1, restore.Failed);                        // other.txt：远程写不进去
                 Assert.Empty(Directory.GetFiles(remote, "*.datasync-tmp"));   // 失败不留半截
+                Assert.Empty(Directory.GetFiles(local, "*.datasync-tmp"));
+                Assert.Equal("o2-longer", File.ReadAllText(Path.Combine(local, "other.txt")));   // v2.0.2：失败的文件两端都不动（旧实现本地已被改掉）
             }
             Assert.Equal("o2-longer", File.ReadAllText(lockedPath));       // 被占用的一端原样（独占期间未被替换）
             Assert.Equal("d1", File.ReadAllText(Path.Combine(local, "doc.txt")));   // 其余文件照常还原

@@ -1,13 +1,13 @@
 ﻿# ============================================================
 # DataSys isolated smoke test (lives in the repo since v1.9; pack.cmd runs it automatically).
-# Usage: powershell -File tools\smoke\smoke.ps1 [-Version 2.0.1]  (zip: publish\DataSys.App-<Version>.zip) (real exe from zip).
+# Usage: powershell -File tools\smoke\smoke.ps1 [-Version 2.0.2]  (zip: publish\DataSys.App-<Version>.zip) (real exe from zip).
 # UTF-8 with BOM REQUIRED (Chinese log matching; engine log
 # file is UTF-8, read here with -Encoding UTF8).
 # All paths are per-run %TEMP% sandboxes; every exit path
 # kills the app, lock and writer processes; sandbox kept on
 # failure with diagnostics.
 # ============================================================
-param([string]$Version = '2.0.1')
+param([string]$Version = '2.0.2')
 $ErrorActionPreference = 'Continue'
 $stamp   = Get-Date -Format 'yyyyMMdd-HHmmss'
 $root    = Join-Path $env:TEMP ("datasync-smoke-" + $stamp)
@@ -33,7 +33,7 @@ foreach ($d in @($appDir,$homeDir,$a,$b,$aslow,$bslow,$alive,$blive,$a2,$b2,$a3,
   New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 
-$zip    = Join-Path 'D:\CodingProject\DataSys\publish' ('DataSys.App-' + $Version + '.zip')
+$zip    = Join-Path (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'publish') ('DataSys.App-' + $Version + '.zip')
 $script:failed = 0
 $script:proc = $null
 $script:helpers = @()   # lock / writer powershell processes

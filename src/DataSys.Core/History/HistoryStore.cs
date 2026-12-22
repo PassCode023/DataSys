@@ -37,15 +37,39 @@ public sealed class HistoryStore
         _maxVersions = Math.Max(1, maxVersions);
         _retention = retention ?? TimeSpan.FromDays(90);
         _maxTotalBytes = Math.Max(0, maxTotalBytes);
-        _log = logger ?? new NullLog();
+        _log = logger ?? NullSyncLogger.Instance;
     }
 
-    /// <summary>历史目录名 = 任务名做文件名安全化（与状态库稳定名的安全化同口径）。
-    /// v1.9 任务改名迁移历史目录时，编排器用它定位新旧目录。</summary>
+    /// <summary>历史目录名（v1.9；v2.0.2 强化安全性）：普通任务名原样保留（既有用户的历史目录继续可见）；
+    /// 危险名（"."/".."、保留设备名、非法文件名字符、结尾点/空格）追加任务名稳定哈希后缀——
+    /// 旧实现只把非法字符换成 '_'，".." 会逃出历史根目录、"a:b" 与 "a?b" 会撞进同一个历史目录。</summary>
     internal static string HistoryDirName(string taskName)
     {
+        if (IsSafeDirectoryName(taskName))
+            return taskName;
         var invalid = Path.GetInvalidFileNameChars();
-        return string.Concat(taskName.Select(c => invalid.Contains(c) ? '_' : c));
+        var safe = string.Concat(taskName.Select(c => invalid.Contains(c) ? '_' : c)).TrimEnd('.', ' ');
+        if (safe.Length == 0) safe = "_";
+        if (safe.Length > 64) safe = safe[..64];
+        var stamp = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(taskName)))[..8];
+        return $"{safe}-{stamp}";
+    }
+
+    private static bool IsSafeDirectoryName(string name)
+    {
+        if (string.IsNullOrEmpty(name) || name is "." or "..") return false;
+        if (name.Length > 64) return false;   // 超长名截断 + 哈希，避免超过文件系统单段名上限
+        if (name.EndsWith('.') || name.EndsWith(' ')) return false;
+        var invalid = Path.GetInvalidFileNameChars();
+        if (name.Any(c => invalid.Contains(c))) return false;
+        // Windows 保留设备名（CON/NUL/COM1/LPT1 等，带扩展名同样保留）
+        var stem = name.Split('.')[0].TrimEnd(' ').ToUpperInvariant();
+        if (stem is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$") return false;
+        if (stem.Length == 4 && (stem.StartsWith("COM", StringComparison.Ordinal) || stem.StartsWith("LPT", StringComparison.Ordinal))
+            && stem[3] is >= '1' and <= '9')
+            return false;
+        return true;
     }
 
     /// <summary>
@@ -87,8 +111,19 @@ public sealed class HistoryStore
                     dest = Path.Combine(destDir, $"{name}.{stamp}-{i}{ext}");
 
                 File.Copy(src, dest);
-                // 副本时间戳记为归档时刻（File.Copy 会继承源文件时间，按天清理需要版本时间）
-                File.SetLastWriteTimeUtc(dest, now.ToUniversalTime());
+                try
+                {
+                    // 副本时间戳记为归档时刻（File.Copy 会继承源文件时间，按天清理需要版本时间）。
+                    // 只读源文件的副本若带 ReadOnly 属性（不同运行时/文件系统行为不一致），
+                    // 下面的设时间戳会抛访问被拒绝——先清只读；失败时把半成品删掉，不留残档
+                    MakeWritable(dest);
+                    File.SetLastWriteTimeUtc(dest, now.ToUniversalTime());
+                }
+                catch
+                {
+                    try { MakeWritable(dest); File.Delete(dest); } catch { /* 清理尽力而为 */ }
+                    throw;
+                }
 
                 AddUsage(new FileInfo(dest).Length);
                 var freed = Prune(relPath);
@@ -159,6 +194,7 @@ public sealed class HistoryStore
             foreach (var f in mine.Where(f => File.GetLastWriteTimeUtc(f) < cutoff.ToUniversalTime()).ToList())
             {
                 var len = new FileInfo(f).Length;
+                MakeWritable(f);
                 File.Delete(f);
                 freed += len;   // 删成功才记账：删失败时不能把还占着空间的版本算成已释放
             }
@@ -167,6 +203,7 @@ public sealed class HistoryStore
             for (var i = 0; i < mine.Count - _maxVersions; i++)
             {
                 var len = new FileInfo(mine[i]).Length;
+                MakeWritable(mine[i]);
                 File.Delete(mine[i]);
                 freed += len;
             }
@@ -220,6 +257,7 @@ public sealed class HistoryStore
                 continue;   // 该文件只剩这一份：宁可超限也不删掉唯一旧版
             try
             {
+                MakeWritable(f.Path);
                 File.Delete(f.Path);
                 groupCounts[key] = count - 1;
                 freed += f.Bytes;
@@ -247,6 +285,14 @@ public sealed class HistoryStore
         => (Path.GetDirectoryName(path) ?? "") + "|" + originalName;
 
     private void AddUsage(long bytes) => _usageBytes += bytes;
+
+    /// <summary>清掉 ReadOnly 属性（历史归档与同步目录里的只读文件都要能被清理/覆盖）。</summary>
+    private static void MakeWritable(string path)
+    {
+        var attrs = File.GetAttributes(path);
+        if ((attrs & FileAttributes.ReadOnly) != 0)
+            File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+    }
 
     /// <summary>测试诊断：当前的已用字节合计（应始终等于历史目录里现有文件的大小之和）。</summary>
     internal long UsageBytesForTest
@@ -344,10 +390,4 @@ public sealed class HistoryStore
         return true;
     }
 
-    private sealed class NullLog : ISyncLogger
-    {
-        public void Info(string message) { }
-        public void Warn(string message) { }
-        public void Error(string message) { }
-    }
 }

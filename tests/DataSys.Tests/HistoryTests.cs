@@ -172,10 +172,13 @@ public class HistoryTests : IDisposable
     }
 
     [Fact]
-    public void 目录名安全化_非法字符替换下划线()
+    public void 目录名安全化_非法字符替换下划线并追稳定哈希防碰撞()
     {
-        Assert.Equal("报表_A", HistoryStore.HistoryDirName("报表:A"));   // 冒号非法
-        Assert.Equal("任务A", HistoryStore.HistoryDirName("任务A"));
+        // v2.0.2：非法字符换成下划线后再追任务名稳定哈希——旧的纯替换会让「a:b」与「a?b」撞进同一目录
+        var mapped = HistoryStore.HistoryDirName("报表:A");
+        Assert.StartsWith("报表_A-", mapped);
+        Assert.Equal(mapped, HistoryStore.HistoryDirName("报表:A"));      // 确定性映射
+        Assert.Equal("任务A", HistoryStore.HistoryDirName("任务A"));       // 普通名保持原样（既有历史目录兼容）
     }
 
     [Fact]

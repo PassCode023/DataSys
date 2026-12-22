@@ -76,6 +76,29 @@ public class SyncDirDeleteTests : IDisposable
     }
 
     [Fact]
+    public void 单向ToLocal_源端删除整个文件夹_子目录里的目标自建内容保留且无失败()
+    {
+        // v2.0.2：目标自建内容在嵌套子目录里时，旧实现 DeleteDirectoryKnownChildren 对非空子目录
+        // 调非递归 Directory.Delete 抛异常，整个父目录删除动作失败一次并退避重跑（最终能收敛但界面报假失败）
+        W(R("proj/sub/old.txt"), "old synced");
+        using var store = new SqliteStateStore(_db);
+        SyncPass.Run(SyncMode.ToLocal, _local, _remote, store, ExcludeMatcher.None);
+
+        Directory.Delete(R("proj"), true);                       // 源端（权威）删除整个文件夹
+        W(L("proj/sub/mine.txt"), "target self-created in nested dir");
+
+        var pass2 = SyncPass.Run(SyncMode.ToLocal, _local, _remote, store, ExcludeMatcher.None);
+
+        Assert.Empty(pass2.Failures);
+        Assert.False(File.Exists(L("proj/sub/old.txt")), "已同步内容应随源端删除");
+        Assert.True(File.Exists(L("proj/sub/mine.txt")), "嵌套子目录里的目标自建内容必须保留");
+        Assert.True(Directory.Exists(L("proj/sub")), "还有非同步内容时子目录与父目录都保留");
+        var pass3 = SyncPass.Run(SyncMode.ToLocal, _local, _remote, store, ExcludeMatcher.None);
+        Assert.Equal(0, pass3.Copied + pass3.Deleted + pass3.Renamed + pass3.Conflicts);
+        Assert.Empty(pass3.Failures);
+    }
+
+    [Fact]
     public void 单向ToRemote_源端删除整个文件夹_目标自建文件与文件夹保留()
     {
         W(L("proj/old.txt"), "old synced");

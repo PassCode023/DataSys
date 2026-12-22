@@ -100,7 +100,7 @@ public sealed class SyncTaskRunner : IDisposable
         // 基线常驻内存：首轮 LoadBaseline 后驻留，此后每轮通道不再全量读库（写穿落库，语义不变）
         _store = new CachedStateStore(new SqliteStateStore(stateDbPath));
         _filter = new ExcludeMatcher(config.ExcludePatterns);
-        _log = logger ?? new NullLogger();
+        _log = logger ?? NullSyncLogger.Instance;
         _retryDelays = retryDelays ?? DefaultRetryDelays;
         // 通道入口接缝：默认走真实 SyncPass.Run；测试注入以模拟长通道、验证取消语义
         _passRunner = passOverride ?? (options => SyncPass.Run(
@@ -114,8 +114,9 @@ public sealed class SyncTaskRunner : IDisposable
         // 历史版本库与状态库同根（%APPDATA%\DataSys\state\history\任务名\…），测试亦随沙盒目录隔离
         _history = new History.HistoryStore(
             Path.Combine(Path.GetDirectoryName(Path.GetFullPath(stateDbPath))!, "history"),
-            config.Name, config.HistoryMaxVersions, TimeSpan.FromDays(config.HistoryRetentionDays),
-            maxTotalBytes: config.HistoryMaxMB * 1024L * 1024L,   // v2.0.0 S2-b：总量上限（0=不限）
+            config.Name, Math.Max(1, config.HistoryMaxVersions),
+            TimeSpan.FromDays(Math.Max(1, config.HistoryRetentionDays)),   // v2.0.2：直接构造 runner 也夹取（负天数的截止时间落在未来会刚存档就删）
+            maxTotalBytes: Math.Max(0, config.HistoryMaxMB) * 1024L * 1024L,   // v2.0.0 S2-b：总量上限（0=不限）
             _log);
         _status = new SyncTaskStatus(SyncTaskState.Idle, null, null);
     }
@@ -730,6 +731,10 @@ public sealed class SyncTaskRunner : IDisposable
                 var sides = new[] { _localRoot, _remoteRoot };
                 var targets = sides.Select(sideRoot => RestoreFullPath(sideRoot, v.RelPath)).ToArray();
                 var tmps = targets.Select(t => t + ".datasync-tmp").ToArray();
+                // 回滚备份：与临时文件同后缀（*.datasync-tmp 默认被排除规则挡在扫描外），成功后删除
+                var backups = targets.Select(t => t + ".restore-old.datasync-tmp").ToArray();
+                var oldStates = new (bool Existed, DateTime MtimeUtc)[targets.Length];
+                var moved = new bool[targets.Length];
                 try
                 {
                     // 两端都先把要还原的内容取到临时文件，再去动历史库：下面的存档会触发份数清理，
@@ -740,25 +745,79 @@ public sealed class SyncTaskRunner : IDisposable
                         Directory.CreateDirectory(Path.GetDirectoryName(targets[i])!);
                         File.Copy(v.ArchivePath, tmps[i], overwrite: true);
                     }
+
+                    // 动任何一端之前先确认两端都能写（占用/只读在预检阶段就失败，两端都保持原样）
                     for (var i = 0; i < targets.Length; i++)
                     {
-                        if (File.Exists(targets[i]))
+                        if (!File.Exists(targets[i])) continue;
+                        MakeRestoreTargetWritable(targets[i]);
+                        using (new FileStream(targets[i], FileMode.Open, FileAccess.ReadWrite, FileShare.None))
                         {
-                            // 存档当前内容：还原本身可撤销（S2-a 同口径——存档失败即阻断）
-                            var archive = _history.Archive(sides[i], v.RelPath);
-                            if (!archive.Ok)
-                                throw new IOException($"历史存档失败，为保护当前版本未还原：{archive.Error}");
                         }
-                        if (File.Exists(targets[i])) MakeRestoreTargetWritable(targets[i]);
-                        File.Move(tmps[i], targets[i], overwrite: true);
-                        File.SetLastWriteTimeUtc(targets[i], mtimeUtc);
-                        affected.Add(Exec.AffectedWrite.Written(targets[i], bytes, mtimeUtc));
                     }
+
+                    // 两端当前内容都先存档（存档失败即阻断，此时两端都还没改；S2-a 同口径）
+                    for (var i = 0; i < targets.Length; i++)
+                    {
+                        if (!File.Exists(targets[i])) continue;
+                        var archive = _history.Archive(sides[i], v.RelPath);
+                        if (!archive.Ok)
+                            throw new IOException($"历史存档失败，为保护当前版本未还原：{archive.Error}");
+                    }
+
+                    // 备份现有内容（回滚用）后落位：两端都成功才算还原成功
+                    for (var i = 0; i < targets.Length; i++)
+                    {
+                        if (!File.Exists(targets[i])) continue;
+                        oldStates[i] = (true, File.GetLastWriteTimeUtc(targets[i]));
+                        File.Copy(targets[i], backups[i], overwrite: true);
+                    }
+                    for (var i = 0; i < targets.Length; i++)
+                    {
+                        File.Move(tmps[i], targets[i], overwrite: true);
+                        moved[i] = true;
+                        File.SetLastWriteTimeUtc(targets[i], mtimeUtc);
+                    }
+                    for (var i = 0; i < targets.Length; i++)
+                        affected.Add(Exec.AffectedWrite.Written(targets[i], bytes, mtimeUtc));
+                }
+                catch (Exception ex)
+                {
+                    // 已落位的一端回滚到原内容：不能出现「本地还原了、远程没还原」的半截状态
+                    // （单向 ToLocal 下目标端本地改动会被忽略，两端会长期不一致）
+                    string? rollbackError = null;
+                    for (var i = 0; i < targets.Length; i++)
+                    {
+                        if (!moved[i]) continue;
+                        try
+                        {
+                            if (oldStates[i].Existed)
+                            {
+                                MakeRestoreTargetWritable(targets[i]);
+                                File.Move(backups[i], targets[i], overwrite: true);
+                                File.SetLastWriteTimeUtc(targets[i], oldStates[i].MtimeUtc);
+                            }
+                            else
+                            {
+                                if (File.Exists(targets[i])) File.Delete(targets[i]);
+                            }
+                        }
+                        catch (Exception rex)
+                        {
+                            rollbackError ??= $"{targets[i]}: {rex.Message}";
+                        }
+                    }
+                    if (rollbackError is not null)
+                        throw new IOException($"{ex.Message}；已落位一端回滚失败（{rollbackError}），当前内容仍保存在历史版本中", ex);
+                    throw;
                 }
                 finally
                 {
+                    // 失败不留半截（同步目录里不落临时文件/备份）
                     foreach (var tmp in tmps)
-                        TryDeleteFile(tmp);   // 失败不留半截（同步目录里不落临时文件）
+                        TryDeleteFile(tmp);
+                    foreach (var bak in backups)
+                        TryDeleteFile(bak);
                 }
                 _store.Upsert([new FileEntry(v.RelPath, bytes, mtimeUtc, IsDir: false)]);
                 records.Add(new Exec.SyncActionRecord(DateTime.UtcNow, "还原", "两端", v.RelPath, bytes, true,
@@ -1393,10 +1452,4 @@ public sealed class SyncTaskRunner : IDisposable
         _localWatcher = _remoteWatcher = null;
     }
 
-    private sealed class NullLogger : ISyncLogger
-    {
-        public void Info(string message) { }
-        public void Warn(string message) { }
-        public void Error(string message) { }
-    }
 }

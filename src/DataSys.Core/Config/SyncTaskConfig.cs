@@ -43,4 +43,49 @@ public sealed record SyncTaskConfig(
     /// <summary>增量同步（v2.0.0 S3，实验性）：事件触发的通道只重扫有变动的文件夹，周期对账/手动仍是全量。
     /// 默认关——大目录用户显式开启试用，稳定后再默认开。</summary>
     public bool IncrementalSync { get; init; } = false;
+
+    /// <summary>v2.0.2：record 自动相等对 ExcludePatterns 数组是引用比较——JSON 每次加载都产生新数组，
+    /// Reload 会误判所有任务都改过而全部重建。这里按数组内容比较（其余字段与 record 默认语义一致）。</summary>
+    public bool Equals(SyncTaskConfig? other)
+    {
+        if (ReferenceEquals(this, other)) return true;
+        if (other is null) return false;
+        return Name == other.Name
+               && Mode == other.Mode
+               && LocalPath == other.LocalPath
+               && RemotePath == other.RemotePath
+               && Enabled == other.Enabled
+               && (ExcludePatterns ?? []).AsSpan().SequenceEqual(other.ExcludePatterns ?? [])
+               && DebounceMs == other.DebounceMs
+               && PollIntervalSec == other.PollIntervalSec
+               && SpeedLimitKBps == other.SpeedLimitKBps
+               && VerifyAfterCopy == other.VerifyAfterCopy
+               && EnableHistory == other.EnableHistory
+               && HistoryMaxVersions == other.HistoryMaxVersions
+               && HistoryRetentionDays == other.HistoryRetentionDays
+               && HistoryMaxMB == other.HistoryMaxMB
+               && IncrementalSync == other.IncrementalSync;
+    }
+
+    public override int GetHashCode()
+    {
+        var h = new HashCode();
+        h.Add(Name);
+        h.Add(Mode);
+        h.Add(LocalPath);
+        h.Add(RemotePath);
+        h.Add(Enabled);
+        foreach (var pattern in ExcludePatterns ?? [])
+            h.Add(pattern, StringComparer.Ordinal);
+        h.Add(DebounceMs);
+        h.Add(PollIntervalSec);
+        h.Add(SpeedLimitKBps);
+        h.Add(VerifyAfterCopy);
+        h.Add(EnableHistory);
+        h.Add(HistoryMaxVersions);
+        h.Add(HistoryRetentionDays);
+        h.Add(HistoryMaxMB);
+        h.Add(IncrementalSync);
+        return h.ToHashCode();
+    }
 }

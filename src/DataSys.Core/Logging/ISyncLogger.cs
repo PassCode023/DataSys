@@ -7,6 +7,15 @@ public interface ISyncLogger
     void Error(string message);
 }
 
+/// <summary>不记录任何内容的空日志（未注入日志时的默认实现）。</summary>
+internal sealed class NullSyncLogger : ISyncLogger
+{
+    public static readonly NullSyncLogger Instance = new();
+    public void Info(string message) { }
+    public void Warn(string message) { }
+    public void Error(string message) { }
+}
+
 /// <summary>按天分文件的简易文本日志：logs/sync-yyyyMMdd.log，线程安全追加写。</summary>
 public sealed class FileSyncLogger(string logDir) : ISyncLogger
 {

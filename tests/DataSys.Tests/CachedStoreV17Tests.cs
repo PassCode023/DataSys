@@ -58,6 +58,28 @@ public class CachedStoreV17Tests
     }
 
     [Fact]
+    public void 重复Upsert同一路径_索引不累积_移除后范围查询不返回幽灵路径()
+    {
+        // v2.0.2：索引建好后，更新已有路径的 Upsert 仍会再追加一次子项；Remove 只移除第一份，
+        // 残留的重复项让 GetBaselinePathsUnder 把已删除的路径当现行条目返回（幽灵路径）
+        var db = Path.Combine(Path.GetTempPath(), $"datasync-cache-{Guid.NewGuid():N}.db");
+        using (var cached = new CachedStateStore(new SqliteStateStore(db)))
+        {
+            cached.LoadBaseline();
+            cached.Upsert([Entry("dir/f.txt")]);
+            Assert.Contains("dir/f.txt", cached.GetBaselinePathsUnder(["dir"]));   // 建目录索引
+
+            cached.Upsert([Entry("dir/f.txt")]);
+            cached.Upsert([Entry("dir/f.txt")]);
+            cached.Remove(["dir/f.txt"]);
+
+            Assert.DoesNotContain("dir/f.txt", cached.GetBaselinePathsUnder(["dir"]));
+        }
+        SqliteConnection.ClearAllPools();
+        File.Delete(db);
+    }
+
+    [Fact]
     public void 落库真实生效_新实例可见_重启语义不变()
     {
         var db = Path.Combine(Path.GetTempPath(), $"datasync-cache-{Guid.NewGuid():N}.db");

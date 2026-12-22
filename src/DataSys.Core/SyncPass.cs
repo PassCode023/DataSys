@@ -22,9 +22,6 @@ public sealed record SyncPassOptions
     /// <summary>同步限速（字节/秒）。null 或 ≤0 = 不限速。</summary>
     public long? SpeedLimitBytesPerSecond { get; init; }
 
-    /// <summary>限速器实例（Execute 内部创建，跨文件共享配额）。</summary>
-    public Exec.BandwidthPacer? Pacer { get; init; }
-
     /// <summary>取消令牌：任务停止/重载时中止进行中的通道（扫描/比对/执行逐段检查点）。</summary>
     public CancellationToken Cancel { get; init; }
 
@@ -337,15 +334,18 @@ public static class SyncPass
                 ? SyncExecutor.Execute(actions, localRoot, remoteRoot, store, options, baseline.Keys)
                 : null;
 
-            verifyLog.Add($"全量内容校验结束：一致 {hashVerified - unreadable.Count - actions.Count(a => a.Kind is ActionKind.ConflictLocalWins or ActionKind.ConflictRemoteWins)} 个、" +
-                          $"修复 {actions.Count(a => a.Kind is ActionKind.CopyToLocal or ActionKind.CopyToRemote)} 个、" +
-                          $"冲突 {actions.Count(a => a.Kind is ActionKind.ConflictLocalWins or ActionKind.ConflictRemoteWins)} 个" +
+            var repairedCount = actions.Count(a => a.Kind is ActionKind.CopyToLocal or ActionKind.CopyToRemote);
+            var conflictCount = actions.Count(a => a.Kind is ActionKind.ConflictLocalWins or ActionKind.ConflictRemoteWins);
+            // v2.0.2：一致数要同时扣掉未校验、修复与冲突——旧实现漏扣修复数，日志总数大于候选数
+            verifyLog.Add($"全量内容校验结束：一致 {hashVerified - unreadable.Count - repairedCount - conflictCount} 个、" +
+                          $"修复 {repairedCount} 个、" +
+                          $"冲突 {conflictCount} 个" +
                           (unreadable.Count > 0 ? $"、暂时读不了 {unreadable.Count} 个（可再次点击校验）" : ""));
             if (repaired is not null && repaired.Failures.Count > 0)
                 foreach (var f in repaired.Failures.Take(20))
                     verifyLog.Add($"修复失败 {f.Action.RelPath}：{f.Reason}");
 
-            var note = $"全量内容校验：{candidates.Count} 个候选，修复 {actions.Count(a => a.Kind is ActionKind.CopyToLocal or ActionKind.CopyToRemote)} 个" +
+            var note = $"全量内容校验：{candidates.Count} 个候选，修复 {repairedCount} 个" +
                        (unreadable.Count > 0 ? $"，{unreadable.Count} 个未校验" : "");
             // 常规通道里「暂时读不了」的文件必须带上（v2.0.1）：旧实现用校验清单覆盖了它——常规通道的
             // 未知文件从详情清单与待重试计数里消失，退避重试也不再武装，只能等下一次对账
@@ -370,8 +370,6 @@ public static class SyncPass
         }
     }
 
-    /// <summary>按范围裁剪条目：只留「范围目录本身或其后代」的条目（v2.0.1）。一趟遍历、祖先链上逐级查表，
-    /// 开销与条目数 × 路径深度成正比，不随范围目录个数增长。</summary>
     /// <summary>把「还有未完成工作」的路径所在的目录在两端标脏（v2.0.1）：失败的动作、读不了的文件。
     /// 与上面「全量扫描时读不出来的目录标脏」合起来是一条不变量：一轮通道结束后，凡是还有未完成工作的
     /// 目录都是脏的——下一轮增量通道必然回访。否则下一轮无关变动触发的增量通道本轮「零失败」，

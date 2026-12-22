@@ -49,6 +49,7 @@ public class VerifyContentTests
 
             Assert.Equal("AAAA", File.ReadAllText(Path.Combine(remote, "a.txt")));   // 修复：基线哈希归属本地 → 以本地为准
             Assert.Contains(result.LogEntries, l => l.Contains("全量内容校验"));
+            Assert.Contains(result.LogEntries, l => l.Contains("一致 0 个、修复 1 个、冲突 0 个"));   // v2.0.2：修复数不得被重复算进「一致」
             Assert.Contains("修复 1 个", result.ScanNote);
             Assert.Equal("AAAA", File.ReadAllText(Path.Combine(local, "a.txt")));   // 本地不受影响
             Assert.Equal(0, Directory.GetFiles(remote, "a.conflict-*.txt").Length);  // 基线能归属就不该产生冲突副本

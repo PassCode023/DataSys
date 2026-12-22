@@ -360,27 +360,10 @@ public sealed class TaskEditDialog : Form
             ? $"已存在同名任务「{name}」，请换一个任务名。"
             : null;
 
-    /// <summary>本地/远程路径配对校验（v1.8.1，纯函数）：两者相同或互相嵌套（含一个是另一个的
-    /// 子目录、以及一方是盘符根）时同步永不收敛/语义未定义，入口直接拦截。返回 null = 通过。</summary>
+    /// <summary>本地/远程路径配对校验（v2.0.2：判定下沉到 Core，与编排器启动校验同一份口径；
+    /// 保留本入口供界面与既有测试使用）。返回 null = 通过。</summary>
     internal static string? ValidatePathPair(string localPath, string remotePath)
-    {
-        string norm;
-        try
-        {
-            norm = Path.GetFullPath(localPath).TrimEnd('\\', '/');
-            var remote = Path.GetFullPath(remotePath).TrimEnd('\\', '/');
-            if (string.Equals(norm, remote, StringComparison.OrdinalIgnoreCase))
-                return "本地路径与远程路径不能相同，请选择两个不同的目录。";
-            if (remote.StartsWith(norm + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-                || norm.StartsWith(remote + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                return "本地路径与远程路径互相嵌套（一个是另一个的子目录），同步无法收敛，请选择两个独立的目录。";
-            return null;
-        }
-        catch (Exception)
-        {
-            return "路径格式无效，请检查本地与远程路径。";
-        }
-    }
+        => TaskConfigValidator.ValidatePathPair(localPath, remotePath);
 
     private void OnOk()
     {

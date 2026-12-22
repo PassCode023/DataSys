@@ -49,19 +49,43 @@ public sealed class SyncOrchestrator : IDisposable
         foreach (var config in configs)
         {
             if (!config.Enabled) continue;
-            // 重名防线（v1.8.1）：字典键冲突的第二个任务此前被静默跳过（连日志都没有），
-            // 用户看到「任务在列表里却永远不同步」。这里至少把事实写进日志；界面入口另有校验拦截。
-            if (!seen.Add(config.Name))
+            // v2.0.2：Core 统一校验（手写/损坏 tasks.json 不得绕过）——非法配置跳过并记日志，
+            // 不得因单个任务配置错误抛异常中断其余任务启动
+            var error = TaskConfigValidator.Validate(config);
+            if (error is not null)
             {
-                _log.Warn($"配置里有重名任务「{config.Name}」，只启动第一个，其余同名任务已忽略（请检查 tasks.json）");
+                _log.Warn($"任务「{config.Name}」配置无效，已跳过：{error}");
                 continue;
             }
-            lock (_gate)
+            var normalized = TaskConfigValidator.Normalize(config);
+            // 重名防线（v1.8.1）：字典键冲突的第二个任务此前被静默跳过（连日志都没有），
+            // 用户看到「任务在列表里却永远不同步」。这里至少把事实写进日志；界面入口另有校验拦截。
+            if (!seen.Add(normalized.Name))
             {
-                if (_runners.ContainsKey(config.Name)) continue;
-                var runner = CreateRunner(config);
-                _runners[config.Name] = runner;
-                runner.Start();
+                _log.Warn($"配置里有重名任务「{normalized.Name}」，只启动第一个，其余同名任务已忽略（请检查 tasks.json）");
+                continue;
+            }
+            SyncTaskRunner? created = null;
+            try
+            {
+                lock (_gate)
+                {
+                    if (_runners.ContainsKey(normalized.Name)) continue;
+                    created = CreateRunner(normalized);
+                    _runners[normalized.Name] = created;
+                    created.Start();
+                }
+            }
+            catch (Exception ex)
+            {
+                // 单任务启动失败（路径格式/状态库损坏等）只跳过该任务，其余照常
+                _log.Error($"任务「{normalized.Name}」启动失败，已跳过：{ex.Message}");
+                lock (_gate)
+                {
+                    if (created is not null && ReferenceEquals(_runners.GetValueOrDefault(normalized.Name), created))
+                        _runners.Remove(normalized.Name);
+                }
+                try { created?.Dispose(); } catch { /* 清理尽力而为 */ }
             }
         }
         _log.Info($"编排器启动：共 {configs.Count} 个任务，启用 {configs.Count(c => c.Enabled)} 个");
@@ -72,7 +96,16 @@ public sealed class SyncOrchestrator : IDisposable
     {
         List<SyncTaskConfig> configs;
         lock (_gate) configs = TaskConfigStore.Load(_configPath);
-        var activeNames = configs.Where(c => c.Enabled).Select(c => c.Name).ToHashSet();
+        // 只有通过校验的启用配置才算活跃（非法任务在 StartAll 里会跳过并记日志）；
+        // 归一化后再比较，避免手写越界值每次重载都被判「配置变了」
+        var latestByName = new Dictionary<string, SyncTaskConfig>(StringComparer.Ordinal);
+        foreach (var config in configs)
+        {
+            if (!config.Enabled) continue;
+            if (TaskConfigValidator.Validate(config) is not null) continue;
+            var normalized = TaskConfigValidator.Normalize(config);
+            latestByName.TryAdd(normalized.Name, normalized);
+        }
 
         // 停掉不再活跃的任务与需要重建的任务（配置内容变化也走重建，简单可靠）。
         // 锁内只摘除字典项（Find/Tasks 立即看不到它们），Dispose 放到锁外——
@@ -83,8 +116,7 @@ public sealed class SyncOrchestrator : IDisposable
             toDispose = [];
             foreach (var runner in _runners.Values.ToList())
             {
-                var latest = configs.FirstOrDefault(c => c.Name == runner.Name);
-                if (latest is null || !latest.Enabled || latest != runner.Config)
+                if (!latestByName.TryGetValue(runner.Name, out var latest) || latest != runner.Config)
                 {
                     _runners.Remove(runner.Name);
                     toDispose.Add(runner);

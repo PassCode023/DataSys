@@ -36,8 +36,9 @@ public sealed class CachedStateStore : IStateStore, IDisposable
             {
                 foreach (var e in entries)
                 {
+                    var existed = _cache.ContainsKey(e.RelPath);   // v2.0.2：更新已有键不得再往目录索引追加重复子项
                     _cache[e.RelPath] = e;   // 字典为 OrdinalIgnoreCase，大小写变体同键覆盖
-                    IndexAdd(e.RelPath);
+                    if (!existed) IndexAdd(e.RelPath);
                 }
             }
         }
@@ -106,7 +107,10 @@ public sealed class CachedStateStore : IStateStore, IDisposable
         if (_byDir is null) return;
         var parent = ParentDirOf(relPath);
         if (_byDir.TryGetValue(parent, out var list))
-            list.Remove(relPath);
+        {
+            list.RemoveAll(p => string.Equals(p, relPath, StringComparison.OrdinalIgnoreCase));
+            if (list.Count == 0) _byDir.Remove(parent);
+        }
     }
 
     private static string ParentDirOf(string relPath)
