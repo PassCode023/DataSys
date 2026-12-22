@@ -74,6 +74,7 @@ public class LayoutGateTests
         using var pick = DesignSize.Form(new FolderPickDialog());
         using var year = new YearRangeDialog();
         using var result = DesignSize.Form(new SyncResultForm());
+        using var uiError = DesignSize.Form(new UiError("示例错误", "文件被占用", "关闭程序后重试", "E-0001", "详情"));
 
         Assert.Equal(0, LayoutOverlapScanner.CountOverlaps(main));
         Assert.Equal(0, LayoutOverlapScanner.CountOverlaps(edit));
@@ -81,6 +82,7 @@ public class LayoutGateTests
         Assert.Equal(0, LayoutOverlapScanner.CountOverlaps(pick));
         Assert.Equal(0, LayoutOverlapScanner.CountOverlaps(year));
         Assert.Equal(0, LayoutOverlapScanner.CountOverlaps(result));
+        Assert.Equal(0, LayoutOverlapScanner.CountOverlaps(uiError));
     });
 
     // ---------- 文字截断门禁（v1.7.0 P2⑬：状态列「N 项待重试」截断从门禁眼皮下漏掉的教训） ----------
@@ -156,10 +158,11 @@ public class LayoutGateTests
             using var log = ScaleBy150(DesignSize.Form(new LogForm()));
             using var pick = ScaleBy150(DesignSize.Form(new FolderPickDialog()));
             using var year = ScaleBy150(DesignSize.Form(new YearRangeDialog()));
-            using var result = ScaleBy150(DesignSize.Form(new SyncResultForm()));
-            using var history = ScaleBy150(DesignSize.Form(new HistoryForm()));   // v1.9 新增窗体，纳入同一口径
+        using var result = ScaleBy150(DesignSize.Form(new SyncResultForm()));
+        using var history = ScaleBy150(DesignSize.Form(new HistoryForm()));   // v1.9 新增窗体，纳入同一口径
+        using var uiError = ScaleBy150(DesignSize.Form(new UiError("示例错误", "文件被占用", "关闭程序后重试", "E-0001", "详情")));
 
-            foreach (Form f in new Form[] { main, edit, log, pick, year, result, history })
+        foreach (Form f in new Form[] { main, edit, log, pick, year, result, history, uiError })
             {
                 var overlaps = LayoutOverlapScanner.Scan(f);
                 Assert.True(overlaps.Count == 0, $"{f.Text} 在 150% 缩放下出现 {overlaps.Count} 处重叠：{string.Join("; ", overlaps.Select(o => $"{o.Container}: [{o.ControlA}]×[{o.ControlB}]"))}");
@@ -257,6 +260,7 @@ public class LayoutGateTests
         using var pick = DesignSize.Form(new FolderPickDialog());
         using var year = new YearRangeDialog();
         using var result = DesignSize.Form(new SyncResultForm());
+        using var uiError = DesignSize.Form(new UiError("示例错误", "文件被占用", "关闭程序后重试", "E-0001", "详情"));
 
         Assert.Empty(LayoutOverlapScanner.ScanTruncations(main));
         Assert.Empty(LayoutOverlapScanner.ScanTruncations(edit));
@@ -264,6 +268,7 @@ public class LayoutGateTests
         Assert.Empty(LayoutOverlapScanner.ScanTruncations(pick));
         Assert.Empty(LayoutOverlapScanner.ScanTruncations(year));
         Assert.Empty(LayoutOverlapScanner.ScanTruncations(result));
+        Assert.Empty(LayoutOverlapScanner.ScanTruncations(uiError));
     });
 
     // ---------- 网格单元格截断（v1.7.2：冲突表「被替换的旧版」列被省略号截掉，门禁只查标签/按钮所以没查到） ----------

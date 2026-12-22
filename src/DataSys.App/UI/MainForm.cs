@@ -1,6 +1,7 @@
 using DataSys.App.Resources;
 using DataSys.Core.Config;
 using DataSys.Core.Exec;
+using DataSys.Core.Logging;
 using DataSys.Core.Model;
 using DataSys.Core.Runtime;
 
@@ -10,6 +11,7 @@ namespace DataSys.App.UI;
 public sealed class MainForm : Form
 {
     private readonly SyncOrchestrator? _orchestrator;
+    private readonly ISyncLogger? _log;   // v2.1 B4：错误弹窗走 UiError（编号写入同一引擎日志）
     private readonly System.Windows.Forms.Timer _refreshTimer = new() { Interval = 1000 };
 
     private readonly ListView _list = new();
@@ -83,16 +85,35 @@ public sealed class MainForm : Form
         Font = UiTheme.MonoFont,
         Height = 90,
     };
-    private readonly TextBox _detailFailures = new()
+    // v2.1 B4：失败卡片（摘要行 + 按钮行 + 三列网格：位置/原因/建议），替换旧红字长句文本框
+    private readonly Label _failureSummary = new()
     {
-        Multiline = true,
-        ReadOnly = true,
-        Dock = DockStyle.Fill,
-        ScrollBars = ScrollBars.Vertical,
-        Font = UiTheme.MonoFont,
+        Text = "",
+        AutoSize = false,
+        Height = 24,
+        Dock = DockStyle.Top,
+        TextAlign = ContentAlignment.MiddleLeft,
+        Padding = new Padding(10, 2, 0, 0),
         ForeColor = UiTheme.Error,
-        Height = 70,
+        AutoEllipsis = true,
+        Visible = false,
     };
+    private readonly DataGridView _failureGrid = new()
+    {
+        Dock = DockStyle.Fill,
+        Height = 104,
+        ReadOnly = true,
+        AllowUserToAddRows = false,
+        AllowUserToDeleteRows = false,
+        AllowUserToResizeRows = false,
+        RowHeadersVisible = false,
+        MultiSelect = false,
+        SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+        AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+        BorderStyle = BorderStyle.None,
+        Visible = false,
+    };
+    private string _failureSig = "";
     // 「重新扫描同步」按钮（v1.7.5）：详情面板跟随的任务本轮有读不出来的目录/失败动作时出现，
     // 点一下立即重跑一轮完整同步（不等自动重试）。独占一行、紧贴红色提示框上方；整行随可见性塌缩，
     // 没有问题时不占高度。不与详情头部同行：头部是单行定高标签，再让出按钮宽度文字只会更早省略
@@ -127,9 +148,10 @@ public sealed class MainForm : Form
     private bool _firstRestore = true;
     private List<SyncTaskConfig> _configs = [];   // 配置缓存：只在保存/重载时读盘，每秒刷新不碰 tasks.json
 
-    public MainForm(SyncOrchestrator? orchestrator = null)
+    public MainForm(SyncOrchestrator? orchestrator = null, ISyncLogger? log = null)
     {
         _orchestrator = orchestrator;
+        _log = log;
         _checkedNames = LoadCheckedNames();
 
         Text = $"DataSys 文件同步 v{AppInfo.DisplayVersion}";
@@ -158,6 +180,21 @@ public sealed class MainForm : Form
         // 行高自适应只对屏幕上看得见的行做：AllCells 模式下每加一行都要把已有行全部重算一遍，
         // 实测 1 万行绑定要 9.4 秒、界面全程卡死（DisplayedCells：1 万行不到 1 秒）
         _conflictGrid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.DisplayedCells;
+
+        // 失败卡片三列：位置 / 原因 / 建议（列宽/折行/行高口径同冲突表）
+        _failureGrid.Columns.Add("loc", "位置");
+        _failureGrid.Columns.Add("reason", "原因");
+        _failureGrid.Columns.Add("advice", "建议");
+        _failureGrid.Columns["loc"]!.FillWeight = 26;
+        _failureGrid.Columns["reason"]!.FillWeight = 37;
+        _failureGrid.Columns["advice"]!.FillWeight = 37;
+        _failureGrid.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+        _failureGrid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.DisplayedCells;
+        _failureGrid.CellFormatting += (_, e) =>
+        {
+            if (e.Value is string text && e.DesiredType == typeof(string))
+                e.Value = GridText.BreakLongRuns(text, _failureGrid.Columns[e.ColumnIndex].Width, _failureGrid.Font);
+        };
 
         // 顶部工具条。v1.9 起允许换行（WrapContents=true）：按钮加到 9 个后，最小 720 宽下
         // 排不下会整行裁掉尾部按钮（FlowLayout 不换行且门禁对它失明）；换行只是多占一行，绝不出裁切
@@ -197,11 +234,11 @@ public sealed class MainForm : Form
         var status = new StatusStrip();
         status.Items.Add(_statusLabel);
 
-        // 实时进度详情面板（Dock Bottom，选中任务即显示；v2.1 B3 行序：
-        // 标题→进度条→进度信息→当前项→冲突表→最近操作→重新扫描同步→失败）
+        // 实时进度详情面板（Dock Bottom，选中任务即显示；v2.1 行序：
+        // 标题→进度条→进度信息→当前项→冲突表→最近操作→失败摘要→按钮行→失败网格）
         var detailPanel = new TableLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, ColumnCount = 1 };
         detailPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (var i = 0; i < 8; i++) detailPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (var i = 0; i < 9; i++) detailPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         _rescanRow.Controls.Add(_btnRescan);
         detailPanel.Controls.Add(_detailHeader, 0, 0);
         detailPanel.Controls.Add(_detailBar, 0, 1);
@@ -209,8 +246,9 @@ public sealed class MainForm : Form
         detailPanel.Controls.Add(_detailCurrent, 0, 3);
         detailPanel.Controls.Add(_conflictGrid, 0, 4);
         detailPanel.Controls.Add(_detailLog, 0, 5);
-        detailPanel.Controls.Add(_rescanRow, 0, 6);
-        detailPanel.Controls.Add(_detailFailures, 0, 7);
+        detailPanel.Controls.Add(_failureSummary, 0, 6);
+        detailPanel.Controls.Add(_rescanRow, 0, 7);
+        detailPanel.Controls.Add(_failureGrid, 0, 8);
 
         Controls.Add(_list);
         Controls.Add(detailPanel);
@@ -241,8 +279,7 @@ public sealed class MainForm : Form
             catch (Exception ex)
             {
                 _autostart.Checked = !_autostart.Checked;   // 回滚勾选态
-                MessageBox.Show(this, FailureText.Notice("设置开机自启失败", ex), "错误",
-                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+                UiError.Show(this, _log, "设置开机自启失败", ex);
             }
         };
         _list.DoubleClick += (_, _) => EditSelected();
@@ -344,8 +381,7 @@ public sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, FailureText.Notice("任务已保存，但启动失败", ex) + "\n\n请点顶部「查看日志」查看详情。",
-                "启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            UiError.Show(this, _log, "任务已保存，但启动失败", ex);
         }
         finally
         {
@@ -555,7 +591,8 @@ public sealed class MainForm : Form
             restoreTrigger: runner is null ? null : (folder, asOf) => runner.TryRestoreHistory(folder, asOf),   // v2.0.0 S2-c：文件夹时间点还原交通道串行执行
             restoreVersionTrigger: runner is null ? null : v => runner.TryRestoreVersion(v),   // v2.0.1：单版本还原同一条路径
             restoreInProgress: runner is null ? null : () => runner.IsRestorePendingOrRunning,   // v2.0.3：按钮切成「取消还原」
-            cancelRestoreTrigger: runner is null ? null : () => runner.TryCancelRestore()));
+            cancelRestoreTrigger: runner is null ? null : () => runner.TryCancelRestore(),
+            log: _log));
     }
 
     /// <summary>全量内容校验（v2.0.0 S4，仅手动触发）：确认代价后交通道执行——把两端元数据一致的
@@ -609,8 +646,7 @@ public sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, FailureText.Notice("保存任务配置失败，任务未变更", ex),
-                "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            UiError.Show(this, _log, "保存任务配置失败，任务未变更", ex);
             LoadConfigs();   // 回读磁盘现状：缓存不得停留在未写成功的清单上
             return false;
         }
@@ -820,13 +856,15 @@ public sealed class MainForm : Form
     /// <summary>冲突表网格（测试访问行数据与可见性）。</summary>
     internal DataGridView ConflictGrid => _conflictGrid;
 
-    /// <summary>日志框/失败框可见性（测试断言空块折叠）。</summary>
+    /// <summary>日志框/失败卡片可见性（测试断言空块折叠）。</summary>
     internal bool DetailLogVisible => _detailLog.Visible;
 
-    internal bool DetailFailuresVisible => _detailFailures.Visible;
+    internal bool DetailFailuresVisible => _failureGrid.Visible;
 
-    /// <summary>失败提示框文本（测试断言读不出来的目录清单）。</summary>
-    internal string DetailFailuresText => _detailFailures.Text;
+    /// <summary>v2.1 B4：失败卡片摘要与网格（测试断言行数据）。</summary>
+    internal string FailureSummaryText => _failureSummary.Text;
+
+    internal DataGridView FailureGrid => _failureGrid;
 
     /// <summary>「重新扫描同步」按钮可见性：有读不出来的目录/失败动作、且当前不在同步中。</summary>
     internal bool RescanButtonVisible => _rescanRow.Visible;
@@ -1070,8 +1108,9 @@ public sealed class MainForm : Form
                 _detailInfo.Text = "";
                 _detailBar.Visible = false;
                 _detailLog.Visible = false;
+                _failureSummary.Visible = false;
+                _failureGrid.Visible = false;
                 _rescanRow.Visible = false;
-                _detailFailures.Visible = false;
                 return;
             }
             _detailHeader.Text = "勾选上方任务查看实时进度";
@@ -1079,8 +1118,9 @@ public sealed class MainForm : Form
             _detailInfo.Text = "";
             _detailBar.Visible = false;
             _detailLog.Visible = false;      // 空块折叠：不占面板高度（对齐冲突表做法）
+            _failureSummary.Visible = false;
+            _failureGrid.Visible = false;
             _rescanRow.Visible = false;
-            _detailFailures.Visible = false;
             return;
         }
 
@@ -1230,45 +1270,64 @@ public sealed class MainForm : Form
         }
         if (conflicts.Count == 0) _boundConflicts = null;
 
-        var failText = FailureBoxText(live);
-        _detailFailures.Visible = failText.Length > 0;   // 空块折叠
-        if (_detailFailures.Text != failText)
-            _detailFailures.Text = failText;
+        // v2.1 B4：失败卡片——摘要行 + 按钮行 + 三列网格（位置/原因/建议），空块折叠
+        var failureRows = BuildFailureCardRows(live, out var hiddenFailures);
+        var summaryText = BuildFailureSummary(live);
+        _failureSummary.Visible = failureRows.Count > 0;
+        if (_failureSummary.Text != summaryText) _failureSummary.Text = summaryText;
+        _failureGrid.Visible = failureRows.Count > 0;
+        var failureSig = string.Join("§", failureRows.Select(r => $"{r.Location}|{r.Reason}|{r.Advice}")) + $"#{hiddenFailures}";
+        if (failureSig != _failureSig)
+        {
+            _failureSig = failureSig;
+            _failureGrid.Rows.Clear();
+            foreach (var row in failureRows)
+                _failureGrid.Rows.Add(row.Location, row.Reason, row.Advice);
+            if (hiddenFailures > 0)
+                _failureGrid.Rows.Add($"另有 {hiddenFailures} 个", "未在列表中显示", "完整内容见日志文件");
+        }
         // v2.0.3：最近一次还原有失败文件时按钮变成「重试还原」（失败清单可能被后续无关轮次清空，
         // 但失败还原仍可重试）；同步进行中不显示——通道进行中的点击只会排到收尾之后，看着像没反应
         var retryRestore = runner.HasFailedRestoreToRetry;
         _btnRescan.Text = RescanButtonText(retryRestore);
-        _rescanRow.Visible = (failText.Length > 0 || retryRestore) && status.State != SyncTaskState.Syncing;
+        _rescanRow.Visible = (failureRows.Count > 0 || retryRestore) && status.State != SyncTaskState.Syncing;
     }
 
-    /// <summary>红色提示框的文本：读不出来的目录在前（整段子树本轮没处理，比单个动作失败面更大），
-    /// 暂时读不了的文件次之（被占用等，按未知保护），失败动作在后；都没有时返回空串（空块折叠）。
-    /// WinForms 文本框内换行必须是 CRLF（裸 LF 不换行）。</summary>
-    internal static string FailureBoxText(LiveProgress live)
+    /// <summary>v2.1 B4：失败卡片的一行（位置 / 原因 / 建议）。</summary>
+    internal sealed record FailureCardRow(string Location, string Reason, string Advice);
+
+    /// <summary>失败卡片数据源（纯函数）：读不出来的目录在前（整段子树未处理面更大），暂时读不了的文件
+    /// 次之，失败动作在后；最多 200 行，超出部分经 <paramref name="hidden"/> 返回。</summary>
+    internal static List<FailureCardRow> BuildFailureCardRows(LiveProgress live, out int hidden, int maxRows = 200)
     {
-        var lines = new List<string>();
-        var scanErrors = live.ScanErrors ?? [];
-        if (scanErrors.Count > 0)
-        {
-            var hint = string.IsNullOrEmpty(live.NextRetryHint) ? "" : live.NextRetryHint + "。";
-            lines.Add($"以下 {scanErrors.Count} 个目录读不出来，已跳过（它们下面的文件这一轮没有同步，其余文件不受影响）。" +
-                      $"{hint}问题解决后也可以点「重新扫描同步」立即重来：");
-            lines.AddRange(scanErrors.Select(e => $"【{(e.OnLocalSide ? "本地" : "远程")}】{e.RelPath} — {e.Reason}"));
-        }
-        var unknownFiles = live.UnknownFiles ?? [];
-        if (unknownFiles.Count > 0)
-        {
-            lines.Add($"以下 {unknownFiles.Count} 个文件暂时读不了（被占用等），这一轮没有同步、基线未动，稍后自动重试：");
-            lines.AddRange(unknownFiles.Take(20));
-            if (unknownFiles.Count > 20)
-                lines.Add($"……另有 {unknownFiles.Count - 20} 个");
-        }
-        if (live.Failures.Count > 0)
-        {
-            lines.Add("以下动作暂未完成，已自动重试（5秒→15秒→45秒→5分钟封顶）：" + live.NextRetryHint);
-            lines.AddRange(live.Failures.Select(f => $"{f.Action.RelPath} — {f.Reason}"));
-        }
-        return string.Join(Environment.NewLine, lines);
+        var rows = new List<FailureCardRow>();
+        foreach (var e in live.ScanErrors ?? [])
+            rows.Add(new FailureCardRow(
+                $"【{(e.OnLocalSide ? "本地" : "远程")}】{e.RelPath}",
+                e.Reason,
+                "检查该目录的访问权限与网络盘连接，恢复后自动重试；也可点『重新扫描同步』立即重试"));
+        foreach (var path in live.UnknownFiles ?? [])
+            rows.Add(new FailureCardRow(
+                path,
+                "文件暂时读不了（被占用等），本轮未同步、基线未动",
+                "关闭正在使用该文件的程序，稍后自动重试"));
+        foreach (var f in live.Failures)
+            rows.Add(new FailureCardRow(
+                f.Action.RelPath,
+                f.Reason,
+                f.Advice ?? "点『打开日志目录』查看详情，排除后点『重新扫描同步』"));
+        hidden = Math.Max(0, rows.Count - maxRows);
+        if (hidden > 0) rows = rows.Take(maxRows).ToList();
+        return rows;
+    }
+
+    /// <summary>失败卡片摘要行（纯函数）：⚠ N 项待处理 · 下次自动重试提示。</summary>
+    internal static string BuildFailureSummary(LiveProgress live)
+    {
+        var total = (live.ScanErrors?.Count ?? 0) + (live.UnknownFiles?.Count ?? 0) + live.Failures.Count;
+        if (total == 0) return "";
+        var hint = string.IsNullOrEmpty(live.NextRetryHint) ? "" : " · " + live.NextRetryHint;
+        return $"⚠ {total} 项待处理{hint}";
     }
 
     /// <summary>把一批冲突填进冲突表。每轮同步最多绑定一次（引用不变不重绑，见 UpdateDetailsCore）。</summary>

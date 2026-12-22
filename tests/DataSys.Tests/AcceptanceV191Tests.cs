@@ -35,7 +35,7 @@ public class AcceptanceV191Tests
             log.Show();
             Application.DoEvents();
 
-            var box = Assert.Single(log.Controls.OfType<TextBox>());
+            var box = log.ContentBox;   // v2.1 B4：正文改为 RichTextBox（保留折行语义）
             box.Text = new string('x', 400);   // 无空格长串：日志里的路径/文件名就是这种，折行必须按字符断
             Application.DoEvents();
 

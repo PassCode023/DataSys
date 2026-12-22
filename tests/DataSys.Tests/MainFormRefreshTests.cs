@@ -347,6 +347,8 @@ public class MainFormRefreshTests
 
                     Assert.True(main.DetailFailuresVisible, "有失败动作时失败框必须可见");
                     Assert.True(main.DetailLogVisible, "有动作日志时日志框必须可见");
+                    var adviceCell = main.FailureGrid.Rows[0].Cells[2].FormattedValue?.ToString();
+                    Assert.Contains("关闭正在使用该文件的程序", adviceCell);   // v2.1 B4：失败动作自带可行动建议
 
                     lockStream.Dispose();   // 解锁 → 重试节奏（5 秒）内补拷成功 → 失败清零
 
@@ -374,10 +376,10 @@ public class MainFormRefreshTests
 
     // ---------- v1.7.5：扫描错误（读不出来的目录）不阻塞同步 + 「重新扫描同步」 ----------
 
-    /// <summary>提示框是用户判断「出了什么事、哪些没同步、接下来怎么办」的唯一入口：
-    /// 第一行给总数与处置方式（已跳过、其余照常、会自动重试、可手动重来），逐条写明哪一端、哪个目录、什么原因。</summary>
+    /// <summary>v2.1 B4：失败卡片数据源（位置/原因/建议三列）——读不出来的目录在前、未知文件次之、
+    /// 失败动作在后；摘要行给出总数与下次重试提示；空时折叠。</summary>
     [Fact]
-    public void 提示框文本_读不出来的目录在前_失败动作在后_都没有则为空()
+    public void 失败卡片行_目录在前未知文件次之失败动作在后_摘要与上限()
     {
         var scan = new LiveProgress(SyncProgressPhase.Idle, 0, 0, null, [],
             [], NextRetryHint: "失败动作将于 5 秒后自动重试（退避节奏 5秒→15秒→45秒→5分钟）",
@@ -387,51 +389,63 @@ public class MainFormRefreshTests
                 new ScanError("本地库", OnLocalSide: true, Reason: @"网络错误：C:\本地库"),
             ]);
 
-        var lines = MainForm.FailureBoxText(scan).Split(Environment.NewLine);
-        Assert.StartsWith("以下 2 个目录读不出来，已跳过", lines[0]);   // 总数与处置方式在第一行
-        Assert.Contains("其余文件", lines[0]);
-        Assert.Contains("重新扫描同步", lines[0]);                     // 告诉用户可以手动重来
-        Assert.Contains(@"【远程】vault — 没有访问权限：Z:\vault", lines);
-        Assert.Contains(@"【本地】本地库 — 网络错误：C:\本地库", lines);  // 哪一端、哪个目录、什么原因
-        Assert.DoesNotContain("以下动作暂未完成", lines);              // 没有失败动作时不出现那一段
+        var rows = MainForm.BuildFailureCardRows(scan, out var hidden);
+        Assert.Equal(2, rows.Count);
+        Assert.Equal(0, hidden);
+        Assert.Equal("【远程】vault", rows[0].Location);
+        Assert.Equal(@"没有访问权限：Z:\vault", rows[0].Reason);
+        Assert.Contains("重新扫描同步", rows[0].Advice);
+        Assert.Equal("【本地】本地库", rows[1].Location);
+        Assert.Equal(
+            "⚠ 2 项待处理 · 失败动作将于 5 秒后自动重试（退避节奏 5秒→15秒→45秒→5分钟）",
+            MainForm.BuildFailureSummary(scan));
 
-        var both = MainForm.FailureBoxText(scan with
+        var both = MainForm.BuildFailureCardRows(scan with
         {
             Failures = [new FailedAction(new ActionItem(ActionKind.CopyToRemote, "a.txt", null), "被占用")],
-        }).Split(Environment.NewLine);
-        Assert.True(Array.FindIndex(both, l => l.Contains("目录读不出来"))
-                    < Array.FindIndex(both, l => l.StartsWith("以下动作暂未完成")));   // 整段子树未处理的排在前面
-        Assert.Contains("a.txt — 被占用", both);
+        }, out _);
+        Assert.Equal(3, both.Count);
+        Assert.Equal("a.txt", both[2].Location);   // 整段子树未处理的排在前面
+        Assert.Equal("被占用", both[2].Reason);
+        Assert.Contains("打开日志目录", both[2].Advice);   // 旧失败动作无建议时回退通用建议
 
-        Assert.Equal("", MainForm.FailureBoxText(LiveProgress.Empty));                 // 没有问题 → 空块折叠
-        Assert.Equal("", MainForm.FailureBoxText(scan with { ScanErrors = [], NextRetryHint = "" }));
+        Assert.Empty(MainForm.BuildFailureCardRows(LiveProgress.Empty, out hidden));
+        Assert.Equal("", MainForm.BuildFailureSummary(LiveProgress.Empty));
+
+        var many = new LiveProgress(SyncProgressPhase.Idle, 0, 0, null, [],
+            Enumerable.Range(0, 205)
+                .Select(i => new FailedAction(new ActionItem(ActionKind.CopyToRemote, $"f{i}.txt", null), "被占用"))
+                .ToList());
+        var capped = MainForm.BuildFailureCardRows(many, out hidden);
+        Assert.Equal(200, capped.Count);
+        Assert.Equal(5, hidden);   // 上限 200 行，尾行「另有 N 个」由 UI 追加
     }
 
-    /// <summary>v1.9：哈希/内容裁决暂时读不了的文件（被占用等）此前只写文件日志——任务行永远
-    /// 绿箭、界面零提示，用户完全看不见这一轮还有什么没同步。现在上行红框（目录之后、失败动作之前）。</summary>
+    /// <summary>v1.9：哈希/内容裁决暂时读不了的文件（被占用等）上行到失败卡片（目录之后、失败动作之前）。</summary>
     [Fact]
-    public void 红框_暂时读不了的文件_数量处置方式与清单完整呈现()
+    public void 失败卡片行_暂时读不了的文件_带原因与建议()
     {
         var live = new LiveProgress(SyncProgressPhase.Idle, 0, 0, null, [], [],
             NextRetryHint: "将于 15 秒后自动重试（退避节奏 5秒→15秒→45秒→5分钟）",
             UnknownFiles: ["占用中.docx", "被锁.bin"]);
 
-        var lines = MainForm.FailureBoxText(live).Split(Environment.NewLine);
-        Assert.StartsWith("以下 2 个文件暂时读不了（被占用等），这一轮没有同步、基线未动，稍后自动重试：", lines[0]);
-        Assert.Contains("占用中.docx", lines);
-        Assert.Contains("被锁.bin", lines);
-        Assert.DoesNotContain("以下动作暂未完成", lines);   // 没有失败动作时不出现那一段
+        var rows = MainForm.BuildFailureCardRows(live, out _);
+        Assert.Equal(2, rows.Count);
+        Assert.Equal("占用中.docx", rows[0].Location);
+        Assert.Contains("暂时读不了", rows[0].Reason);
+        Assert.Contains("关闭正在使用该文件的程序", rows[0].Advice);
+        Assert.Equal("被锁.bin", rows[1].Location);
 
         // 与目录/失败动作同框时顺序：目录 → 未知文件 → 失败动作
-        var all = MainForm.FailureBoxText(live with
+        var all = MainForm.BuildFailureCardRows(live with
         {
             ScanErrors = [new ScanError("vault", false, "网络错误")],
             Failures = [new FailedAction(new ActionItem(ActionKind.CopyToRemote, "a.txt", null), "被占用")],
-        }).Split(Environment.NewLine);
-        var iDir = Array.FindIndex(all, l => l.Contains("目录读不出来"));
-        var iUnknown = Array.FindIndex(all, l => l.Contains("文件暂时读不了"));
-        var iFail = Array.FindIndex(all, l => l.StartsWith("以下动作暂未完成"));
-        Assert.True(iDir < iUnknown && iUnknown < iFail, "红框顺序应为 目录 → 未知文件 → 失败动作");
+        }, out _);
+        Assert.Equal(4, all.Count);
+        Assert.Equal("【远程】vault", all[0].Location);
+        Assert.Equal("占用中.docx", all[1].Location);
+        Assert.Equal("a.txt", all[3].Location);
     }
 
     /// <summary>v1.9：轮摘要的待重试计数必须包含暂时读不了的文件——任务行橙色「N 项待重试」
@@ -495,8 +509,13 @@ public class MainFormRefreshTests
                     main.UpdateDetails();
 
                     Assert.True(main.DetailFailuresVisible);
-                    Assert.Contains("1 个目录读不出来", main.DetailFailuresText);
-                    Assert.Contains("【远程】locked", main.DetailFailuresText);
+                    Assert.Contains("⚠ 1 项待处理", main.FailureSummaryText);
+                    Assert.True(main.FailureGrid.Rows.Count >= 1, "失败卡片应有数据行");
+                    var card = main.FailureGrid.Rows[0].Cells.Cast<DataGridViewCell>()
+                        .Select(c => c.FormattedValue?.ToString()).ToArray();
+                    Assert.Equal("【远程】locked", card[0]);
+                    Assert.Contains("locked", card[1]);
+                    Assert.Contains("重新扫描同步", card[2]);
                     Assert.True(main.RescanButtonVisible, "有问题时应给出「重新扫描同步」按钮");
                     Assert.Equal("等待文件变化（1 项待重试）", main.TaskList.Items[0].SubItems[4].Text);
                     Assert.Equal(MainForm.RetryOrange, main.TaskList.Items[0].ForeColor);

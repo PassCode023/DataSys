@@ -1,4 +1,5 @@
 using DataSys.Core.History;
+using DataSys.Core.Logging;
 using HistoryVersion = DataSys.Core.History.HistoryStore.HistoryVersion;
 
 namespace DataSys.App.UI;
@@ -57,6 +58,7 @@ public sealed class HistoryForm : Form
     private readonly Func<bool>? _restoreInProgress;
     /// <summary>取消排队中/执行中的还原（v2.0.3）。</summary>
     private readonly Func<bool>? _cancelRestoreTrigger;
+    private readonly ISyncLogger? _log;   // v2.1 B4：错误弹窗编号写入引擎日志
     private readonly System.Windows.Forms.Timer _restoreStateTimer = new() { Interval = 500 };
     private HistoryStore _store = null!;
 
@@ -99,7 +101,8 @@ public sealed class HistoryForm : Form
         Func<string, DateTime, bool>? restoreTrigger = null,
         Func<HistoryVersion, bool>? restoreVersionTrigger = null,
         Func<bool>? restoreInProgress = null,
-        Func<bool>? cancelRestoreTrigger = null)
+        Func<bool>? cancelRestoreTrigger = null,
+        ISyncLogger? log = null)
     {
         _localRoot = localRoot;
         _remoteRoot = remoteRoot;
@@ -107,6 +110,7 @@ public sealed class HistoryForm : Form
         _restoreVersionTrigger = restoreVersionTrigger;
         _restoreInProgress = restoreInProgress;
         _cancelRestoreTrigger = cancelRestoreTrigger;
+        _log = log;
 
         Text = string.IsNullOrEmpty(taskName) ? "历史版本" : $"历史版本：{taskName}";
         FormBorderStyle = FormBorderStyle.Sizable;
@@ -370,8 +374,7 @@ public sealed class HistoryForm : Form
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, FailureText.Notice("打开文件夹失败", ex), "错误",
-                MessageBoxButtons.OK, MessageBoxIcon.Error);
+            UiError.Show(this, _log, "打开文件夹失败", ex);
         }
     }
 
@@ -402,8 +405,7 @@ public sealed class HistoryForm : Form
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, FailureText.Notice("另存失败", ex), "错误",
-                MessageBoxButtons.OK, MessageBoxIcon.Error);
+            UiError.Show(this, _log, "另存失败", ex);
         }
     }
 

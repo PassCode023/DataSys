@@ -4,8 +4,8 @@ using DataSys.Core.State;
 
 namespace DataSys.Core.Exec;
 
-/// <summary>单条动作执行失败信息。</summary>
-public sealed record FailedAction(ActionItem Action, string Reason);
+/// <summary>单条动作执行失败信息。v2.1 B4：Advice = 面向用户的「怎么办」（可选，源兼容）。</summary>
+public sealed record FailedAction(ActionItem Action, string Reason, string? Advice = null);
 
 /// <summary>
 /// 一条「引擎亲手写入/删除」的记录（回声抑制用）：除路径外还带期望的落盘元数据。
@@ -276,7 +276,7 @@ public static class SyncExecutor
                             }
                             catch (Exception ex)
                             {
-                                failed = new FailedAction(action, DescribeFailure(ex));
+                                failed = new FailedAction(action, DescribeFailure(ex), DescribeAdvice(ex));
                                 lock (failures)
                                 {
                                     failures.Add(failed);
@@ -352,7 +352,7 @@ public static class SyncExecutor
                 }
                 catch (Exception ex)
                 {
-                    var failed = new FailedAction(action, DescribeFailure(ex));
+                    var failed = new FailedAction(action, DescribeFailure(ex), DescribeAdvice(ex));
                     failures.Add(failed);
                     log.Add($"失败 删除（{SideName(action.Kind)}）{action.RelPath}：{DescribeFailure(ex)}");
                     records.Add(new SyncActionRecord(DateTime.UtcNow, "删除", SideName(action.Kind), action.RelPath, 0, false, DescribeFailure(ex),
@@ -602,6 +602,28 @@ public static class SyncExecutor
         return path is null ? known : $"{known}：{path}";
     }
 
+    /// <summary>
+    /// v2.1 B4：面向用户的「怎么办」——按既有 HResult 表给出可行动建议（DescribeFailure 只答为什么）。
+    /// </summary>
+    public static string DescribeAdvice(Exception ex)
+    {
+        var advice = ex.HResult switch
+        {
+            SharingViolation or LockViolation => "关闭正在使用该文件的程序，稍后自动重试，或点『重新扫描同步』立即重试",
+            AccessDenied => "检查文件只读属性与共享权限，或用管理员身份运行",
+            PathTooLongCode => "缩短文件或文件夹路径后重试",
+            DiskFull => "清理磁盘空间后自动重试",
+            InvalidDrive or NotReady or BadNetPath or NetNameDeleted or UnexpectedNetworkError
+                => "检查网络盘或共享连接，恢复后自动重试",
+            FileCorrupt => "检查磁盘或文件完整性后重试",
+            _ => null,
+        };
+        if (advice is not null) return advice;
+        if (ex is DirectoryNotFoundException or FileNotFoundException)
+            return "检查路径是否存在或网络盘是否已连接，恢复后重新扫描";
+        return "点『打开日志目录』查看详情，排除后点『重新扫描同步』";
+    }
+
     /// <summary>系统英文消息里第一段单引号内的内容（通常是出问题的路径）；没有引号则返回 null。</summary>
     private static string? QuotedSegment(string message)
     {
@@ -631,7 +653,7 @@ public static class SyncExecutor
     private static void RecordFailure(ActionItem action, Exception ex, List<string> log,
         List<SyncActionRecord> records, List<FailedAction> failures, Action<string?, string?, FailedAction?> report)
     {
-        var failed = new FailedAction(action, DescribeFailure(ex));
+        var failed = new FailedAction(action, DescribeFailure(ex), DescribeAdvice(ex));
         failures.Add(failed);
         log.Add(FailureLine(action, ex));
         records.Add(FailureRecord(action, ex));

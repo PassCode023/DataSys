@@ -88,7 +88,7 @@ public class UiThemeV21Tests
     }
 
     [Fact]
-    public void 七个交付窗体构造函数都显式应用主题字体()
+    public void 八个交付窗体构造函数都显式应用主题字体()
     {
         LayoutGateTests.StaRun(() =>
         {
@@ -101,6 +101,7 @@ public class UiThemeV21Tests
                          new YearRangeDialog(),
                          DesignSize.Form(new SyncResultForm()),
                          DesignSize.Form(new HistoryForm()),
+                         DesignSize.Form(new UiError("示例错误", "原因", "建议", "E-0001", "详情")),
                      })
             {
                 using (form)

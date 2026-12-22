@@ -68,6 +68,8 @@ static class Program
         using var year = new YearRangeDialog();
         using var result = new SyncResultForm();
         using var history = new HistoryForm();
+        using var uiError = new UiError("示例错误：保存失败", "文件正被其他程序占用", "关闭占用程序后重试", "E-0001",
+            "编号：E-0001\n标题：示例错误\n（门禁样例详情）");
 
         // 门禁按「设计尺寸」渲染：默认与最小尺寸（能否放进常见小屏另由 size_overflow_count 对照
         // 1280×688 预算检查）。Windows 默认把窗口大小限制在屏幕的最大跟踪尺寸内——显示器休眠、
@@ -75,7 +77,7 @@ static class Program
         //（v2.0.1 打包前实测：屏幕回落到 640×480 后主窗体 960×680 被压到 660×477，四计数全部失真）。
         // 放开最大尺寸只解除这一项限制，不参与布局；当前屏幕尺寸写进报告备查
         const int GateMax = 5000;
-        foreach (var form in new Form[] { main, edit, log, pick, year, result, history })
+        foreach (var form in new Form[] { main, edit, log, pick, year, result, history, uiError })
             form.MaximumSize = new Size(GateMax, GateMax);
         var screen = Screen.PrimaryScreen.Bounds;
         var mainDefaultSize = main.Size;   // 默认尺寸（下面的循环会把窗体停在最小尺寸，带数据场景要先缩放）
@@ -90,6 +92,7 @@ static class Program
             ("YearRangeDialog", year),
             ("SyncResultForm", result),
             ("HistoryForm", history),
+            ("UiError", uiError),
         };
 
         var report = new Dictionary<string, object>();

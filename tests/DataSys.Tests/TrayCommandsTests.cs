@@ -25,30 +25,28 @@ public class TrayCommandsTests
     [Fact]
     public void 开机自启_成功_勾选目标态_无错误弹窗()
     {
-        var log = new LogSpy();
         bool? applied = null;
-        var boxed = new List<string>();
-        var cmd = new TrayCommands(log, (_, _, _) => { }, boxed.Add, setAutostart: v => applied = v);
+        var boxed = new List<(string Headline, Exception Ex)>();
+        var cmd = new TrayCommands((_, _, _) => { }, (h, ex) => boxed.Add((h, ex)), setAutostart: v => applied = v);
         bool? checkedState = null;
         cmd.SetAutostart(true, v => checkedState = v);
         Assert.True(applied);
         Assert.True(checkedState);
         Assert.Empty(boxed);
-        Assert.DoesNotContain(log.Lines, l => l.Contains("失败"));
     }
 
     [Fact]
-    public void 开机自启_失败_回滚勾选_弹错并记原始异常()
+    public void 开机自启_失败_回滚勾选_弹错带原始异常()
     {
-        var log = new LogSpy();
         var rolls = new List<bool>();
-        string? boxed = null;
-        var cmd = new TrayCommands(log, (_, _, _) => { }, m => boxed = m,
+        (string Headline, Exception Ex)? boxed = null;
+        var cmd = new TrayCommands((_, _, _) => { }, (h, ex) => boxed = (h, ex),
             setAutostart: _ => throw new IOException("注册表拒绝"));
         cmd.SetAutostart(true, v => rolls.Add(v));
         Assert.Equal([true, false], rolls);          // 先设目标态，失败回滚
-        Assert.Contains("设置开机自启失败", boxed);
-        Assert.Contains(log.Lines, l => l.Contains("注册表拒绝"));   // 日志保留原始异常
+        Assert.NotNull(boxed);
+        Assert.Contains("设置开机自启失败", boxed!.Value.Headline);
+        Assert.Contains("注册表拒绝", boxed.Value.Ex.Message);   // 原始异常交给 UiError 记编号/堆栈
     }
 
     // ---------- 全部暂停 / 恢复 / 全部立即同步（真实编排器，%TEMP% 沙盒） ----------
@@ -70,7 +68,7 @@ public class TrayCommandsTests
             orchestrator.StartAll();
             var runner = orchestrator.Find("托盘任务")!;
             var balloons = new List<(string Text, System.Windows.Forms.ToolTipIcon Icon, string? Title)>();
-            var cmd = new TrayCommands(log, (text, icon, title) => balloons.Add((text, icon, title)), _ => { });
+            var cmd = new TrayCommands((text, icon, title) => balloons.Add((text, icon, title)), (_, _) => { });
 
             cmd.PauseAll(orchestrator.Tasks);
             Assert.Equal(SyncTaskState.Paused, runner.Status.State);

@@ -70,6 +70,14 @@ public static class LayoutOverlapScanner
                     results.Add(new Truncation(GetPath(container), DisplayName(box) + " 可读性",
                         "多行只读文本框既不折行也没有横向滚动条，超出宽度的行永远看不到", 1, 0));
             }
+            else if (c is RichTextBox { ReadOnly: true } rich)
+            {
+                // v2.1 B4：日志窗体正文改 RichTextBox——只读多行可读性规则同样适用
+                var horizontal = rich.ScrollBars is RichTextBoxScrollBars.Both or RichTextBoxScrollBars.Horizontal;
+                if (!rich.WordWrap && !horizontal)
+                    results.Add(new Truncation(GetPath(container), DisplayName(rich) + " 可读性",
+                        "多行只读文本框既不折行也没有横向滚动条，超出宽度的行永远看不到", 1, 0));
+            }
             else if (!string.IsNullOrWhiteSpace(c.Text))
             {
                 // 静态文本控件按各自规则实测：Label 允许折行（按宽度约束量所需高度），

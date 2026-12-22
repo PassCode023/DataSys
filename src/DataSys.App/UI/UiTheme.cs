@@ -61,6 +61,11 @@ public static class UiTheme
                 radio.BackColor = Color.Transparent;
                 radio.ForeColor = TextPrimary;
                 break;
+            case RichTextBox rich:
+                rich.BorderStyle = BorderStyle.FixedSingle;
+                rich.BackColor = Surface;
+                rich.ForeColor = TextPrimary;
+                break;
             case TextBox text:
                 text.BorderStyle = BorderStyle.FixedSingle;
                 text.BackColor = Surface;

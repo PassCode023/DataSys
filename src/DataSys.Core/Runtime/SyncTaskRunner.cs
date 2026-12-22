@@ -930,7 +930,8 @@ public sealed class SyncTaskRunner : IDisposable
             catch (Exception ex)
             {
                 var reason = $"还原 {v.RelPath} 失败：{SyncExecutor.DescribeFailure(ex)}";
-                var failure = new Exec.FailedAction(new ActionItem(ActionKind.CopyToLocal, v.RelPath), reason);
+                var failure = new Exec.FailedAction(new ActionItem(ActionKind.CopyToLocal, v.RelPath), reason,
+                    SyncExecutor.DescribeAdvice(ex));
                 failures.Add(failure);
                 processed++;
                 log.Add(reason + "，该文件保持不动");

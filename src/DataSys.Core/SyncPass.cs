@@ -514,7 +514,8 @@ public static class SyncPass
             {
                 var err = lerr ?? rerr;
                 carried.Add(new Exec.FailedAction(first.Action,
-                    $"仍无法确认该路径的现状：{SyncExecutor.DescribeFailure(err!, includePath: true)}，本轮未动，稍后自动重试"));
+                    $"仍无法确认该路径的现状：{SyncExecutor.DescribeFailure(err!, includePath: true)}，本轮未动，稍后自动重试",
+                    SyncExecutor.DescribeAdvice(err!)));
                 continue;   // 读不到现状 = 未知：不拷不删、基线不动（与整树扫描的未知子树同一口径）
             }
             if (le is not null) local[path] = le;

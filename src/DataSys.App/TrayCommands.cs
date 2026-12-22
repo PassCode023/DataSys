@@ -1,5 +1,4 @@
 using DataSys.App.UI;
-using DataSys.Core.Logging;
 using DataSys.Core.Model;
 using DataSys.Core.Runtime;
 
@@ -9,23 +8,21 @@ namespace DataSys.App;
 /// 测试用记录器代替真实弹窗与注册表。TrayContext 仍负责菜单构建、图标刷新与窗体生命周期。</summary>
 internal sealed class TrayCommands
 {
-    private readonly ISyncLogger _log;
     private readonly Action<string, ToolTipIcon, string?> _showBalloon;
-    private readonly Action<string> _showErrorBox;
+    private readonly Action<string, Exception> _showErrorBox;
     private readonly Action<bool> _setAutostart;
 
-    public TrayCommands(ISyncLogger log,
+    public TrayCommands(
         Action<string, ToolTipIcon, string?> showBalloon,
-        Action<string> showErrorBox,
+        Action<string, Exception> showErrorBox,
         Action<bool>? setAutostart = null)
     {
-        _log = log;
         _showBalloon = showBalloon;
         _showErrorBox = showErrorBox;
         _setAutostart = setAutostart ?? (v => AutostartManager.SetEnabled(v));
     }
 
-    /// <summary>开机自启开关：先按目标态勾选，失败回滚勾选并弹窗（日志保留原始异常）。</summary>
+    /// <summary>开机自启开关：先按目标态勾选，失败回滚勾选并弹错（v2.1 B4：交 UiError 记编号/堆栈并给建议）。</summary>
     public void SetAutostart(bool desired, Action<bool> setChecked)
     {
         setChecked(desired);
@@ -35,9 +32,8 @@ internal sealed class TrayCommands
         }
         catch (Exception ex)
         {
-            _log.ErrorC("设置开机自启失败", ex);
             setChecked(!desired);
-            _showErrorBox(FailureText.Notice("设置开机自启失败", ex));
+            _showErrorBox("设置开机自启失败", ex);
         }
     }
 

@@ -32,9 +32,9 @@ public sealed class TrayContext : ApplicationContext
         Directory.CreateDirectory(AppPaths.Root);
         _log = new FileSyncLogger(AppPaths.LogDir);
         _orchestrator = new SyncOrchestrator(AppPaths.ConfigPath, AppPaths.StateDir, _log);
-        _commands = new TrayCommands(_log,
+        _commands = new TrayCommands(
             (text, icon, title) => ShowBalloon(text, icon, title),
-            msg => MessageBox.Show(msg, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error));
+            (headline, ex) => UiError.Show(null, _log, headline, ex));
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("打开管理器", null, (_, _) => ShowMain());
@@ -82,9 +82,8 @@ public sealed class TrayContext : ApplicationContext
 
         Application.ThreadException += (_, e) =>
         {
-            _log.ErrorC("UI 异常", e.Exception);   // v2.1 B1：带编号 + 完整堆栈
-            // v1.8.1：异常必须让用户看见（旧实现只记日志——「编辑」按钮点了没反应这类问题用户毫无线索）
-            MessageBox.Show(FailureText.Notice("界面操作出错", e.Exception), "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            // v1.8.1：异常必须让用户看见；v2.1 B4：统一 UiError（编号/原因/建议/打开日志/复制详情）
+            UiError.Show(null, _log, "界面操作出错", e.Exception);
         };
         TaskScheduler.UnobservedTaskException += (_, e) =>
         {
@@ -106,8 +105,7 @@ public sealed class TrayContext : ApplicationContext
         }
         catch (Exception ex)
         {
-            _log.ErrorC("启动编排器失败", ex);
-            MessageBox.Show(FailureText.Notice("启动同步任务失败", ex), "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            UiError.Show(null, _log, "启动同步任务失败", ex);
         }
         NotifyCorruptedConfig();   // v1.8.1：配置损坏按空配置启动时必须告知用户（旧实现任务全消失却无提示）
 
@@ -159,7 +157,7 @@ public sealed class TrayContext : ApplicationContext
 
     private void ShowMain()
     {
-        _mainForm ??= new MainForm(_orchestrator);
+        _mainForm ??= new MainForm(_orchestrator, _log);
         TrayCommands.ShowAndActivate(_mainForm);
     }
 
