@@ -64,7 +64,7 @@ public sealed class SyncOrchestrator : IDisposable
             if (error is not null)
             {
                 var reason = $"配置无效：{error}";
-                _log.Warn($"任务「{config.Name}」配置无效，已跳过：{error}");
+                _log.WarnC($"任务「{config.Name}」配置无效，已跳过：{error}");
                 errors[config.Name ?? ""] = reason;
                 continue;
             }
@@ -73,7 +73,7 @@ public sealed class SyncOrchestrator : IDisposable
             // 用户看到「任务在列表里却永远不同步」。这里至少把事实写进日志；界面入口另有校验拦截。
             if (!seen.Add(normalized.Name))
             {
-                _log.Warn($"配置里有重名任务「{normalized.Name}」（重名按大小写不敏感判断），只启动第一个，其余同名任务已忽略（请检查 tasks.json）");
+                _log.WarnC($"配置里有重名任务「{normalized.Name}」（重名按大小写不敏感判断），只启动第一个，其余同名任务已忽略（请检查 tasks.json）");
                 continue;
             }
             SyncTaskRunner? created = null;
@@ -90,7 +90,7 @@ public sealed class SyncOrchestrator : IDisposable
             catch (Exception ex)
             {
                 // 单任务启动失败（路径格式/状态库损坏等）只跳过该任务，其余照常
-                _log.Error($"任务「{normalized.Name}」启动失败，已跳过：{ex.Message}");
+                _log.ErrorC($"任务「{normalized.Name}」启动失败，已跳过", ex);
                 errors[normalized.Name] = $"启动失败：{ex.Message}";
                 lock (_gate)
                 {
@@ -199,7 +199,7 @@ public sealed class SyncOrchestrator : IDisposable
         {
             if (File.Exists(newDb))
             {
-                _log.Warn($"任务改名「{oldName}」→「{newName}」：目标状态库已存在（可能建过同名任务），跳过迁移，新任务按首轮建立基线");
+                _log.WarnC($"任务改名「{oldName}」→「{newName}」：目标状态库已存在（可能建过同名任务），跳过迁移，新任务按首轮建立基线");
                 moved = false;
             }
             else
@@ -218,7 +218,7 @@ public sealed class SyncOrchestrator : IDisposable
         if (Directory.Exists(oldDir))
         {
             if (Directory.Exists(newDir))
-                _log.Warn($"任务改名「{oldName}」→「{newName}」：目标历史目录已存在，两份历史都保留在 {historyRoot} 下");
+                _log.WarnC($"任务改名「{oldName}」→「{newName}」：目标历史目录已存在，两份历史都保留在 {historyRoot} 下");
             else
                 Directory.Move(oldDir, newDir);
         }
@@ -247,7 +247,7 @@ public sealed class SyncOrchestrator : IDisposable
         }
         catch (Exception ex)
         {
-            _log.Warn($"状态库迁移失败（{safe}）：{ex.Message}，将按新库启动");
+            _log.WarnC($"状态库迁移失败（{safe}），将按新库启动", ex);
         }
     }
 

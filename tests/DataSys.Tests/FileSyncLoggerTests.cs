@@ -60,13 +60,18 @@ public class FileSyncLoggerTests : IDisposable
         File.SetLastWriteTimeUtc(oldest, new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc));
         File.SetLastWriteTimeUtc(middle, new DateTime(2026, 1, 2, 0, 0, 0, DateTimeKind.Utc));
         var now = new DateTime(2026, 1, 15, 12, 0, 0);
-        var logger = new FileSyncLogger(_dir, retentionDays: 0, maxTotalBytes: 600, now: () => now);
+        // v2.1 B1：首写会追加会话环境头，当前日志体积不固定——先用同一文件路径写一次让环境头落盘，
+        // 再按「当前日志实际长度 + 900」定总量上限（两个旧文件各 500：删掉最旧的 500 后正好回到上限内）
+        var seed = new FileSyncLogger(_dir, retentionDays: 0, maxTotalBytes: 0, now: () => now);
+        seed.Info("初始化日志头");
+        var current = Path.Combine(_dir, "sync-20260115.log");
+        var currentLen = new FileInfo(current).Length;
+        var logger = new FileSyncLogger(_dir, retentionDays: 0, maxTotalBytes: currentLen + 900, now: () => now);
 
         logger.Info("触发清理");
 
         Assert.False(File.Exists(oldest), "总量超限先删最旧的日志");
         Assert.True(File.Exists(middle), "删到上限以内即停，较新的日志保留");
-        var current = Path.Combine(_dir, "sync-20260115.log");
         Assert.True(File.Exists(current));
 
         // 上限小于单条当前日志：其他日志清光后当前日志仍必须保留

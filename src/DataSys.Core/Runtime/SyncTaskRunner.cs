@@ -625,11 +625,11 @@ public sealed class SyncTaskRunner : IDisposable
             // 界面清单走 LiveProgress.ScanErrors，重试走下面的既有退避节奏
             if (result.ScanErrors.Count > 0)
             {
-                _log.Warn($"任务 {_config.Name}：扫描时有 {result.ScanErrors.Count} 个目录读不了，已跳过（其下文件本轮不动），其余文件照常同步");
+                _log.WarnC($"任务 {_config.Name}：扫描时有 {result.ScanErrors.Count} 个目录读不了，已跳过（其下文件本轮不动），其余文件照常同步");
                 foreach (var e in result.ScanErrors.Take(MaxLoggedScanErrors))
-                    _log.Warn($"任务 {_config.Name}：读不了【{(e.OnLocalSide ? "本地" : "远程")}】{e.RelPath}：{e.Reason}");
+                    _log.WarnC($"任务 {_config.Name}：读不了【{(e.OnLocalSide ? "本地" : "远程")}】{e.RelPath}：{e.Reason}");
                 if (result.ScanErrors.Count > MaxLoggedScanErrors)
-                    _log.Warn($"任务 {_config.Name}：……另有 {result.ScanErrors.Count - MaxLoggedScanErrors} 个目录读不了，详见界面清单");
+                    _log.WarnC($"任务 {_config.Name}：……另有 {result.ScanErrors.Count - MaxLoggedScanErrors} 个目录读不了，详见界面清单");
             }
 
             // 哈希/内容裁决读不到的文件（v1.7.6）：本轮按未知保护。文件日志记录「为什么这个文件没同步」，
@@ -642,7 +642,7 @@ public sealed class SyncTaskRunner : IDisposable
             // （v1.7.0 前靠回声空轮「再发布一次」意外掩盖，回声空轮修复后暴露）。
             if (result.Failures.Count > 0 || result.ScanErrors.Count > 0 || result.UnknownFiles.Count > 0)
             {
-                _log.Warn($"任务 {_config.Name}：{result.Failures.Count} 个动作失败、{result.ScanErrors.Count} 个目录读不了、{result.UnknownFiles.Count} 个文件暂时读不了，进入重试（第 {_retryIndex + 1} 次）");
+                _log.WarnC($"任务 {_config.Name}：{result.Failures.Count} 个动作失败、{result.ScanErrors.Count} 个目录读不了、{result.UnknownFiles.Count} 个文件暂时读不了，进入重试（第 {_retryIndex + 1} 次）");
                 // 只为「读不出来的目录」武装的重试走增量复查（不整树重扫）；
                 // 含失败动作的重试走定点重判（v1.7.6），改名失败/超上限时定点准入自然回退全量；
                 // 暂时读不了的文件（v1.9）只能全量重判（它们没进失败清单/目录清单）——scanOnly 不成立即回全量
@@ -676,7 +676,7 @@ public sealed class SyncTaskRunner : IDisposable
         catch (DirectoryNotFoundException ex)
         {
             // 根目录不可达（断网/盘符掉线）：置 Error，退避重试等待恢复
-            _log.Error($"任务 {_config.Name}：根目录不可达——{ex.Message}");
+            _log.ErrorC($"任务 {_config.Name}：根目录不可达", ex);
             _retryArmedForActions = false;   // 通道级错误武装的重试必须全量（确认整棵树恢复）
             _snapshots.Reset(_localRoot);    // 根都不可达：快照作废，恢复后全量重建（v2.0.0 S3）
             _snapshots.Reset(_remoteRoot);
@@ -686,7 +686,7 @@ public sealed class SyncTaskRunner : IDisposable
         }
         catch (Exception ex)
         {
-            _log.Error($"任务 {_config.Name}：通道异常——{ex.Message}");   // 日志保留原始异常文本便于排查
+            _log.ErrorC($"任务 {_config.Name}：通道异常", ex);   // v2.1 B1：带编号与完整堆栈
             _retryArmedForActions = false;
             _snapshots.Reset(_localRoot);    // 通道异常后快照状态未知：全量重建（v2.0.0 S3）
             _snapshots.Reset(_remoteRoot);
@@ -763,7 +763,7 @@ public sealed class SyncTaskRunner : IDisposable
         }
         catch (Exception ex)
         {
-            _log.Error($"任务 {_config.Name}：历史还原失败——{ex.Message}");
+            _log.ErrorC($"任务 {_config.Name}：历史还原失败", ex);
             CompletePass(SyncTaskState.Error, null, result, errorDetail: SyncExecutor.DescribeFailure(ex, includePath: true));
         }
         finally
@@ -1017,7 +1017,7 @@ public sealed class SyncTaskRunner : IDisposable
                 };
                 foreach (var e in still.Take(MaxLoggedScanErrors))
                     log.Add($"【{(e.OnLocalSide ? "本地" : "远程")}】{e.RelPath} — {e.Reason}");
-                _log.Warn($"任务 {_config.Name}：重试复查——{still.Count} 个目录仍读不了，继续退避（第 {_retryIndex + 1} 次复查）");
+                _log.WarnC($"任务 {_config.Name}：重试复查——{still.Count} 个目录仍读不了，继续退避（第 {_retryIndex + 1} 次复查）");
                 _retryArmedForActions = false;
                 ArmRetry(scanErrorsOnly: true);
                 result = result with { ScanErrors = still, LogEntries = log };
@@ -1043,7 +1043,7 @@ public sealed class SyncTaskRunner : IDisposable
             // 兜底与 RunOnePass/RunTargetedRetryPass 对齐（v1.8.1）：复查路径上白名单外的文件系统
             // 异常（路径格式损坏等）若逃出会杀死 PassLoop 后台线程 → 整个进程随之终止。置错误状态
             // 按退避继续走全量（复查级错误需确认整棵树恢复），绝不让线程带着未处理异常死亡。
-            _log.Error($"任务 {_config.Name}：复查异常——{ex.Message}");
+            _log.ErrorC($"任务 {_config.Name}：复查异常", ex);
             _retryArmedForActions = false;
             ArmRetry();
             CompletePass(SyncTaskState.Error, null, result, errorDetail: SyncExecutor.DescribeFailure(ex, includePath: true));
@@ -1122,7 +1122,7 @@ public sealed class SyncTaskRunner : IDisposable
             else
             {
                 var scanOnly = result.Failures.Count == 0 && result.ScanErrors.Count > 0;
-                _log.Warn($"任务 {_config.Name}：定点重试后仍有 {result.Failures.Count} 个动作失败、{result.ScanErrors.Count} 个目录读不了，继续退避（第 {_retryIndex + 1} 次）");
+                _log.WarnC($"任务 {_config.Name}：定点重试后仍有 {result.Failures.Count} 个动作失败、{result.ScanErrors.Count} 个目录读不了，继续退避（第 {_retryIndex + 1} 次）");
                 _retryArmedForActions = !scanOnly;
                 ArmRetry(scanErrorsOnly: scanOnly);
             }
@@ -1144,7 +1144,7 @@ public sealed class SyncTaskRunner : IDisposable
         }
         catch (Exception ex)
         {
-            _log.Error($"任务 {_config.Name}：定点重试异常——{ex.Message}");   // 日志保留原始异常文本
+            _log.ErrorC($"任务 {_config.Name}：定点重试异常", ex);   // v2.1 B1：带编号与完整堆栈
             _retryArmedForActions = false;   // 异常后下一次重试走全量（重新确认整体状况）
             ArmRetry();
             CompletePass(SyncTaskState.Error, null, result, errorDetail: SyncExecutor.DescribeFailure(ex, includePath: true));
@@ -1220,7 +1220,7 @@ public sealed class SyncTaskRunner : IDisposable
         catch (Exception ex)
         {
             // 监听挂不上（部分网盘映射盘符不支持）→ 靠周期对账兜底
-            _log.Warn($"任务 {_config.Name}：无法监听 {path}（{ex.Message}），依赖轮询兜底");
+            _log.WarnC($"任务 {_config.Name}：无法监听 {path}，依赖轮询兜底", ex);
         }
     }
 
@@ -1326,7 +1326,7 @@ public sealed class SyncTaskRunner : IDisposable
 
     private void OnWatcherError(object sender, ErrorEventArgs e)
     {
-        _log.Warn($"任务 {_config.Name}：监听中断（缓冲溢出或连接断开），触发全量对账");
+        _log.WarnC($"任务 {_config.Name}：监听中断（缓冲溢出或连接断开），触发全量对账");
         _snapshots.MarkAllDirty(_localRoot);   // 事件可能整段丢失：快照不可信，回退全量（v2.0.0 S3）
         _snapshots.MarkAllDirty(_remoteRoot);
         TriggerNow();

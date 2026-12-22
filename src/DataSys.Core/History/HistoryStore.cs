@@ -132,7 +132,7 @@ public sealed class HistoryStore
             }
             catch (Exception ex)
             {
-                _log.Warn($"历史存档失败 {relPath}：{ex.Message}");
+                _log.WarnC($"历史存档失败 {relPath}", ex);
                 return ArchiveOutcome.Fail(ex.Message);
             }
         }
@@ -212,7 +212,7 @@ public sealed class HistoryStore
         }
         catch (Exception ex)
         {
-            _log.Warn($"历史清理失败 {relPath}：{ex.Message}");
+            _log.WarnC($"历史清理失败 {relPath}", ex);
         }
         return freed;
     }
@@ -235,7 +235,7 @@ public sealed class HistoryStore
         }
         catch (Exception ex)
         {
-            _log.Warn($"历史总量清理无法枚举版本：{ex.Message}");
+            _log.WarnC("历史总量清理无法枚举版本", ex);
             return 0;
         }
 
@@ -272,7 +272,7 @@ public sealed class HistoryStore
         {
             if (!_capWarned)
             {
-                _log.Warn($"历史总量已超上限 {_maxTotalBytes / 1024 / 1024} MB：各文件至少保留一份后已无可清理的版本");
+                _log.WarnC($"历史总量已超上限 {_maxTotalBytes / 1024 / 1024} MB：各文件至少保留一份后已无可清理的版本");
                 _capWarned = true;
             }
         }
@@ -321,7 +321,7 @@ public sealed class HistoryStore
         }
         catch (Exception ex)
         {
-            _log.Warn($"历史总量统计失败（本轮跳过总量清理）：{ex.Message}");
+            _log.WarnC("历史总量统计失败（本轮跳过总量清理）", ex);
         }
     }
 

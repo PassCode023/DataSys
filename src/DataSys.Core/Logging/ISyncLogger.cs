@@ -1,3 +1,7 @@
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+
 namespace DataSys.Core.Logging;
 
 public interface ISyncLogger
@@ -25,6 +29,8 @@ public sealed class FileSyncLogger : ISyncLogger
     public const int DefaultRetentionDays = 30;
     public const long DefaultMaxTotalBytes = 200L * 1024 * 1024;   // 200 MB
     private static readonly TimeSpan PruneInterval = TimeSpan.FromHours(1);
+    private static readonly object HeaderGate = new();
+    private static readonly HashSet<string> HeaderWritten = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly string _logDir;
     private readonly int _retentionDays;
@@ -60,6 +66,9 @@ public sealed class FileSyncLogger : ISyncLogger
             var file = Path.Combine(_logDir, $"sync-{now:yyyyMMdd}.log");
             lock (_lock)
             {
+                // v2.1 B1：每个进程首次写某天的日志时追加一段环境头（换机排查有据可依）
+                if (MarkHeaderPending(file))
+                    File.AppendAllText(file, BuildEnvironmentHeader(now) + Environment.NewLine);
                 File.AppendAllText(file, $"{now:yyyy-MM-dd HH:mm:ss.fff} [{level}] {message}{Environment.NewLine}");
                 if (_lastPruneAt == DateTime.MinValue || now - _lastPruneAt >= PruneInterval)
                 {
@@ -137,5 +146,43 @@ public sealed class FileSyncLogger : ISyncLogger
         return name.Length == 17
                && name.StartsWith("sync-", StringComparison.OrdinalIgnoreCase)
                && name.EndsWith(".log", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool MarkHeaderPending(string file)
+    {
+        var full = Path.GetFullPath(file);
+        lock (HeaderGate) return HeaderWritten.Add(full);
+    }
+
+    /// <summary>会话环境头：进程版本、系统、.NET、数据根、程序目录、完整命令行（每进程每日志文件一次）。</summary>
+    private string BuildEnvironmentHeader(DateTime nowLocal)
+    {
+        var dataRoot = Path.GetDirectoryName(Path.GetFullPath(_logDir)) ?? _logDir;
+        var sb = new StringBuilder();
+        sb.AppendLine("============================================================");
+        sb.AppendLine($"[INFO] 会话环境：DataSys v{EntryVersion()}");
+        sb.AppendLine($"时间：{nowLocal:yyyy-MM-dd HH:mm:ss}");
+        sb.AppendLine($"系统：{RuntimeInformation.OSDescription}（{Environment.OSVersion.VersionString}）");
+        sb.AppendLine($".NET：{Environment.Version}");
+        sb.AppendLine($"数据根：{dataRoot}");
+        sb.AppendLine($"程序目录：{AppContext.BaseDirectory}");
+        sb.AppendLine($"命令行：{Environment.CommandLine}");
+        sb.Append("============================================================");
+        return sb.ToString();
+    }
+
+    private static string EntryVersion()
+    {
+        try
+        {
+            var asm = Assembly.GetEntryAssembly() ?? typeof(FileSyncLogger).Assembly;
+            var info = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+            if (!string.IsNullOrWhiteSpace(info)) return info.Trim();
+            return asm.GetName().Version?.ToString(3) ?? "未知";
+        }
+        catch
+        {
+            return "未知";
+        }
     }
 }

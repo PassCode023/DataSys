@@ -82,15 +82,23 @@ public sealed class TrayContext : ApplicationContext
 
         Application.ThreadException += (_, e) =>
         {
-            _log.Error($"UI 异常：{e.Exception.Message}");   // 日志保留原始异常便于排查
+            _log.ErrorC("UI 异常", e.Exception);   // v2.1 B1：带编号 + 完整堆栈
             // v1.8.1：异常必须让用户看见（旧实现只记日志——「编辑」按钮点了没反应这类问题用户毫无线索）
             MessageBox.Show(FailureText.Notice("界面操作出错", e.Exception), "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
         };
-        TaskScheduler.UnobservedTaskException += (_, e) => { e.SetObserved(); _log.Error($"后台任务异常：{e.Exception.Message}"); };
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            e.SetObserved();
+            _log.ErrorC("后台任务异常", e.Exception);
+        };
         // v1.8.1：进程级未处理异常（后台线程崩溃路径）在进程终止前至少留一条日志——
         // 旧实现托盘直接消失且日志里毫无痕迹，外部完全无从排查
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
-            _log.Error($"进程级未处理异常（{(e.IsTerminating ? "进程即将退出" : "继续运行")}）：{e.ExceptionObject}");
+        {
+            var context = $"进程级未处理异常（{(e.IsTerminating ? "进程即将退出" : "继续运行")}）";
+            if (e.ExceptionObject is Exception uex) _log.ErrorC(context, uex);
+            else _log.ErrorC($"{context}：{e.ExceptionObject}");
+        };
 
         try
         {
@@ -98,7 +106,7 @@ public sealed class TrayContext : ApplicationContext
         }
         catch (Exception ex)
         {
-            _log.Error($"启动编排器失败：{ex.Message}");   // 日志保留原始异常便于排查
+            _log.ErrorC("启动编排器失败", ex);
             MessageBox.Show(FailureText.Notice("启动同步任务失败", ex), "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         NotifyCorruptedConfig();   // v1.8.1：配置损坏按空配置启动时必须告知用户（旧实现任务全消失却无提示）

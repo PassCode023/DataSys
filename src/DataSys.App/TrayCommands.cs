@@ -35,7 +35,7 @@ internal sealed class TrayCommands
         }
         catch (Exception ex)
         {
-            _log.Error($"设置开机自启失败：{ex.Message}");
+            _log.ErrorC("设置开机自启失败", ex);
             setChecked(!desired);
             _showErrorBox(FailureText.Notice("设置开机自启失败", ex));
         }
