@@ -52,6 +52,10 @@ public sealed class TaskEditDialog : Form
     private readonly Button _btnTest = new() { Text = "测试连接", AutoSize = true };
     private readonly Button _btnOk = new() { Text = "确定", AutoSize = true };
     private readonly Button _btnCancel = new() { Text = "取消", AutoSize = true };
+    private readonly TabControl _tabs = new() { Dock = DockStyle.Fill };
+
+    /// <summary>测试/门禁访问：基本/高级两个页签（v2.1 B2）。</summary>
+    internal TabControl Tabs => _tabs;
 
     private readonly HashSet<string> _takenNames = new(StringComparer.Ordinal);
 
@@ -76,11 +80,10 @@ public sealed class TaskEditDialog : Form
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
-        // v1.7.4：压缩到 1080p@150%（逻辑工作区高 688）放得下——旧 690 高时底部按钮行被挤出屏幕。
-        // 压缩点：排除规则框 88→64 行高、行内边距收紧
-        MinimumSize = new Size(620, 648);   // 固定尺寸对话框：最小=自身（外框 687 ≤ 1080p@150% 预算 688）
+        // v2.1 B2：拆「基本 / 高级」两个页签后高度显著收窄，仍远在 1080p@150% 预算（外框 ≤688）内
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(620, 648);
+        ClientSize = new Size(620, 430);
+        MinimumSize = new Size(620, 430);   // 固定尺寸对话框：最小=自身
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96F, 96F);   // 96 DPI 设计基准（v1.6.0 高 DPI 适配）
 
@@ -93,43 +96,50 @@ public sealed class TaskEditDialog : Form
 
         LoadFromConfig();
 
-        // 主网格：标签列 AutoSize + 输入列 Fill
-        var grid = new TableLayoutPanel
+        // v2.1 B2：拆「基本 / 高级」两个页签——基本页只放普通用户必填项，高级页放调优与排除规则；
+        // GroupBox「高级选项」取消（页签即分组）。底部按钮行保持在页签外 Dock Bottom。
+        var basicGrid = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 2,
-            AutoSize = true,
+            AutoSize = false,
             Padding = new Padding(12),
         };
-        grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        basicGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        basicGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        AddRow(basicGrid, "任务名：", _name);
+        AddRow(basicGrid, "同步模式：", _mode);
+        AddRow(basicGrid, "本地路径：", PathRow(_localPath, browseLocal: true));
+        AddRow(basicGrid, "远程路径：", PathRow(_remotePath, browseLocal: false));
+        AddRow(basicGrid, "", _enabled);
 
-        AddRow(grid, "任务名：", _name);
-        AddRow(grid, "同步模式：", _mode);
-        AddRow(grid, "本地路径：", PathRow(_localPath, browseLocal: true));
-        AddRow(grid, "远程路径：", PathRow(_remotePath, browseLocal: false));
-        AddRow(grid, "", _enabled);
-        AddRow(grid, "变动防抖（毫秒）：", _debounce);
-        AddRow(grid, "轮询对账（秒）：", _poll);
-        AddRow(grid, "限速（KB/秒，0=不限速）：", _speedLimit);
+        var basicPage = new TabPage("基本") { BackColor = UiTheme.Surface };
+        basicPage.Controls.Add(basicGrid);
 
-        // 高级组
         var advGrid = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 2,
-            AutoSize = true,
+            AutoSize = false,
+            AutoScroll = true,   // 极端缩放下兜底；正常尺寸不需要滚动
+            Padding = new Padding(12),
         };
         advGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         advGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        AddRow(advGrid, "变动防抖（毫秒）：", _debounce);
+        AddRow(advGrid, "轮询对账（秒）：", _poll);
+        AddRow(advGrid, "限速（KB/秒，0=不限速）：", _speedLimit);
         AddRow(advGrid, "排除规则（每行一个）：", ExcludeCell());
         AddRow(advGrid, "", _verifyAfterCopy);
         AddRow(advGrid, "", _enableHistory);
         AddRow(advGrid, "", _incrementalSync);
         AddRow(advGrid, "历史保留份数/天/总量上限：", VersionsDaysRow());
 
-        var advanced = new GroupBox { Text = "高级选项", Dock = DockStyle.Fill, AutoSize = true };
-        advanced.Controls.Add(advGrid);
+        var advancedPage = new TabPage("高级") { BackColor = UiTheme.Surface };
+        advancedPage.Controls.Add(advGrid);
+
+        _tabs.TabPages.Add(basicPage);
+        _tabs.TabPages.Add(advancedPage);
 
         // 底部按钮
         var buttons = new FlowLayoutPanel
@@ -142,14 +152,12 @@ public sealed class TaskEditDialog : Form
         };
         buttons.Controls.AddRange([_btnCancel, _btnOk, _btnTest]);
 
-        Controls.Add(grid);
-        grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        Controls.Add(_tabs);
         Controls.Add(buttons);
-        Controls.SetChildIndex(grid, 0);
+        Controls.SetChildIndex(_tabs, 0);
 
-        // 布局结构：主 grid 占 Fill，按钮条 Dock Bottom —— grid 内嵌 advanced
-        grid.Controls.Add(advanced, 0, grid.RowCount);   // 高级组横跨两列
-        grid.SetColumnSpan(advanced, 2);
+        UiTheme.Apply(this);
+        UiTheme.StylePrimary(_btnOk);
 
         _btnOk.Click += (_, _) => OnOk();
         _btnCancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };

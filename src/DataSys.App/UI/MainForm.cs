@@ -55,7 +55,7 @@ public sealed class MainForm : Form
         Dock = DockStyle.Top,
         TextAlign = ContentAlignment.MiddleLeft,
         Padding = new Padding(10, 2, 0, 0),
-        ForeColor = SystemColors.GrayText,
+        ForeColor = UiTheme.TextSecondary,
         AutoEllipsis = true,   // 「正在处理：<路径>」路径很长时同理
     };
     private readonly TextBox _detailLog = new()
@@ -64,7 +64,7 @@ public sealed class MainForm : Form
         ReadOnly = true,
         Dock = DockStyle.Fill,
         ScrollBars = ScrollBars.Vertical,
-        Font = new Font("Consolas", 9F),
+        Font = UiTheme.MonoFont,
         Height = 90,
     };
     private readonly TextBox _detailFailures = new()
@@ -73,8 +73,8 @@ public sealed class MainForm : Form
         ReadOnly = true,
         Dock = DockStyle.Fill,
         ScrollBars = ScrollBars.Vertical,
-        Font = new Font("Consolas", 9F),
-        ForeColor = Color.Firebrick,
+        Font = UiTheme.MonoFont,
+        ForeColor = UiTheme.Error,
         Height = 70,
     };
     // 「重新扫描同步」按钮（v1.7.5）：详情面板跟随的任务本轮有读不出来的目录/失败动作时出现，
@@ -124,7 +124,7 @@ public sealed class MainForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96F, 96F);   // 96 DPI 设计基准：高 DPI 按比例缩放，详情面板固定行高不再截字（v1.6.0）
-        Icon = TrayIcons.WindowIcon();   // 与 exe 图标同源（淡蓝双向箭头）
+        Icon = TrayIcons.WindowIcon();   // 与 exe 图标同源（绿双向箭头）
 
         // 冲突表列：文件 | 情况 | 保留版本 | 被替换的旧版 | 当前状态
         _conflictGrid.Columns.Add("file", "文件");
@@ -198,6 +198,11 @@ public sealed class MainForm : Form
         Controls.Add(detailPanel);
         Controls.Add(toolbar);
         Controls.Add(status);
+
+        // v2.1 B2：扁平主题在控件装配完成后显式应用（门禁/测试直接 new 窗体也会走到这里），
+        // 应用后按新字体重新度量列表列宽
+        UiTheme.Apply(this);
+        ApplyColumnWidths();
 
         _btnAdd.Click += (_, _) => AddTask();
         _btnEdit.Click += (_, _) => EditSelected();
@@ -613,27 +618,27 @@ public sealed class MainForm : Form
         var list = new ImageList { ImageSize = new Size(16, 16), ColorDepth = ColorDepth.Depth32Bit };
         list.Images.Add("run", DrawIcon(g =>
         {
-            using var b = new SolidBrush(Color.FromArgb(0x2E, 0xA0, 0x43));   // 绿色箭头（运行中）
+            using var b = new SolidBrush(UiTheme.Accent);   // 强调绿箭头（运行中）
             g.FillPolygon(b, [new Point(4, 3), new Point(13, 8), new Point(4, 13)]);
         }));
         list.Images.Add("paused", DrawIcon(g =>
         {
-            using var b = new SolidBrush(Color.Khaki);
+            using var b = new SolidBrush(UiTheme.Warning);   // 警告橙双竖条（已暂停）
             g.FillRectangle(b, 4, 3, 3, 10);
             g.FillRectangle(b, 9, 3, 3, 10);
         }));
         list.Images.Add("stopped", DrawIcon(g =>
         {
-            using var b = new SolidBrush(Color.Firebrick);
-            g.FillEllipse(b, 2, 2, 12, 12);                                   // 红色圆圈（已停止）
+            using var b = new SolidBrush(UiTheme.TextSecondary);
+            g.FillEllipse(b, 2, 2, 12, 12);                                   // 灰色圆圈（已禁用——旧红圈与灰字自相矛盾）
         }));
         list.Images.Add("error", DrawIcon(g =>
         {
-            using var b = new SolidBrush(Color.Firebrick);
+            using var b = new SolidBrush(UiTheme.Error);
             g.FillEllipse(b, 2, 2, 12, 12);
             using var w = new SolidBrush(Color.White);
             g.FillRectangle(w, 7, 4, 2, 5);
-            g.FillEllipse(w, 7, 10, 2, 2);                                    // 红圈白叹号（异常重试中）
+            g.FillEllipse(w, 7, 10, 2, 2);                                    // 红圈白叹号（异常/配置错误）
         }));
         return list;
     }
@@ -649,8 +654,8 @@ public sealed class MainForm : Form
 
     // ---------- 状态呈现（纯函数，测试锁定） ----------
 
-    /// <summary>待重试行的橙色：绿箭/红圈之外的第三种状态——上轮有失败动作、已进入自动重试节奏。</summary>
-    internal static readonly Color RetryOrange = Color.FromArgb(0xC0, 0x6A, 0x00);
+    /// <summary>待重试行的警告橙：绿箭/红圈之外的第三种状态——上轮有失败动作、已进入自动重试节奏。</summary>
+    internal static readonly Color RetryOrange = UiTheme.Warning;
 
     /// <summary>状态列文本。空闲但上轮有失败动作 → 追加「（N 项待重试）」：
     /// 失败只存在于红色清单框时，任务行仍显示绿箭+等待，用户一瞥之下会误以为一切正常（v1.6.0 评估）。
@@ -676,14 +681,14 @@ public sealed class MainForm : Form
         return fromSummary > 0 ? fromSummary : status?.Live?.Failures.Count ?? 0;
     }
 
-    /// <summary>行前景色：禁用=灰、错误/无法启动=红、空闲有失败待重试=橙；null=默认色。</summary>
+    /// <summary>行前景色：禁用=次文字灰、错误/无法启动=错误红、空闲有失败待重试=警告橙；null=默认色。</summary>
     internal static Color? RowColor(SyncTaskConfig config, SyncTaskStatus? status, string? taskError = null)
     {
-        if (!config.Enabled) return Color.Gray;
-        if (taskError is not null) return Color.Firebrick;
+        if (!config.Enabled) return UiTheme.TextSecondary;
+        if (taskError is not null) return UiTheme.Error;
         return status?.State switch
         {
-            SyncTaskState.Error => Color.Firebrick,
+            SyncTaskState.Error => UiTheme.Error,
             SyncTaskState.Idle when PendingRetryCount(status) > 0 => RetryOrange,
             _ => null,
         };

@@ -79,6 +79,7 @@ static class Program
             form.MaximumSize = new Size(GateMax, GateMax);
         var screen = Screen.PrimaryScreen.Bounds;
         var mainDefaultSize = main.Size;   // 默认尺寸（下面的循环会把窗体停在最小尺寸，带数据场景要先缩放）
+        var editDefaultSize = edit.Size;
 
         (string Name, Form Form)[] forms =
         {
@@ -120,6 +121,24 @@ static class Program
             totalOverlaps += ov1 + ov2;
             totalTruncations += tr1 + tr2;
             totalControlOverflows += of1 + of2;
+
+            // v2.1 B2：任务编辑对话框拆「基本/高级」页签——高级页同样要过四计数门禁并留档截图
+            if (form is TaskEditDialog editDialog && editDialog.Tabs.TabCount > 1)
+            {
+                editDialog.Tabs.SelectedIndex = 1;
+                form.Size = editDefaultSize;
+                form.PerformLayout();
+                var (ovA, trA, ofA) = ScanAndCollect("TaskEditDialog(高级)", form, "默认", [], report);
+                Shot(form, Path.Combine(outDir, "TaskEditDialog-advanced.png"));
+                form.Size = form.MinimumSize;
+                form.PerformLayout();
+                var (ovA2, trA2, ofA2) = ScanAndCollect("TaskEditDialog(高级)", form, "最小", [], report);
+                Shot(form, Path.Combine(outDir, "TaskEditDialog-advanced-min.png"));
+                totalOverlaps += ovA + ovA2;
+                totalTruncations += trA + trA2;
+                totalControlOverflows += ofA + ofA2;
+                editDialog.Tabs.SelectedIndex = 0;
+            }
         }
 
         // 带数据稳态场景（v2.0.0 S5-a；v1.9.1 验收教训：滚动条/长内容问题只在

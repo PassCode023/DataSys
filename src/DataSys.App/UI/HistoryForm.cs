@@ -155,7 +155,7 @@ public sealed class HistoryForm : Form
             Height = 40,   // 两行：文字在 620px 最小窗宽下折行
             TextAlign = ContentAlignment.MiddleLeft,
             Padding = new Padding(12, 2, 12, 2),
-            ForeColor = SystemColors.GrayText,
+            ForeColor = UiTheme.TextSecondary,
         };
 
         // 文件夹时间点还原（v2.0.0 S2-c）：范围 + 时间 + 预览确认，在通道循环内串行执行
@@ -197,6 +197,8 @@ public sealed class HistoryForm : Form
             if (_files.SelectedItem is { } sel)
                 _folderBox.Text = sel.ToString() is { } s && s.Contains('/') ? s[..s.LastIndexOf('/')] : "";
         };
+
+        UiTheme.Apply(this);
 
         Load += (_, _) =>
         {

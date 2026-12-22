@@ -9,7 +9,7 @@ public sealed class LogForm : Form
         ReadOnly = true,
         Dock = DockStyle.Fill,
         ScrollBars = ScrollBars.Vertical,
-        Font = new Font("Consolas", 9F),
+        Font = UiTheme.MonoFont,
         WordWrap = true,   // v1.9.1：长日志行（时间前缀 + 路径/副本名）折行显示。此前关闭折行却只配了纵向滚动条，
                            // 比窗口宽的行右半截被切掉且鼠标看不到（最小窗宽下连「今日暂无日志：路径」都看不全）
     };
@@ -36,6 +36,7 @@ public sealed class LogForm : Form
 
         Controls.Add(_content);
         Controls.Add(toolbar);
+        UiTheme.Apply(this);
 
         _btnRefresh.Click += (_, _) => LoadLog();
         _btnOpenDir.Click += (_, _) =>

@@ -67,7 +67,7 @@ public sealed class SyncResultForm : Form
         {
             Text = TotalsCaption,
             AutoSize = true,
-            ForeColor = SystemColors.GrayText,
+            ForeColor = UiTheme.TextSecondary,
             Margin = new Padding(3, 6, 12, 3),
             Anchor = AnchorStyles.Left,
         };
@@ -86,6 +86,7 @@ public sealed class SyncResultForm : Form
         layout.Controls.Add(_failGrid, 0, 2);
         Controls.Add(layout);
         Controls.Add(top);   // Dock 顺序：后加的先填充——top 贴顶，layout 占其余全部
+        UiTheme.Apply(this);
 
         // 路径这类没有空格的长串不会在单元格中间折行、会被列边缘切掉：显示时按列宽插入折行点（见 GridText）
         foreach (var grid in new[] { _fileGrid, _failGrid })

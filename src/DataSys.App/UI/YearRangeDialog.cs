@@ -30,7 +30,7 @@ public sealed class YearRangeDialog : Form
         Dock = DockStyle.Top,
         TextAlign = ContentAlignment.MiddleLeft,
         Padding = new Padding(12, 0, 0, 0),
-        ForeColor = SystemColors.GrayText,
+        ForeColor = UiTheme.TextSecondary,
     };
     private readonly Button _btnOk = new() { Text = "生成", AutoSize = true };
     private readonly Button _btnCancel = new() { Text = "取消", AutoSize = true };
@@ -78,7 +78,7 @@ public sealed class YearRangeDialog : Form
             Height = 48,   // 两行：文字在 460px 窗宽下折行，30px 会截掉第二行（截断门禁 v1.7.0 抓出）
             TextAlign = ContentAlignment.MiddleLeft,
             Padding = new Padding(12, 0, 12, 0),
-            ForeColor = SystemColors.GrayText,
+            ForeColor = UiTheme.TextSecondary,
         };
         _hint = hint;
 
@@ -111,6 +111,8 @@ public sealed class YearRangeDialog : Form
         Controls.Add(grid);
         Controls.Add(buttons);
         Controls.Add(hint);
+        UiTheme.Apply(this);
+        UiTheme.StylePrimary(_btnOk);
 
         _btnOk.Click += (_, _) => OnOk();
         _btnCancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };

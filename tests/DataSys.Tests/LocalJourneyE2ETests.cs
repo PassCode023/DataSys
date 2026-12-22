@@ -351,6 +351,7 @@ public sealed class LocalJourneyE2ETests : IDisposable
         var (popups, _) = RunJourney((owner, popups) =>
         {
             var edit = Offscreen(() => DesignSize.Form(new TaskEditDialog()));   // 路径留空（用户陷阱场景）
+            edit.Tabs.SelectedIndex = 1;   // v2.1 B2：勾选内容按钮在「高级」页签（隐藏页上的按钮 PerformClick 不触发）
             var pickBtn = FindDescendantButton(edit, "勾选要同步的内容…");
             Assert.NotNull(pickBtn);
             edit.Show(owner);   // 必须真实显示（屏幕外）：归属不可见窗体的 MessageBox 会直接返回、不显示

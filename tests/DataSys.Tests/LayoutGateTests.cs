@@ -392,6 +392,42 @@ public class LayoutGateTests
         Application.DoEvents();
         Assert.False(LayoutOverlapScanner.HasHorizontalScrollBar(list), "列宽放得下后横向滚动条应消失");
     });
+
+    // ---------- v2.1 B2：任务编辑对话框页签化 ----------
+
+    [Fact]
+    public void 任务编辑对话框_拆基本高级两页签_高度预算内且两页签均过门禁()
+    {
+        StaRun(() =>
+        {
+            using var edit = DesignSize.Form(new TaskEditDialog());
+            Assert.Equal(2, edit.Tabs.TabCount);
+            Assert.Equal("基本", edit.Tabs.TabPages[0].Text);
+            Assert.Equal("高级", edit.Tabs.TabPages[1].Text);
+            Assert.True(edit.Size.Height <= 688, $"外框高 {edit.Size.Height} 超 1080p@150% 预算 688");
+            Assert.True(edit.ClientSize.Height < 500, $"页签化后客户区高 {edit.ClientSize.Height} 应收窄");
+            var defaultSize = edit.Size;
+
+            for (var tab = 0; tab < edit.Tabs.TabCount; tab++)
+            {
+                edit.Tabs.SelectedIndex = tab;
+                foreach (var (size, label) in new[] { (defaultSize, "默认"), (edit.MinimumSize, "最小") })
+                {
+                    edit.Size = size;
+                    edit.PerformLayout();
+                    Assert.Equal(0, LayoutOverlapScanner.CountOverlaps(edit));
+                    Assert.Empty(LayoutOverlapScanner.ScanTruncations(edit));
+                    Assert.Equal(0, LayoutOverlapScanner.ScanOverflows(edit).Count);
+                }
+            }
+
+            using var scaled = ScaleBy150(DesignSize.Form(new TaskEditDialog()));
+            scaled.Tabs.SelectedIndex = 1;
+            scaled.PerformLayout();
+            Assert.Equal(0, LayoutOverlapScanner.CountOverlaps(scaled));
+            Assert.Empty(LayoutOverlapScanner.ScanTruncations(scaled));
+        });
+    }
 }
 
 public sealed class TestHostForm : Form

@@ -59,11 +59,11 @@ public class MainFormRefreshTests
         var startupError = "启动失败：状态库损坏";
 
         Assert.Equal("配置错误", MainForm.StatusCellText(config, null, configError));
-        Assert.Equal(Color.Firebrick, MainForm.RowColor(config, null, configError));
+        Assert.Equal(UiTheme.Error, MainForm.RowColor(config, null, configError));
         Assert.Equal("error", MainForm.StateIconKey(config, SyncTaskState.Idle, configError));
 
         Assert.Equal("启动失败", MainForm.StatusCellText(config, null, startupError));
-        Assert.Equal(Color.Firebrick, MainForm.RowColor(config, null, startupError));
+        Assert.Equal(UiTheme.Error, MainForm.RowColor(config, null, startupError));
         Assert.Equal("error", MainForm.StateIconKey(config, SyncTaskState.Idle, startupError));
 
         Assert.Equal("配置错误：本地路径不能为空。", MainForm.TaskErrorHeadline(configError));
@@ -107,7 +107,7 @@ public class MainFormRefreshTests
                     _ = main.TaskList.Handle;
                     var row = main.TaskList.Items[0];
                     Assert.Equal("配置错误", row.SubItems[4].Text);
-                    Assert.Equal(Color.Firebrick, row.ForeColor);
+                    Assert.Equal(UiTheme.Error, row.ForeColor);
                     Assert.Equal("error", row.ImageKey);
 
                     main.TaskList.Items[0].Checked = true;
@@ -270,11 +270,11 @@ public class MainFormRefreshTests
         Assert.Null(MainForm.RowColor(config, StatusWith(SyncTaskState.Syncing, null, LiveProgress.Empty)));
 
         Assert.Equal("错误（重试中）", MainForm.StatusCellText(config, StatusWith(SyncTaskState.Error, null, null)));
-        Assert.Equal(Color.Firebrick, MainForm.RowColor(config, StatusWith(SyncTaskState.Error, null, null)));
+        Assert.Equal(UiTheme.Error, MainForm.RowColor(config, StatusWith(SyncTaskState.Error, null, null)));
 
         var disabled = new SyncTaskConfig("任务B", SyncMode.Bidirectional, @"D:\A", @"E:\B") { Enabled = false };
         Assert.Equal("已禁用", MainForm.StatusCellText(disabled, null));
-        Assert.Equal(Color.Gray, MainForm.RowColor(disabled, null));
+        Assert.Equal(UiTheme.TextSecondary, MainForm.RowColor(disabled, null));
     }
 
     // ---------- v1.6.0：详情面板空块折叠 ----------

@@ -23,7 +23,7 @@ public sealed class FolderPickDialog : Form
         Height = 24,
         Dock = DockStyle.Top,
         TextAlign = ContentAlignment.MiddleLeft,
-        ForeColor = SystemColors.GrayText,
+        ForeColor = UiTheme.TextSecondary,
     };
     private readonly CheckedListBox _list = new()
     {
@@ -78,7 +78,7 @@ public sealed class FolderPickDialog : Form
             Height = 26,
             TextAlign = ContentAlignment.MiddleLeft,
             Padding = new Padding(10, 0, 0, 0),
-            ForeColor = SystemColors.GrayText,
+            ForeColor = UiTheme.TextSecondary,
         };
 
         var bottomBar = new TableLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, ColumnCount = 2 };
@@ -104,6 +104,8 @@ public sealed class FolderPickDialog : Form
         Controls.Add(topBar);
         Controls.Add(bottomBar);
         Controls.SetChildIndex(_list, 0);
+        UiTheme.Apply(this);
+        UiTheme.StylePrimary(_btnOk);
 
         _btnAll.Click += (_, _) => SetAll(checkedState: true);
         _btnNone.Click += (_, _) => SetAll(checkedState: false);
