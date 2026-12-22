@@ -21,6 +21,67 @@ public class FileSyncLoggerTests : IDisposable
         Assert.Contains(lines, l => l.Contains("WARN") && l.Contains("重试一次"));
     }
 
+    // ---------- v2.0.3：日志保留策略 ----------
+
+    [Fact]
+    public void 旧日志超过保留天数被清理_未到期与当前与其他文件保留()
+    {
+        Directory.CreateDirectory(_dir);
+        var oldLog = Path.Combine(_dir, "sync-20260101.log");
+        var recentLog = Path.Combine(_dir, "sync-20260112.log");
+        var unrelated = Path.Combine(_dir, "notes.txt");
+        var customSync = Path.Combine(_dir, "sync-custom.log");
+        File.WriteAllText(oldLog, "old");
+        File.WriteAllText(recentLog, "recent");
+        File.WriteAllText(unrelated, "keep");
+        File.WriteAllText(customSync, "keep-custom");
+        File.SetLastWriteTimeUtc(oldLog, new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        File.SetLastWriteTimeUtc(recentLog, new DateTime(2026, 1, 12, 0, 0, 0, DateTimeKind.Utc));
+        var now = new DateTime(2026, 1, 15, 12, 0, 0);
+        var logger = new FileSyncLogger(_dir, retentionDays: 7, maxTotalBytes: 0, now: () => now);
+
+        logger.Info("触发清理");
+
+        Assert.False(File.Exists(oldLog), "超过 7 天的旧日志应被清理");
+        Assert.True(File.Exists(recentLog), "保留期内的日志应保留");
+        Assert.True(File.Exists(unrelated), "目录里的非日志文件不得碰");
+        Assert.True(File.Exists(customSync), "非 sync-yyyyMMdd.log 命名的文件不得碰");
+        Assert.True(File.Exists(Path.Combine(_dir, "sync-20260115.log")), "当前日志保留");
+    }
+
+    [Fact]
+    public void 总量超上限_从最旧开始删_只剩当前日志也不删当前()
+    {
+        Directory.CreateDirectory(_dir);
+        var oldest = Path.Combine(_dir, "sync-20260101.log");
+        var middle = Path.Combine(_dir, "sync-20260102.log");
+        File.WriteAllText(oldest, new string('a', 500));
+        File.WriteAllText(middle, new string('b', 500));
+        File.SetLastWriteTimeUtc(oldest, new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        File.SetLastWriteTimeUtc(middle, new DateTime(2026, 1, 2, 0, 0, 0, DateTimeKind.Utc));
+        var now = new DateTime(2026, 1, 15, 12, 0, 0);
+        var logger = new FileSyncLogger(_dir, retentionDays: 0, maxTotalBytes: 600, now: () => now);
+
+        logger.Info("触发清理");
+
+        Assert.False(File.Exists(oldest), "总量超限先删最旧的日志");
+        Assert.True(File.Exists(middle), "删到上限以内即停，较新的日志保留");
+        var current = Path.Combine(_dir, "sync-20260115.log");
+        Assert.True(File.Exists(current));
+
+        // 上限小于单条当前日志：其他日志清光后当前日志仍必须保留
+        var tinyDir = Path.Combine(_dir, "tiny");
+        Directory.CreateDirectory(tinyDir);
+        var onlyOld = Path.Combine(tinyDir, "sync-20260101.log");
+        File.WriteAllText(onlyOld, new string('x', 500));
+        File.SetLastWriteTimeUtc(onlyOld, new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        var tiny = new FileSyncLogger(tinyDir, retentionDays: 0, maxTotalBytes: 1, now: () => now);
+
+        tiny.Info("当前日志即使超上限也不能删");
+        Assert.False(File.Exists(onlyOld));
+        Assert.True(File.Exists(Path.Combine(tinyDir, "sync-20260115.log")));
+    }
+
     public void Dispose()
     {
         try { Directory.Delete(_dir, true); } catch { }

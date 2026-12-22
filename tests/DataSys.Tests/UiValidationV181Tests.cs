@@ -53,6 +53,10 @@ public class UiValidationV181Tests
 
         Assert.Null(TaskEditDialog.DuplicateNameError("新名字", ["备份", "文档"]));
         Assert.Null(TaskEditDialog.DuplicateNameError("备份", []));
+
+        // v2.0.3：Windows 上只差大小写的任务名会共用历史目录，按重名拦截
+        Assert.NotNull(TaskEditDialog.DuplicateNameError("Backup", ["backup"]));
+        Assert.NotNull(TaskEditDialog.DuplicateNameError("backup", ["Backup"]));
     }
 
     // ---------- 路径相同/嵌套拦截 ----------

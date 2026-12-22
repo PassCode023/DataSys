@@ -264,9 +264,12 @@ public sealed class MainForm : Form
 
     /// <summary>详情面板跟随目标：优先勾选项（勾选语义），无勾选时回退到点选行。</summary>
     private SyncTaskRunner? TrackedRunner()
+        => TrackedTaskName() is { } name ? _orchestrator?.Find(name) : null;
+
+    private string? TrackedTaskName()
     {
-        if (_list.CheckedItems.Count > 0) return _orchestrator?.Find(_list.CheckedItems[0].Text);
-        return SelectedRunner();
+        if (_list.CheckedItems.Count > 0) return _list.CheckedItems[0].Text;
+        return SelectedTaskName();
     }
 
     private async void AddTask()
@@ -392,11 +395,37 @@ public sealed class MainForm : Form
                 : "请先在列表中点选（或勾选）一个任务，再立即同步。");
             return;
         }
-        // 有任务行但编排器里没有 runner：要么确实禁用，要么启动失败（如部署缺原生库、状态库损坏）——必须区分，不能瞎猜
+        // 有任务行但编排器里没有 runner：禁用 / 配置无效（Core 已跳过）/ 启动失败（日志有详情）——区分说明
         var config = _configs.FirstOrDefault(c => c.Name == name);
-        Info(config is not null && !config.Enabled
-            ? $"任务「{name}」当前是禁用状态，请点「编辑」勾选「启用任务」后再同步。"
+        if (config is not null && !config.Enabled)
+        {
+            Info($"任务「{name}」当前是禁用状态，请点「编辑」勾选「启用任务」后再同步。");
+            return;
+        }
+        var taskError = TaskErrorForName(name, config);
+        Info(taskError is not null
+            ? $"任务「{name}」无法启动：{TaskErrorHeadline(taskError)}\n请点「编辑」修正配置后保存。"
             : $"任务「{name}」已保存但未能启动，请点顶部「查看日志」查看失败原因。");
+    }
+
+    /// <summary>任务无法启动的原因（v2.0.3）：编排器记录校验/启动失败原因；无编排器时现场按同一校验规则兜底。</summary>
+    private string? TaskErrorForName(string name, SyncTaskConfig? config = null)
+    {
+        config ??= _configs.FirstOrDefault(c => c.Name == name);
+        return _orchestrator?.GetTaskError(name)
+               ?? (config is not null && config.Enabled ? TaskConfigValidator.Validate(config) : null);
+    }
+
+    internal static string TaskErrorStatusText(string taskError)
+        => taskError.StartsWith("启动失败：", StringComparison.Ordinal) ? "启动失败" : "配置错误";
+
+    internal static string TaskErrorHeadline(string taskError)
+    {
+        if (taskError.StartsWith("配置无效：", StringComparison.Ordinal))
+            return "配置错误：" + taskError["配置无效：".Length..];
+        if (taskError.StartsWith("启动失败：", StringComparison.Ordinal))
+            return taskError;
+        return "配置错误：" + taskError;
     }
 
     /// <summary>对一个任务立即触发一轮同步：「立即同步」与详情面板的「重新扫描同步」共用（暂停中给出提示，同一口径）。</summary>
@@ -410,13 +439,25 @@ public sealed class MainForm : Form
         runner.TriggerNow();
     }
 
-    /// <summary>详情面板的「重新扫描同步」：对面板跟随的任务立即重跑一轮完整同步——重新扫描、
-    /// 重新比对、补上读不出来的目录里落下的文件（跳过防抖，不等自动重试）。</summary>
+    /// <summary>详情面板的「重新扫描同步」/「重试还原」（v2.0.3）：最近一次还原有失败文件时同一按钮
+    /// 变成重试还原（不必回历史窗体重选时间点）；否则立即重跑一轮完整同步——重新扫描、重新比对、
+    /// 补上读不出来的目录里落下的文件（跳过防抖，不等自动重试）。</summary>
     internal void ClickRescan()
     {
         if (TrackedRunner() is { } runner)
+        {
+            if (runner.HasFailedRestoreToRetry)
+            {
+                if (!runner.TryRetryLastRestore())
+                    Info("任务已暂停或已停止，请先恢复后再重试还原。");
+                return;
+            }
             SyncNow(runner);
+        }
     }
+
+    internal static string RescanButtonText(bool retryRestore)
+        => retryRestore ? "重试还原" : "重新扫描同步";
 
     private void PauseResumeSelected()
     {
@@ -433,8 +474,14 @@ public sealed class MainForm : Form
             return;
         }
         var config = _configs.FirstOrDefault(c => c.Name == name);
-        Info(config is not null && !config.Enabled
-            ? $"任务「{name}」当前是禁用状态，无需暂停/恢复。"
+        if (config is not null && !config.Enabled)
+        {
+            Info($"任务「{name}」当前是禁用状态，无需暂停/恢复。");
+            return;
+        }
+        var taskError = TaskErrorForName(name, config);
+        Info(taskError is not null
+            ? $"任务「{name}」无法启动：{TaskErrorHeadline(taskError)}\n请点「编辑」修正配置后保存。"
             : $"任务「{name}」已保存但未能启动，请点顶部「查看日志」查看失败原因。");
     }
 
@@ -483,7 +530,9 @@ public sealed class MainForm : Form
         var runner = _orchestrator?.Find(name);
         ShowOwned(new HistoryForm(config.Name, Path.Combine(AppPaths.StateDir, "history"), config.LocalPath, config.RemotePath,
             restoreTrigger: runner is null ? null : (folder, asOf) => runner.TryRestoreHistory(folder, asOf),   // v2.0.0 S2-c：文件夹时间点还原交通道串行执行
-            restoreVersionTrigger: runner is null ? null : v => runner.TryRestoreVersion(v)));   // v2.0.1：单版本还原同一条路径
+            restoreVersionTrigger: runner is null ? null : v => runner.TryRestoreVersion(v),   // v2.0.1：单版本还原同一条路径
+            restoreInProgress: runner is null ? null : () => runner.IsRestorePendingOrRunning,   // v2.0.3：按钮切成「取消还原」
+            cancelRestoreTrigger: runner is null ? null : () => runner.TryCancelRestore()));
     }
 
     /// <summary>全量内容校验（v2.0.0 S4，仅手动触发）：确认代价后交通道执行——把两端元数据一致的
@@ -546,10 +595,11 @@ public sealed class MainForm : Form
         return true;
     }
 
-    /// <summary>状态图标：运行中=绿色箭头，暂停=黄色双竖条，已停止=红色圆圈，异常=红圈叹号（与状态文字同行互补）。</summary>
-    internal static string StateIconKey(SyncTaskConfig config, SyncTaskState state)
+    /// <summary>状态图标：运行中=绿色箭头，暂停=黄色双竖条，已停止=红色圆圈，异常/无法启动=红圈叹号（与状态文字同行互补）。</summary>
+    internal static string StateIconKey(SyncTaskConfig config, SyncTaskState state, string? taskError = null)
     {
         if (!config.Enabled) return "stopped";
+        if (taskError is not null) return "error";
         return state switch
         {
             SyncTaskState.Paused => "paused",
@@ -605,9 +655,10 @@ public sealed class MainForm : Form
     /// <summary>状态列文本。空闲但上轮有失败动作 → 追加「（N 项待重试）」：
     /// 失败只存在于红色清单框时，任务行仍显示绿箭+等待，用户一瞥之下会误以为一切正常（v1.6.0 评估）。
     /// 计数优先取轮摘要（精确、无 60 条上限截断），无摘要时退回实时清单。</summary>
-    internal static string StatusCellText(SyncTaskConfig config, SyncTaskStatus? status)
+    internal static string StatusCellText(SyncTaskConfig config, SyncTaskStatus? status, string? taskError = null)
     {
         if (!config.Enabled) return "已禁用";
+        if (taskError is not null) return TaskErrorStatusText(taskError);
         var state = status?.State ?? SyncTaskState.Idle;
         if (state == SyncTaskState.Idle)
         {
@@ -625,10 +676,11 @@ public sealed class MainForm : Form
         return fromSummary > 0 ? fromSummary : status?.Live?.Failures.Count ?? 0;
     }
 
-    /// <summary>行前景色：禁用=灰、错误=红、空闲有失败待重试=橙；null=默认色。</summary>
-    internal static Color? RowColor(SyncTaskConfig config, SyncTaskStatus? status)
+    /// <summary>行前景色：禁用=灰、错误/无法启动=红、空闲有失败待重试=橙；null=默认色。</summary>
+    internal static Color? RowColor(SyncTaskConfig config, SyncTaskStatus? status, string? taskError = null)
     {
         if (!config.Enabled) return Color.Gray;
+        if (taskError is not null) return Color.Firebrick;
         return status?.State switch
         {
             SyncTaskState.Error => Color.Firebrick,
@@ -714,6 +766,10 @@ public sealed class MainForm : Form
 
     /// <summary>详情面板头部文本（测试断言占位符/摘要切换）。</summary>
     internal string DetailHeaderText => _detailHeader.Text;
+
+    internal string DetailCurrentText => _detailCurrent.Text;
+
+    internal string RescanButtonTextForTest => _btnRescan.Text;
 
     // ---------- 悬浮显示（v1.7.3） ----------
 
@@ -866,6 +922,7 @@ public sealed class MainForm : Form
             {
                 var runner = _orchestrator?.Find(config.Name);
                 var status = runner?.Status;
+                var taskError = TaskErrorForName(config.Name, config);
                 ListViewItem? item = null;
                 for (var i = 0; i < _list.Items.Count; i++)
                 {
@@ -877,15 +934,15 @@ public sealed class MainForm : Form
                     for (var s = 0; s < 5; s++) item.SubItems.Add(string.Empty);
                     _list.Items.Add(item);
                 }
-                item.ImageKey = StateIconKey(config, status?.State ?? SyncTaskState.Idle);
+                item.ImageKey = StateIconKey(config, status?.State ?? SyncTaskState.Idle, taskError);
                 item.SubItems[1].Text = ModeName(config.Mode);
                 item.SubItems[2].Text = config.LocalPath;
                 item.SubItems[3].Text = config.RemotePath;
-                item.SubItems[4].Text = StatusCellText(config, status);
+                item.SubItems[4].Text = StatusCellText(config, status, taskError);
                 item.SubItems[5].Text = status?.LastPassAtUtc is null
                     ? "—"
                     : status.LastPassAtUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
-                item.ForeColor = RowColor(config, status) ?? _list.ForeColor;
+                item.ForeColor = RowColor(config, status, taskError) ?? _list.ForeColor;
                 var wantChecked = checkedNames.Contains(config.Name);
                 if (item.Checked != wantChecked)
                     item.Checked = wantChecked;   // 仅在变化时设置，刷新期零事件
@@ -927,6 +984,24 @@ public sealed class MainForm : Form
         var runner = TrackedRunner();
         if (runner is null)
         {
+            // v2.0.3：配置无效/启动失败的任务没有 runner，但必须让用户看到「为什么它不动」——
+            // 旧实现只显示占位符，任务行还是绿箭+等待文件变化，用户点同步才得到一句模糊提示
+            var trackedName = TrackedTaskName();
+            var config = trackedName is null ? null : _configs.FirstOrDefault(c => c.Name == trackedName);
+            var taskError = trackedName is null ? null : TaskErrorForName(trackedName, config);
+            if (config is not null && taskError is not null)
+            {
+                var errorLabel = TaskErrorStatusText(taskError);
+                _detailHeader.Text = $"「{trackedName}」{TaskErrorHeadline(taskError)}";
+                _detailCurrent.Text = errorLabel == "配置错误"
+                    ? "请点上方「编辑」修正配置后保存（保存时会重新校验）"
+                    : "请点上方「查看日志」查看启动失败详情";
+                _detailBar.Visible = false;
+                _detailLog.Visible = false;
+                _rescanRow.Visible = false;
+                _detailFailures.Visible = false;
+                return;
+            }
             _detailHeader.Text = "勾选上方任务查看实时进度";
             _detailCurrent.Text = "";
             _detailBar.Visible = false;
@@ -1044,9 +1119,11 @@ public sealed class MainForm : Form
         _detailFailures.Visible = failText.Length > 0;   // 空块折叠
         if (_detailFailures.Text != failText)
             _detailFailures.Text = failText;
-        // 同步进行中不显示：通道进行中的点击只会排到收尾之后，按钮看着像没反应；
-        // 本轮清单在通道开始时已清空，有问题的话收尾后按钮会再出现
-        _rescanRow.Visible = failText.Length > 0 && status.State != SyncTaskState.Syncing;
+        // v2.0.3：最近一次还原有失败文件时按钮变成「重试还原」（失败清单可能被后续无关轮次清空，
+        // 但失败还原仍可重试）；同步进行中不显示——通道进行中的点击只会排到收尾之后，看着像没反应
+        var retryRestore = runner.HasFailedRestoreToRetry;
+        _btnRescan.Text = RescanButtonText(retryRestore);
+        _rescanRow.Visible = (failText.Length > 0 || retryRestore) && status.State != SyncTaskState.Syncing;
     }
 
     /// <summary>红色提示框的文本：读不出来的目录在前（整段子树本轮没处理，比单个动作失败面更大），

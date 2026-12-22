@@ -2,7 +2,9 @@ using DataSys.App;
 using DataSys.App.Gate;
 using DataSys.App.UI;
 using DataSys.Core.Config;
+using DataSys.Core.Exec;
 using DataSys.Core.History;
+using DataSys.Core.Logging;
 using DataSys.Core.Model;
 using DataSys.Core.Runtime;
 
@@ -441,6 +443,214 @@ public class HistoryRestoreTests
         {
             orchestrator.Dispose();
             try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
+    // ---------- v2.0.3：还原体验（预览计数 / 文件夹建议 / 进度 / 取消 / 失败重试） ----------
+
+    private sealed class RestoreGate
+    {
+        public volatile bool Armed;
+        public readonly ManualResetEventSlim Entered = new(false);
+        public readonly ManualResetEventSlim Release = new(false);
+    }
+
+    [Fact]
+    public void 还原预览计数与历史窗体_文件夹下拉建议和取消按钮状态()
+    {
+        LayoutGateTests.StaRun(() =>
+        {
+            var root = Path.Combine(Path.GetTempPath(), $"datasync-hrest-v203-{Guid.NewGuid():N}");
+            var src = Path.Combine(root, "src");
+            var histRoot = Path.Combine(root, "hist");
+            var l = Path.Combine(root, "L");
+            var r = Path.Combine(root, "R");
+            Directory.CreateDirectory(Path.Combine(src, "docs", "sub"));
+            Directory.CreateDirectory(Path.Combine(src, "other"));
+            Directory.CreateDirectory(l);
+            Directory.CreateDirectory(r);
+            try
+            {
+                var hist = new HistoryStore(histRoot, "任务T");
+                var t1 = new DateTime(2026, 12, 17, 10, 0, 0);
+                var t2 = new DateTime(2026, 12, 17, 11, 0, 0);
+                File.WriteAllText(Path.Combine(src, "docs", "a.txt"), "a1");
+                File.WriteAllText(Path.Combine(src, "docs", "sub", "b.txt"), "b1");
+                File.WriteAllText(Path.Combine(src, "other", "c.txt"), "c1");
+                hist.Archive(src, "docs/a.txt", t1);
+                File.WriteAllText(Path.Combine(src, "docs", "a.txt"), "a2");
+                hist.Archive(src, "docs/a.txt", t2);
+                hist.Archive(src, "docs/sub/b.txt", t1);
+                hist.Archive(src, "other/c.txt", t2);
+
+                var all = hist.ListAll();
+                var asOf = t1.AddMinutes(30);
+                var docsVersions = hist.VersionsAsOf("docs", asOf);
+                Assert.Equal(["docs/a.txt"], docsVersions.Select(v => v.RelPath).ToArray());
+                var docsCounts = HistoryForm.PreviewCounts("docs", docsVersions, all);
+                Assert.Equal(1, docsCounts.ToRestore);
+                Assert.Equal(1, docsCounts.Keep);   // docs/sub/b.txt 在该时间点之后没有归档 → 保持不动
+                var allCounts = HistoryForm.PreviewCounts("", hist.VersionsAsOf("", asOf), all);
+                Assert.Equal(2, allCounts.ToRestore);
+                Assert.Equal(1, allCounts.Keep);
+
+                var active = false;
+                using var form = DesignSize.Form(new HistoryForm("任务T", histRoot, l, r,
+                    restoreTrigger: (_, _) => true,
+                    restoreVersionTrigger: _ => true,
+                    restoreInProgress: () => active,
+                    cancelRestoreTrigger: () => true));
+                form.StartPosition = FormStartPosition.Manual;
+                form.Location = new Point(-20000, -20000);
+                form.Show();
+                Application.DoEvents();
+                form.Reload("任务T", histRoot);
+
+                Assert.Equal(["docs", "docs/sub", "other"],
+                    form.FolderBox.Items.Cast<object>().Select(x => x.ToString()).ToArray());
+                Assert.Equal("还原到该时间点…", form.RestoreFolderButton.Text);
+
+                active = true;
+                form.RefreshRestoreButton();
+                Assert.Equal("取消还原", form.RestoreFolderButton.Text);
+                Assert.False(form.FolderBox.Enabled);
+                Assert.True(form.RestoreFolderButton.Enabled);
+
+                active = false;
+                form.RefreshRestoreButton();
+                Assert.Equal("还原到该时间点…", form.RestoreFolderButton.Text);
+                Assert.True(form.FolderBox.Enabled);
+            }
+            finally { try { Directory.Delete(root, true); } catch { } }
+        });
+    }
+
+    [Fact]
+    public void 还原失败_保留失败标记_解除占用后重试成功并清除标记()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"datasync-hrest-retry-{Guid.NewGuid():N}");
+        var local = Path.Combine(root, "L");
+        var remote = Path.Combine(root, "R");
+        var runner = StartRestoreTask(root, "失败重试", maxVersions: 10, out var orchestrator);
+        var summaries = new List<SyncPassSummary>();
+        runner.PassCompleted += (_, e) => { lock (summaries) summaries.Add(e.Summary); };
+        try
+        {
+            File.WriteAllText(Path.Combine(local, "doc.txt"), "d1");
+            File.WriteAllText(Path.Combine(local, "other.txt"), "o1");
+            Assert.True(WaitUntil(() => TryRead(Path.Combine(remote, "doc.txt")) == "d1"
+                                         && TryRead(Path.Combine(remote, "other.txt")) == "o1"), "等待首轮同步");
+            WaitIdle(runner);
+            var t = DateTime.Now.AddSeconds(-1);
+            File.WriteAllText(Path.Combine(local, "doc.txt"), "d2-longer");
+            File.WriteAllText(Path.Combine(local, "other.txt"), "o2-longer");
+            Assert.True(WaitUntil(() => TryRead(Path.Combine(remote, "doc.txt")) == "d2-longer"
+                                         && TryRead(Path.Combine(remote, "other.txt")) == "o2-longer"), "等待覆盖同步");
+            WaitIdle(runner);
+
+            var lockedPath = Path.Combine(remote, "other.txt");
+            using (File.Open(lockedPath, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                Assert.True(runner.TryRestoreHistory("", t), "还原请求应被接受");
+                Assert.True(WaitUntil(() => { lock (summaries) return summaries.Any(s => s.ScanNote?.StartsWith("历史还原") == true); }), "等待还原通道");
+                WaitIdle(runner);
+                SyncPassSummary failed;
+                lock (summaries) failed = summaries.First(s => s.ScanNote?.StartsWith("历史还原") == true);
+                Assert.Equal(1, failed.Failed);
+                Assert.True(runner.HasFailedRestoreToRetry, "有失败文件的还原应留下重试入口");
+                Assert.False(runner.TryCancelRestore(), "没有排队/执行中的还原时取消应返回 false");
+            }
+
+            int before;
+            lock (summaries) before = summaries.Count;
+            Assert.True(runner.TryRetryLastRestore(), "解除占用后应能一键重试上次还原");
+            Assert.False(runner.HasFailedRestoreToRetry, "重试已排队，旧失败标记清除");
+            Assert.True(WaitUntil(() =>
+            {
+                lock (summaries) return summaries.Skip(before).Any(s => s.ScanNote?.StartsWith("历史还原") == true && s.Failed == 0);
+            }), "等待重试还原成功");
+            WaitIdle(runner);
+
+            Assert.Equal("d1", File.ReadAllText(Path.Combine(local, "doc.txt")));
+            Assert.Equal("d1", File.ReadAllText(Path.Combine(remote, "doc.txt")));
+            Assert.Equal("o1", File.ReadAllText(Path.Combine(local, "other.txt")));
+            Assert.Equal("o1", File.ReadAllText(Path.Combine(remote, "other.txt")));
+            Assert.False(runner.HasFailedRestoreToRetry);
+        }
+        finally
+        {
+            orchestrator.Dispose();
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void 还原可取消_当前文件完成后停止_其余保持不动_摘要标注已取消()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"datasync-hrest-cancel-{Guid.NewGuid():N}");
+        var local = Path.Combine(root, "L");
+        var remote = Path.Combine(root, "R");
+        Directory.CreateDirectory(local);
+        Directory.CreateDirectory(remote);
+        var gate = new RestoreGate();
+        var config = new SyncTaskConfig("取消还原", SyncMode.Bidirectional, local, remote)
+        {
+            DebounceMs = 200,
+            PollIntervalSec = 3600,
+        };
+        using var runner = new SyncTaskRunner(config, Path.Combine(root, "state", "state.db"),
+            new FileSyncLogger(Path.Combine(root, "logs")),
+            beforeRestoreFile: rel =>
+            {
+                if (gate.Armed && rel == "a.txt")
+                {
+                    gate.Entered.Set();
+                    gate.Release.Wait(TimeSpan.FromSeconds(10));
+                }
+            });
+        var summaries = new List<SyncPassSummary>();
+        runner.PassCompleted += (_, e) => { lock (summaries) summaries.Add(e.Summary); };
+        try
+        {
+            File.WriteAllText(Path.Combine(local, "a.txt"), "v1");
+            File.WriteAllText(Path.Combine(local, "b.txt"), "v1");
+            runner.Start();
+            Assert.True(WaitUntil(() => TryRead(Path.Combine(remote, "a.txt")) == "v1"
+                                         && TryRead(Path.Combine(remote, "b.txt")) == "v1"), "等待首轮同步");
+            WaitIdle(runner);
+
+            var t = DateTime.Now.AddSeconds(-1);
+            File.WriteAllText(Path.Combine(local, "a.txt"), "v2-longer");
+            File.WriteAllText(Path.Combine(local, "b.txt"), "v2-longer");
+            Assert.True(WaitUntil(() => TryRead(Path.Combine(remote, "a.txt")) == "v2-longer"
+                                         && TryRead(Path.Combine(remote, "b.txt")) == "v2-longer"), "等待覆盖同步（旧版进历史库）");
+            WaitIdle(runner);
+
+            gate.Armed = true;
+            Assert.True(runner.TryRestoreHistory("", t), "还原请求应被接受");
+            Assert.True(gate.Entered.Wait(TimeSpan.FromSeconds(10)), "还原应开始处理 a.txt");
+            Assert.True(runner.IsRestorePendingOrRunning, "取消前应处于还原进行中");
+            Assert.True(runner.TryCancelRestore(), "应能取消进行中的还原");
+            gate.Release.Set();
+            Assert.True(WaitUntil(() => { lock (summaries) return summaries.Any(s => s.ScanNote?.StartsWith("历史还原已取消") == true); }),
+                "应发布已取消摘要");
+            WaitIdle(runner);
+
+            SyncPassSummary canceled;
+            lock (summaries) canceled = summaries.First(s => s.ScanNote?.StartsWith("历史还原已取消") == true);
+            Assert.Equal(0, canceled.Failed);
+            Assert.Contains("已还原 1 个文件", canceled.ScanNote);
+            // 取消发生在 a.txt 处理期间：当前文件完成后停止 → a 两端还原为 v1，未轮到的 b 两端保持 v2
+            Assert.Equal("v1", File.ReadAllText(Path.Combine(local, "a.txt")));
+            Assert.Equal("v1", File.ReadAllText(Path.Combine(remote, "a.txt")));
+            Assert.Equal("v2-longer", File.ReadAllText(Path.Combine(local, "b.txt")));
+            Assert.Equal("v2-longer", File.ReadAllText(Path.Combine(remote, "b.txt")));
+        }
+        finally
+        {
+            gate.Release.Set();
+            runner.Stop();
+            try { Directory.Delete(root, true); } catch { }
         }
     }
 }

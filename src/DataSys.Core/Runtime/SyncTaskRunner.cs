@@ -50,6 +50,7 @@ public sealed class SyncTaskRunner : IDisposable
     private readonly Func<SyncPassOptions, SyncPassResult> _passRunner;
     private readonly Func<SyncPassOptions, IReadOnlyList<Exec.FailedAction>, IReadOnlyList<ScanError>, SyncPassResult> _retryRunner;
     private readonly Func<IReadOnlyList<ScanError>, CancellationToken, IReadOnlyList<ScanError>> _probeRunner;
+    private readonly Action<string>? _beforeRestoreFile;   // 测试接缝：还原每个文件前调用（阻塞以确定性地验证取消）；生产 null
 
     private readonly object _gate = new();
     private bool _passRequested;
@@ -92,9 +93,11 @@ public sealed class SyncTaskRunner : IDisposable
         ISyncLogger? logger = null, TimeSpan[]? retryDelays = null,
         Func<SyncPassOptions, SyncPassResult>? passOverride = null,
         Func<SyncPassOptions, IReadOnlyList<Exec.FailedAction>, IReadOnlyList<ScanError>, SyncPassResult>? retryOverride = null,
-        Func<IReadOnlyList<ScanError>, CancellationToken, IReadOnlyList<ScanError>>? probeOverride = null)
+        Func<IReadOnlyList<ScanError>, CancellationToken, IReadOnlyList<ScanError>>? probeOverride = null,
+        Action<string>? beforeRestoreFile = null)
     {
         _config = config;
+        _beforeRestoreFile = beforeRestoreFile;
         _localRoot = CanonicalRoot(config.LocalPath);
         _remoteRoot = CanonicalRoot(config.RemotePath);
         // 基线常驻内存：首轮 LoadBaseline 后驻留，此后每轮通道不再全量读库（写穿落库，语义不变）
@@ -278,8 +281,62 @@ public sealed class SyncTaskRunner : IDisposable
     internal readonly record struct RestoreRequest(string Folder, DateTime AsOf, History.HistoryStore.HistoryVersion? Single);
 
     private RestoreRequest? _restoreRequest;   // 历史还原请求（_gate 内读写，v2.0.0 S2-c）
+    private RestoreRequest? _lastFailedRestore;   // v2.0.3：最近一次有文件失败的还原请求（供界面「重试还原」）
+    private int _restoreRunning;   // 还原通道执行中（Volatile）
     private bool _verifyDue;   // 全量内容校验请求（v2.0.0 S4，仅手动触发）
     private int _verifyRunning;   // 校验通道执行中（Volatile）
+
+    /// <summary>历史还原排队中或正在执行（v2.0.3：历史窗体据此把还原按钮切换成「取消还原」）。</summary>
+    public bool IsRestorePendingOrRunning
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _restoreRequest is not null
+                       || (Volatile.Read(ref _restoreRunning) != 0 && _status.State == SyncTaskState.Syncing);
+            }
+        }
+    }
+
+    /// <summary>最近一次还原有文件失败、且还没被重试/新的还原请求取代（界面「重试还原」入口依据）。</summary>
+    public bool HasFailedRestoreToRetry
+    {
+        get { lock (_gate) return _lastFailedRestore is not null; }
+    }
+
+    /// <summary>取消排队中或正在执行的还原（v2.0.3）。排队中直接撤销；执行中取消当前通道——
+    /// 当前文件完成后停止（逐文件边界检查取消），已还原的文件保持已还原（当前内容已存档可撤销）。
+    /// 返回是否真的取消了（没有排队/执行中的还原时为 false）。</summary>
+    public bool TryCancelRestore()
+    {
+        bool running;
+        lock (_gate)
+        {
+            if (_restoreRequest is not null)
+            {
+                _restoreRequest = null;
+                return true;
+            }
+            running = Volatile.Read(ref _restoreRunning) != 0;
+            if (!running) return false;
+        }
+        return TryCancelCurrentPass();
+    }
+
+    /// <summary>重新排队最近一次失败的还原（v2.0.3：失败文件锁定解除等场景不必重新选时间点/选版本）。
+    /// 暂停/停止或没有待重试的失败还原时返回 false。</summary>
+    public bool TryRetryLastRestore()
+    {
+        lock (_gate)
+        {
+            if (!_running || _paused || _lastFailedRestore is null) return false;
+            _restoreRequest = _lastFailedRestore;
+            _lastFailedRestore = null;
+            Pulse();
+            return true;
+        }
+    }
 
     /// <summary>全量内容校验已排队或正在执行（v2.0.1：界面据此把「内容校验」按钮切换成「取消校验」）。
     /// 「执行中」以通道确实在进行中为准：状态是在通道收尾时发布的，而执行标志要等通道循环回到外层才清——
@@ -348,6 +405,7 @@ public sealed class SyncTaskRunner : IDisposable
         {
             if (!_running || _paused) return false;
             _restoreRequest = new RestoreRequest(folderRel, asOf, null);
+            _lastFailedRestore = null;
             Pulse();
             return true;
         }
@@ -364,6 +422,7 @@ public sealed class SyncTaskRunner : IDisposable
             if (!_running || _paused) return false;
             if (!_history.Owns(version.ArchivePath)) return false;   // 只接受本任务历史库里的归档
             _restoreRequest = new RestoreRequest(version.RelPath, version.ArchivedAt, version);
+            _lastFailedRestore = null;
             Pulse();
             return true;
         }
@@ -435,7 +494,12 @@ public sealed class SyncTaskRunner : IDisposable
                 if (verify) _verifyDue = false;   // v2.0.1：只有真的被执行才清——旧实现无条件清零，与其他触发撞拍时用户点的校验被静默丢弃
             }
             if (!run) continue;
-            if (restore) RunRestorePass(restoreRequest);
+            if (restore)
+            {
+                Volatile.Write(ref _restoreRunning, 1);
+                try { RunRestorePass(restoreRequest); }
+                finally { Volatile.Write(ref _restoreRunning, 0); }
+            }
             else if (verify)
             {
                 Volatile.Write(ref _verifyRunning, 1);   // 界面据此把「内容校验」切成「取消校验」
@@ -659,6 +723,8 @@ public sealed class SyncTaskRunner : IDisposable
             _live = _live with
             {
                 Phase = Exec.SyncProgressPhase.Execute,
+                Total = 0,
+                Done = 0,
                 Failures = [],
                 ScanErrors = [],
                 UnknownFiles = [],
@@ -679,9 +745,15 @@ public sealed class SyncTaskRunner : IDisposable
         }
         try
         {
-            result = RestoreVersions(request, cts.Token);
+            var progress = new PassProgressReporter(this);
+            var (restoredResult, canceled) = RestoreVersions(request, cts.Token, progress);
+            result = restoredResult;
+            lock (_gate)
+                _lastFailedRestore = !canceled && result.Failures.Count > 0 ? request : null;
             var summary = SyncPassSummary.From(DateTime.UtcNow, result);
-            _log.Info($"任务 {_config.Name}：历史还原完成——{result.ScanNote}");
+            _log.Info(canceled
+                ? $"任务 {_config.Name}：历史还原已取消——{result.ScanNote}"
+                : $"任务 {_config.Name}：历史还原完成——{result.ScanNote}");
             CompletePass(SyncTaskState.Idle, summary, result);
             PassCompleted?.Invoke(this, new PassCompletedEventArgs(summary));
         }
@@ -706,7 +778,8 @@ public sealed class SyncTaskRunner : IDisposable
         ResetPollPhase();
     }
 
-    private SyncPassResult RestoreVersions(RestoreRequest request, CancellationToken ct)
+    private (SyncPassResult Result, bool Canceled) RestoreVersions(
+        RestoreRequest request, CancellationToken ct, IProgress<Exec.SyncPassProgress>? progress)
     {
         var versions = request.Single is { } one
             ? new List<History.HistoryStore.HistoryVersion> { one }
@@ -719,12 +792,27 @@ public sealed class SyncTaskRunner : IDisposable
         var failures = new List<Exec.FailedAction>();
         var records = new List<Exec.SyncActionRecord>();
         var restored = 0;
+        var processed = 0;
+        long bytesDone = 0;
+        var canceled = false;
+        var startedUtc = DateTime.UtcNow;
         log.Add($"历史还原开始：{scope}，{versions.Count} 个文件有待还原");
+        progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Execute,
+            Total: versions.Count, Done: 0, BytesDone: 0, PassStartedUtc: startedUtc));
         foreach (var v in versions)
         {
-            ct.ThrowIfCancellationRequested();
+            // 逐文件检查取消（当前文件完成后停止）：已还原的文件保持已还原（当前内容已存档可撤销），
+            // 未轮到的文件保持不动（v2.0.3：还原可取消）
+            if (ct.IsCancellationRequested)
+            {
+                canceled = true;
+                break;
+            }
+            progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Execute,
+                Total: versions.Count, Done: processed, Current: v.RelPath, BytesDone: bytesDone, PassStartedUtc: startedUtc));
             try
             {
+                _beforeRestoreFile?.Invoke(v.RelPath);
                 // 归档文件可能已被清理（枚举与执行之间）：读不到按该文件失败处理，不拖垮整次还原
                 var mtimeUtc = File.GetLastWriteTimeUtc(v.ArchivePath);
                 var bytes = new FileInfo(v.ArchivePath).Length;
@@ -824,24 +912,39 @@ public sealed class SyncTaskRunner : IDisposable
                     Detail: v.ArchivePath,
                     Summary: $"还原（{v.ArchivedAt:yyyy-MM-dd HH:mm:ss} 的版本，写回两端）"));
                 restored++;
+                processed++;
+                bytesDone += bytes;
                 log.Add($"还原 {v.RelPath}（{v.ArchivedAt:yyyy-MM-dd HH:mm:ss} 的版本）→ 两端已一致");
+                progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Execute,
+                    Total: versions.Count, Done: processed, LogLine: log[^1], BytesDone: bytesDone, PassStartedUtc: startedUtc));
             }
             catch (Exception ex)
             {
-                var reason = $"还原 {v.RelPath} 失败：{ex.Message}";
-                failures.Add(new Exec.FailedAction(new ActionItem(ActionKind.CopyToLocal, v.RelPath), reason));
+                var reason = $"还原 {v.RelPath} 失败：{SyncExecutor.DescribeFailure(ex)}";
+                var failure = new Exec.FailedAction(new ActionItem(ActionKind.CopyToLocal, v.RelPath), reason);
+                failures.Add(failure);
+                processed++;
                 log.Add(reason + "，该文件保持不动");
+                progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Execute,
+                    Total: versions.Count, Done: processed, LogLine: log[^1], Failure: failure,
+                    BytesDone: bytesDone, PassStartedUtc: startedUtc));
             }
         }
-        log.Add($"历史还原结束：{restored} 个文件已还原，{failures.Count} 个失败（保持不动），其余文件没有晚于该时间点的归档、保持不动");
-        return new SyncPassResult(0, 0, 0, 0, failures, log, AffectedFiles: affected, ScannedEntries: versions.Count)
+        if (canceled)
+            log.Add($"历史还原已取消：已还原 {restored} 个文件，其余文件保持不动");
+        else
+            log.Add($"历史还原结束：{restored} 个文件已还原，{failures.Count} 个失败（保持不动），其余文件没有晚于该时间点的归档、保持不动");
+        var result = new SyncPassResult(0, 0, 0, 0, failures, log, AffectedFiles: affected, ScannedEntries: versions.Count)
         {
             ConflictDetails = [],
             Actions = records,
-            ScanNote = request.Single is null
-                ? $"历史还原：{restored} 个文件 → {request.AsOf:yyyy-MM-dd HH:mm:ss}"
-                : $"历史还原：{restored} 个文件（{request.Single.ArchivedAt:yyyy-MM-dd HH:mm:ss} 的版本）",
+            ScanNote = canceled
+                ? $"历史还原已取消：已还原 {restored} 个文件"
+                : request.Single is null
+                    ? $"历史还原：{restored} 个文件 → {request.AsOf:yyyy-MM-dd HH:mm:ss}"
+                    : $"历史还原：{restored} 个文件（{request.Single.ArchivedAt:yyyy-MM-dd HH:mm:ss} 的版本）",
         };
+        return (result, canceled);
     }
 
     private static void TryDeleteFile(string path)

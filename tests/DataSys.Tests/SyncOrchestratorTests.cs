@@ -247,6 +247,24 @@ public class SyncOrchestratorTests : IDisposable
         File.WriteAllText(Path.Combine(_lb, "ok.txt"), "ok");
         Assert.True(WaitUntil(() => File.Exists(Path.Combine(_rb, "ok.txt"))), "合法任务应照常同步");
         Assert.True(logger.Lines.Any(l => l.Contains("坏任务") && l.Contains("跳过")), "跳过必须写日志、让用户可见");
+        Assert.Contains("配置无效", orch.GetTaskError("坏任务"));   // v2.0.3：原因供界面展示
+        Assert.Null(orch.GetTaskError("好任务"));
+    }
+
+    [Fact]
+    public void 任务名只差大小写_按重名只启动第一个()
+    {
+        TaskConfigStore.Save(_cfgPath,
+        [
+            new("Work", SyncMode.ToRemote, _la, _ra),
+            new("work", SyncMode.ToRemote, _lb, _rb),
+        ]);
+        using var orch = new SyncOrchestrator(_cfgPath, _stateDir);
+        orch.StartAll();
+
+        Assert.Single(orch.Tasks);
+        Assert.NotNull(orch.Find("Work"));
+        Assert.Null(orch.Find("work"));
     }
 
     [Fact]

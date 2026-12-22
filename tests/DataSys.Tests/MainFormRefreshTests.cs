@@ -49,6 +49,93 @@ public class MainFormRefreshTests
         Assert.Equal("stopped", MainForm.StateIconKey(disabled, SyncTaskState.Error));
     }
 
+    // ---------- v2.0.3：配置无效/启动失败的任务在界面可见 ----------
+
+    [Fact]
+    public void 无法启动的任务_状态文本着色与图标映射()
+    {
+        var config = Config("坏任务");
+        var configError = "配置无效：本地路径不能为空。";
+        var startupError = "启动失败：状态库损坏";
+
+        Assert.Equal("配置错误", MainForm.StatusCellText(config, null, configError));
+        Assert.Equal(Color.Firebrick, MainForm.RowColor(config, null, configError));
+        Assert.Equal("error", MainForm.StateIconKey(config, SyncTaskState.Idle, configError));
+
+        Assert.Equal("启动失败", MainForm.StatusCellText(config, null, startupError));
+        Assert.Equal(Color.Firebrick, MainForm.RowColor(config, null, startupError));
+        Assert.Equal("error", MainForm.StateIconKey(config, SyncTaskState.Idle, startupError));
+
+        Assert.Equal("配置错误：本地路径不能为空。", MainForm.TaskErrorHeadline(configError));
+        Assert.Equal("启动失败：状态库损坏", MainForm.TaskErrorHeadline(startupError));
+        Assert.Equal("配置错误：路径格式无效", MainForm.TaskErrorHeadline("路径格式无效"));   // 校验兜底文本（无前缀）
+
+        // 无错误时原语义不变
+        Assert.Equal("等待文件变化", MainForm.StatusCellText(config, null, null));
+        Assert.Null(MainForm.RowColor(config, null, null));
+        Assert.Equal("run", MainForm.StateIconKey(config, SyncTaskState.Idle, null));
+
+        // v2.0.3：还原失败时的重试入口按钮文案
+        Assert.Equal("重试还原", MainForm.RescanButtonText(true));
+        Assert.Equal("重新扫描同步", MainForm.RescanButtonText(false));
+    }
+
+    [Fact]
+    public void 配置无效任务_列表显示配置错误_详情头部给出具体原因()
+    {
+        var stateDir = Path.Combine(Path.GetTempPath(), $"datasync-ui-cfgerr-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(stateDir);
+        try
+        {
+            LayoutGateTests.StaRun(() =>
+            {
+                ResetUiState();
+                var remote = Path.Combine(stateDir, "远程");
+                Directory.CreateDirectory(remote);
+                var bad = new SyncTaskConfig("坏任务", SyncMode.ToRemote, "", remote);
+                var configPath = Path.Combine(stateDir, "tasks.json");
+                TaskConfigStore.Save(configPath, [bad]);
+                using var orch = new SyncOrchestrator(configPath, Path.Combine(stateDir, "db"));
+                orch.StartAll();
+                try
+                {
+                    Assert.Null(orch.Find("坏任务"));
+                    Assert.Contains("配置无效", orch.GetTaskError("坏任务"));
+
+                    using var main = DesignSize.Form(new MainForm(orch));
+                    main.RefreshRows([bad]);
+                    _ = main.TaskList.Handle;
+                    var row = main.TaskList.Items[0];
+                    Assert.Equal("配置错误", row.SubItems[4].Text);
+                    Assert.Equal(Color.Firebrick, row.ForeColor);
+                    Assert.Equal("error", row.ImageKey);
+
+                    main.TaskList.Items[0].Checked = true;
+                    main.UpdateDetails();
+                    Assert.Contains("「坏任务」", main.DetailHeaderText);
+                    Assert.Contains("配置错误", main.DetailHeaderText);
+                    Assert.Contains("本地路径不能为空", main.DetailHeaderText);
+                    Assert.Contains("编辑", main.DetailCurrentText);
+
+                    // 修正配置并重载后错误状态清除、任务正常启动
+                    var good = bad with { LocalPath = Path.Combine(stateDir, "本地") };
+                    Directory.CreateDirectory(good.LocalPath);
+                    TaskConfigStore.Save(configPath, [good]);
+                    orch.Reload();
+                    Assert.NotNull(orch.Find("坏任务"));
+                    Assert.Null(orch.GetTaskError("坏任务"));
+                    main.RefreshRows([good]);
+                    Assert.NotEqual("配置错误", main.TaskList.Items[0].SubItems[4].Text);
+                }
+                finally { orch.Dispose(); }
+            });
+        }
+        finally
+        {
+            try { Directory.Delete(stateDir, true); } catch { }
+        }
+    }
+
     [Fact]
     public void 行首图标_随任务状态与启用变化()
     {

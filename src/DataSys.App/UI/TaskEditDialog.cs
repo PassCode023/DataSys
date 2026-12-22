@@ -353,11 +353,11 @@ public sealed class TaskEditDialog : Form
     private static void SetClamped(NumericUpDown box, long value)
         => box.Value = Math.Clamp(value, (long)box.Minimum, (long)box.Maximum);
 
-    /// <summary>任务名查重（v1.8.1，纯函数）：与编排器字典同口径（区分大小写的精确重名）。
-    /// 重名任务的第二个会被编排器跳过、永远不同步——入口必须拦住。</summary>
+    /// <summary>任务名查重（v1.8.1，纯函数；v2.0.3 起大小写不敏感）：与编排器同口径——
+    /// Windows 上仅大小写不同的任务名会共用历史目录，统一按重名拦截。</summary>
     internal static string? DuplicateNameError(string name, IReadOnlyCollection<string> takenNames)
-        => takenNames.Contains(name, StringComparer.Ordinal)
-            ? $"已存在同名任务「{name}」，请换一个任务名。"
+        => takenNames.Contains(name, StringComparer.OrdinalIgnoreCase)
+            ? $"已存在同名任务「{name}」（重名按大小写不敏感判断），请换一个任务名。"
             : null;
 
     /// <summary>本地/远程路径配对校验（v2.0.2：判定下沉到 Core，与编排器启动校验同一份口径；

@@ -16,6 +16,7 @@ public sealed class SyncOrchestrator : IDisposable
     private readonly ISyncLogger _log;
     private readonly object _gate = new();
     private readonly Dictionary<string, SyncTaskRunner> _runners = [];   // key = 任务名
+    private readonly Dictionary<string, string> _taskErrors = new(StringComparer.OrdinalIgnoreCase);   // v2.0.3：无法启动的任务及原因（界面展示）
 
     public SyncOrchestrator(string configPath, string stateDir, ISyncLogger? logger = null)
     {
@@ -40,12 +41,20 @@ public sealed class SyncOrchestrator : IDisposable
         lock (_gate) return _runners.GetValueOrDefault(name);
     }
 
+    /// <summary>最近一次启动/重载时该任务未能启动的原因（配置无效或启动异常）；正常启动/禁用为 null。
+    /// v2.0.3：主窗体据此在任务行显示「配置错误/启动失败」并在详情面板展示具体原因。</summary>
+    public string? GetTaskError(string name)
+    {
+        lock (_gate) return _taskErrors.GetValueOrDefault(name);
+    }
+
     public void StartAll()
     {
         List<SyncTaskConfig> configs;
         lock (_gate) configs = TaskConfigStore.Load(_configPath);
 
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var errors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);   // v2.0.3：大小写不敏感（Windows 上历史目录/文件夹同名，任务名只差大小写会共用历史目录）
         foreach (var config in configs)
         {
             if (!config.Enabled) continue;
@@ -54,15 +63,17 @@ public sealed class SyncOrchestrator : IDisposable
             var error = TaskConfigValidator.Validate(config);
             if (error is not null)
             {
+                var reason = $"配置无效：{error}";
                 _log.Warn($"任务「{config.Name}」配置无效，已跳过：{error}");
+                errors[config.Name ?? ""] = reason;
                 continue;
             }
             var normalized = TaskConfigValidator.Normalize(config);
-            // 重名防线（v1.8.1）：字典键冲突的第二个任务此前被静默跳过（连日志都没有），
+            // 重名防线（v1.8.1；v2.0.3 起大小写不敏感）：字典键冲突的第二个任务此前被静默跳过（连日志都没有），
             // 用户看到「任务在列表里却永远不同步」。这里至少把事实写进日志；界面入口另有校验拦截。
             if (!seen.Add(normalized.Name))
             {
-                _log.Warn($"配置里有重名任务「{normalized.Name}」，只启动第一个，其余同名任务已忽略（请检查 tasks.json）");
+                _log.Warn($"配置里有重名任务「{normalized.Name}」（重名按大小写不敏感判断），只启动第一个，其余同名任务已忽略（请检查 tasks.json）");
                 continue;
             }
             SyncTaskRunner? created = null;
@@ -80,6 +91,7 @@ public sealed class SyncOrchestrator : IDisposable
             {
                 // 单任务启动失败（路径格式/状态库损坏等）只跳过该任务，其余照常
                 _log.Error($"任务「{normalized.Name}」启动失败，已跳过：{ex.Message}");
+                errors[normalized.Name] = $"启动失败：{ex.Message}";
                 lock (_gate)
                 {
                     if (created is not null && ReferenceEquals(_runners.GetValueOrDefault(normalized.Name), created))
@@ -87,6 +99,11 @@ public sealed class SyncOrchestrator : IDisposable
                 }
                 try { created?.Dispose(); } catch { /* 清理尽力而为 */ }
             }
+        }
+        lock (_gate)
+        {
+            _taskErrors.Clear();
+            foreach (var kv in errors) _taskErrors[kv.Key] = kv.Value;
         }
         _log.Info($"编排器启动：共 {configs.Count} 个任务，启用 {configs.Count(c => c.Enabled)} 个");
     }
@@ -98,7 +115,7 @@ public sealed class SyncOrchestrator : IDisposable
         lock (_gate) configs = TaskConfigStore.Load(_configPath);
         // 只有通过校验的启用配置才算活跃（非法任务在 StartAll 里会跳过并记日志）；
         // 归一化后再比较，避免手写越界值每次重载都被判「配置变了」
-        var latestByName = new Dictionary<string, SyncTaskConfig>(StringComparer.Ordinal);
+        var latestByName = new Dictionary<string, SyncTaskConfig>(StringComparer.OrdinalIgnoreCase);
         foreach (var config in configs)
         {
             if (!config.Enabled) continue;

@@ -28,7 +28,14 @@ public sealed class HistoryForm : Form
     private readonly Button _btnRestore = new() { Text = "还原此版本", AutoSize = true, Enabled = false };
     private readonly Button _btnSaveAs = new() { Text = "另存为…", AutoSize = true, Enabled = false };
     private readonly Button _btnClose = new() { Text = "关闭", AutoSize = true };
-    private readonly TextBox _folderBox = new() { Width = 190 };
+    // v2.0.3：可编辑下拉框，自动列出历史库里出现过的文件夹（含各级父目录）；仍可手输
+    private readonly ComboBox _folderBox = new()
+    {
+        Width = 190,
+        DropDownStyle = ComboBoxStyle.DropDown,
+        AutoCompleteMode = AutoCompleteMode.SuggestAppend,
+        AutoCompleteSource = AutoCompleteSource.ListItems,
+    };
     private readonly DateTimePicker _asOfPicker = new()
     {
         Format = DateTimePickerFormat.Custom,
@@ -46,6 +53,11 @@ public sealed class HistoryForm : Form
     private readonly Func<string, DateTime, bool>? _restoreTrigger;
     /// <summary>「还原此版本」的触发入口（v2.0.1：下沉到同步通道串行执行）；null = 无入口，按钮禁用。</summary>
     private readonly Func<HistoryVersion, bool>? _restoreVersionTrigger;
+    /// <summary>还原是否排队中/执行中（v2.0.3：还原条按钮据此变成「取消还原」）。</summary>
+    private readonly Func<bool>? _restoreInProgress;
+    /// <summary>取消排队中/执行中的还原（v2.0.3）。</summary>
+    private readonly Func<bool>? _cancelRestoreTrigger;
+    private readonly System.Windows.Forms.Timer _restoreStateTimer = new() { Interval = 500 };
     private HistoryStore _store = null!;
 
     private List<HistoryVersion> _all = [];
@@ -71,6 +83,7 @@ public sealed class HistoryForm : Form
     /// <summary>测试访问：文件夹时间点还原条（v2.0.0 S2-c；无触发入口时整条隐藏）。</summary>
     internal bool RestoreStripVisible => _btnRestoreFolder.Visible;
     internal Button RestoreFolderButton => _btnRestoreFolder;
+    internal ComboBox FolderBox => _folderBox;
 
     /// <summary>测试访问：离屏窗体句柄已建时 SelectedIndexChanged 会触发刷新，但为确定性起见
     /// 提供与事件同一入口的显式刷新。</summary>
@@ -84,12 +97,16 @@ public sealed class HistoryForm : Form
 
     public HistoryForm(string taskName, string historyRoot, string localRoot, string remoteRoot,
         Func<string, DateTime, bool>? restoreTrigger = null,
-        Func<HistoryVersion, bool>? restoreVersionTrigger = null)
+        Func<HistoryVersion, bool>? restoreVersionTrigger = null,
+        Func<bool>? restoreInProgress = null,
+        Func<bool>? cancelRestoreTrigger = null)
     {
         _localRoot = localRoot;
         _remoteRoot = remoteRoot;
         _restoreTrigger = restoreTrigger;
         _restoreVersionTrigger = restoreVersionTrigger;
+        _restoreInProgress = restoreInProgress;
+        _cancelRestoreTrigger = cancelRestoreTrigger;
 
         Text = string.IsNullOrEmpty(taskName) ? "历史版本" : $"历史版本：{taskName}";
         FormBorderStyle = FormBorderStyle.Sizable;
@@ -159,7 +176,8 @@ public sealed class HistoryForm : Form
         restoreStrip.Controls.Add(new Label { Text = "　时间点：", AutoSize = true, Margin = new Padding(6, 6, 3, 0) });
         restoreStrip.Controls.Add(_asOfPicker);
         restoreStrip.Controls.Add(_btnRestoreFolder);
-        _btnRestoreFolder.Click += (_, _) => RestoreFolderAsOf();
+        _btnRestoreFolder.Click += (_, _) => OnRestoreFolderButtonClicked();
+        _restoreStateTimer.Tick += (_, _) => RefreshRestoreButton();
         restoreStrip.Visible = _restoreTrigger is not null;   // 无触发入口（门禁空窗）时整行隐藏
 
         Controls.Add(split);
@@ -180,7 +198,63 @@ public sealed class HistoryForm : Form
                 _folderBox.Text = sel.ToString() is { } s && s.Contains('/') ? s[..s.LastIndexOf('/')] : "";
         };
 
-        Load += (_, _) => Reload(taskName, historyRoot);
+        Load += (_, _) =>
+        {
+            Reload(taskName, historyRoot);
+            if (_restoreTrigger is not null) _restoreStateTimer.Start();
+        };
+        FormClosed += (_, _) => _restoreStateTimer.Stop();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) _restoreStateTimer.Dispose();
+        base.Dispose(disposing);
+    }
+
+    /// <summary>还原条按钮：没有还原在跑时打开还原确认；有还原在跑/排队时变为取消入口（v2.0.3）。</summary>
+    private void OnRestoreFolderButtonClicked()
+    {
+        if (_restoreTrigger is null) return;
+        if (RestoreActive)
+        {
+            var confirm = MessageBox.Show(this,
+                "取消正在进行的还原？\n\n已还原的文件保持已还原（当前内容已存入历史版本，可再还原回去）；" +
+                "尚未处理的文件保持不动。",
+                "取消还原", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (confirm != DialogResult.Yes) return;
+            if (_cancelRestoreTrigger?.Invoke() != true)
+                MessageBox.Show(this, "还原已经结束，无需取消。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            RefreshRestoreButton();
+            return;
+        }
+        RestoreFolderAsOf();
+    }
+
+    private bool RestoreActive => _restoreInProgress?.Invoke() == true;
+
+    /// <summary>按还原状态切换按钮文案/可用态（v2.0.3）：定时器每 500ms 刷新，测试可直接调用。</summary>
+    internal void RefreshRestoreButton()
+    {
+        if (_restoreTrigger is null) return;
+        var active = RestoreActive;
+        _btnRestoreFolder.Text = active ? "取消还原" : "还原到该时间点…";
+        _btnRestoreFolder.Enabled = active ? _cancelRestoreTrigger is not null : true;
+        _btnRestore.Enabled = _versions.SelectedItems.Count > 0 && _restoreVersionTrigger is not null && !active;
+        _folderBox.Enabled = !active;
+        _asOfPicker.Enabled = !active;
+    }
+
+    /// <summary>还原确认预览计数（v2.0.3）：历史库范围内将还原 N 个文件、另有 M 个在该时间点之后
+    /// 没有归档保持不动（从未被覆盖/删除的文件不在历史库清单里，同样不动）。</summary>
+    internal static (int ToRestore, int Keep) PreviewCounts(
+        string folderRel, IReadOnlyList<HistoryVersion> versions, IReadOnlyList<HistoryVersion> all)
+    {
+        var folder = folderRel.Trim().Replace('\\', '/').TrimEnd('/');
+        var prefix = folder.Length == 0 ? "" : folder + "/";
+        var scopeFiles = all.Select(v => v.RelPath).Distinct(StringComparer.OrdinalIgnoreCase)
+            .Count(p => prefix.Length == 0 || p.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+        return (versions.Count, Math.Max(0, scopeFiles - versions.Count));
     }
 
     /// <summary>把文件夹（空=整个任务）还原到所选时间点（v2.0.0 S2-c）：先预览将还原的文件数，
@@ -198,11 +272,13 @@ public sealed class HistoryForm : Form
             return;
         }
         var preview = string.Join("\n", versions.Take(5).Select(v => $"  {v.RelPath}（{v.ArchivedAt:yyyy-MM-dd HH:mm:ss} 的版本）"));
+        var (toRestore, keep) = PreviewCounts(folder, versions, _all);
         var confirm = MessageBox.Show(this,
-            $"将还原 {versions.Count} 个文件到 {asOf:yyyy-MM-dd HH:mm:ss} 的内容，写回本地与远程两端：\n" +
+            $"将还原 {toRestore} 个文件、保持不动 {keep} 个文件（历史库范围内在该时间点之后没有归档；" +
+            $"从未被覆盖/删除的文件也不会被改动），写回本地与远程两端：\n" + asOf.ToString("yyyy-MM-dd HH:mm:ss") + " 的内容\n" +
             preview + (versions.Count > 5 ? $"\n  …等共 {versions.Count} 个" : "") +
-            "\n\n当前内容会先存进历史版本（可撤销）；没有晚于该时间点归档的文件保持不动，绝不删除现有文件。\n" +
-            "还原在同步通道内串行执行，期间同步暂停，完成情况见任务详情。",
+            "\n\n当前内容会先存进历史版本（可撤销）；绝不删除现有文件。\n" +
+            "还原在同步通道内串行执行，期间同步暂停；进度显示在任务详情面板，可点「取消还原」中止。",
             "还原确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (confirm != DialogResult.Yes) return;
         if (!trigger(folder, asOf))
@@ -211,7 +287,8 @@ public sealed class HistoryForm : Form
                 "无法还原", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
-        MessageBox.Show(this, "还原已开始（期间同步暂停）。完成后详情面板与日志会显示还原结果。",
+        RefreshRestoreButton();
+        MessageBox.Show(this, "还原已开始（期间同步暂停）。可在任务详情面板看进度，点「取消还原」可中止。",
             "还原进行中", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
@@ -220,6 +297,7 @@ public sealed class HistoryForm : Form
     {
         _store = new HistoryStore(historyRoot, taskName);
         _all = [.. _store.ListAll()];
+        PopulateFolderSuggestions();
         _files.BeginUpdate();
         _files.Items.Clear();
         foreach (var rel in _all.Select(v => v.RelPath).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
@@ -247,12 +325,36 @@ public sealed class HistoryForm : Form
         UpdateButtons();
     }
 
+    /// <summary>历史库里出现过的文件夹（含各级父目录）填入下拉建议（v2.0.3）。</summary>
+    private void PopulateFolderSuggestions()
+    {
+        var folders = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var v in _all)
+        {
+            var cut = v.RelPath.LastIndexOf('/');
+            var dir = cut > 0 ? v.RelPath[..cut] : "";
+            while (dir.Length > 0)
+            {
+                folders.Add(dir);
+                var up = dir.LastIndexOf('/');
+                dir = up > 0 ? dir[..up] : "";
+            }
+        }
+        var current = _folderBox.Text;
+        _folderBox.BeginUpdate();
+        _folderBox.Items.Clear();
+        foreach (var f in folders) _folderBox.Items.Add(f);
+        _folderBox.EndUpdate();
+        _folderBox.Text = current;
+    }
+
     private void UpdateButtons()
     {
         var hasVersion = _versions.SelectedItems.Count > 0;
         _btnOpen.Enabled = hasVersion;
         _btnSaveAs.Enabled = hasVersion;
-        _btnRestore.Enabled = hasVersion && _restoreVersionTrigger is not null;
+        _btnRestore.Enabled = hasVersion && _restoreVersionTrigger is not null && !RestoreActive;
+        if (_restoreTrigger is not null) RefreshRestoreButton();
     }
 
     private HistoryVersion? SelectedVersion => _versions.SelectedItems.Count > 0 ? _versions.SelectedItems[0].Tag as HistoryVersion : null;
@@ -310,6 +412,12 @@ public sealed class HistoryForm : Form
     {
         if (SelectedVersion is not { } v || _restoreVersionTrigger is not { } trigger)
             return;
+        if (RestoreActive)
+        {
+            MessageBox.Show(this, "还原正在进行，请等待完成，或点「取消还原」中止。",
+                "还原进行中", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
         var confirm = MessageBox.Show(this,
             $"把「{v.RelPath}」还原为 {v.ArchivedAt:yyyy-MM-dd HH:mm:ss} 的版本？\n" +
             "该版本会同时写回本地与远程两端，两端恢复一致。\n" +
@@ -323,7 +431,8 @@ public sealed class HistoryForm : Form
                 "无法还原", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
-        MessageBox.Show(this, "还原已开始（期间同步暂停）。完成后详情面板与日志会显示还原结果。",
+        RefreshRestoreButton();
+        MessageBox.Show(this, "还原已开始（期间同步暂停）。可在任务详情面板看进度，点「取消还原」可中止。",
             "还原进行中", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
