@@ -46,7 +46,23 @@ public sealed class MainForm : Form
         Padding = new Padding(10, 4, 0, 0),
         AutoEllipsis = true,   // 单行固定高度：任务名很长时显示省略号（而不是直接切掉），全文靠悬浮提示
     };
-    private readonly ProgressBar _detailBar = new() { Dock = DockStyle.Top, Height = 16, Visible = false };
+    private readonly FlatProgressBar _detailBar = new()
+    {
+        Dock = DockStyle.Top,
+        Height = 8,
+        Margin = new Padding(10, 4, 10, 4),
+        Visible = false,
+    };
+    private readonly Label _detailInfo = new()
+    {
+        Text = "",
+        AutoSize = false,
+        Height = 24,
+        Dock = DockStyle.Top,
+        TextAlign = ContentAlignment.MiddleLeft,
+        Padding = new Padding(10, 2, 0, 0),
+        AutoEllipsis = true,
+    };
     private readonly Label _detailCurrent = new()
     {
         Text = "",
@@ -170,6 +186,7 @@ public sealed class MainForm : Form
             new ColumnHeader { Text = "远程路径" },
             new ColumnHeader { Text = "状态" },
             new ColumnHeader { Text = "上次同步" },
+            new ColumnHeader { Text = "进度" },
         ]);
         // v1.8.1：列宽按窗口可用宽动态分配（ComputeColumnWidths），窗口缩放跟随；
         // 固定列宽合计超窗口可用宽曾把「上次同步/状态」切出可视区
@@ -180,19 +197,20 @@ public sealed class MainForm : Form
         var status = new StatusStrip();
         status.Items.Add(_statusLabel);
 
-        // 实时进度详情面板（Dock Bottom，选中任务即显示；行序：标题→进度条→当前项→冲突表→最近操作→重新扫描同步→失败）
-        // 实时进度详情面板（Dock Bottom，选中任务即显示；行序：标题→进度条→当前项→冲突表→最近操作→重新扫描同步→失败）
+        // 实时进度详情面板（Dock Bottom，选中任务即显示；v2.1 B3 行序：
+        // 标题→进度条→进度信息→当前项→冲突表→最近操作→重新扫描同步→失败）
         var detailPanel = new TableLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, ColumnCount = 1 };
         detailPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (var i = 0; i < 7; i++) detailPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (var i = 0; i < 8; i++) detailPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         _rescanRow.Controls.Add(_btnRescan);
         detailPanel.Controls.Add(_detailHeader, 0, 0);
         detailPanel.Controls.Add(_detailBar, 0, 1);
-        detailPanel.Controls.Add(_detailCurrent, 0, 2);
-        detailPanel.Controls.Add(_conflictGrid, 0, 3);
-        detailPanel.Controls.Add(_detailLog, 0, 4);
-        detailPanel.Controls.Add(_rescanRow, 0, 5);
-        detailPanel.Controls.Add(_detailFailures, 0, 6);
+        detailPanel.Controls.Add(_detailInfo, 0, 2);
+        detailPanel.Controls.Add(_detailCurrent, 0, 3);
+        detailPanel.Controls.Add(_conflictGrid, 0, 4);
+        detailPanel.Controls.Add(_detailLog, 0, 5);
+        detailPanel.Controls.Add(_rescanRow, 0, 6);
+        detailPanel.Controls.Add(_detailFailures, 0, 7);
 
         Controls.Add(_list);
         Controls.Add(detailPanel);
@@ -709,22 +727,66 @@ public sealed class MainForm : Form
             new Size(int.MaxValue, int.MaxValue),
             TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width + 12);
 
-    /// <summary>任务列表列宽方案（v1.8.1，纯函数）：固定列按实际渲染度量，路径两列平分剩余宽度
-    /// （下限 60px，再窄靠悬浮提示+横向滚动）。旧实现六列固定宽度合计约 950px，超出窗口可用宽——
-    /// 默认 960 宽下「上次同步」末位被右缘切掉、最小 720 宽下「状态」被切；布局门禁不查 ListView，
-    /// 截图目检+像素测量才发现。保证「状态」「上次同步」在最小窗口宽下也完整可见。</summary>
+    /// <summary>进度列最大可能文案（列宽按它实测）。</summary>
+    internal const string ProgressColumnSample = "42% · 999.9/999.9 GB";
+
+    /// <summary>任务列表列宽方案（v1.8.1，纯函数；v2.1 B3 增加「进度」列）：固定列按实际渲染度量。
+    /// 状态/上次同步/进度三列在最小窗口宽下也完整可见；剩余宽度先保证任务名（下限 55）与模式（下限 70），
+    /// 再两列路径平分（最小窗口宽下会压到约 40px，靠悬浮提示看全文——旧版 60 下限在七列下放不下）。</summary>
     internal static int[] ComputeColumnWidths(int clientWidth, Font font)
     {
         int Fixed(string text) => TextRenderer.MeasureText(text, font, new Size(int.MaxValue, int.MaxValue),
             TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width + 12;
-        const int nameWidth = 110;   // 任务名无自然上限：固定值+悬浮提示（v1.7.3）
-        var modeWidth = Fixed("本地同步（远→本）");
+        var fullNameWidth = 96;   // 空间充足时的任务名列宽（无自然上限：固定值+悬浮提示，v1.7.3）
+        var fullModeWidth = Fixed("本地同步（远→本）");
         var statusWidth = StatusColumnWidth(font);
         var lastSyncWidth = Math.Max(Fixed("上次同步"), Fixed("2000-01-01 00:00:00"));
-        var remaining = clientWidth - SystemInformation.VerticalScrollBarWidth - nameWidth - modeWidth - statusWidth - lastSyncWidth;
-        var pathWidth = Math.Clamp(remaining / 2, 60, 100_000);
-        return [nameWidth, modeWidth, pathWidth, pathWidth, statusWidth, lastSyncWidth];
+        var progressWidth = Math.Max(Fixed("进度"), Fixed(ProgressColumnSample));
+
+        var remaining = clientWidth - SystemInformation.VerticalScrollBarWidth - statusWidth - lastSyncWidth - progressWidth;
+        var nameWidth = Math.Min(fullNameWidth, Math.Max(55, remaining - fullModeWidth - 120));
+        remaining -= nameWidth;
+        var modeWidth = Math.Min(fullModeWidth, Math.Max(70, remaining - 80));
+        remaining -= modeWidth;
+        var pathWidth = Math.Max(0, remaining / 2);
+        return [nameWidth, modeWidth, pathWidth, pathWidth, statusWidth, lastSyncWidth, progressWidth];
     }
+
+    /// <summary>v2.1 B3：任务列表「进度」列文本（纯函数）。
+    /// 同步中且有总量 →「42% · 1.2/2.9 GB」；同步中无总量 →「同步中」；其余 →「—」。</summary>
+    internal static string FormatProgressCell(SyncTaskStatus? status)
+    {
+        if (status?.State != SyncTaskState.Syncing) return "—";
+        var live = status.Live ?? LiveProgress.Empty;
+        if (live.BytesTotal > 0 && live.BytesDone >= 0)
+        {
+            var pct = (int)Math.Clamp(live.BytesDone * 100 / live.BytesTotal, 0, 100);
+            return $"{pct}% · {FormatSizePair(live.BytesDone, live.BytesTotal)}";
+        }
+        if (live.Total > 0)
+        {
+            var pct = (int)Math.Clamp(live.Done * 100L / live.Total, 0, 100);
+            return $"{pct}% · {live.Done}/{live.Total}";
+        }
+        return "同步中";
+    }
+
+    /// <summary>共享单位的字节对（设计样例「1.2/2.9 GB」）。</summary>
+    internal static string FormatSizePair(long done, long total)
+    {
+        if (total >= 1L << 30) return $"{done / (double)(1L << 30):0.0}/{total / (double)(1L << 30):0.0} GB";
+        if (total >= 1L << 20) return $"{done / (double)(1L << 20):0.0}/{total / (double)(1L << 20):0.0} MB";
+        if (total >= 1L << 10) return $"{done / 1024.0:0.0}/{total / 1024.0:0.0} KB";
+        return $"{done}/{total} B";
+    }
+
+    internal static string FormatBytesCompact(long bytes) => bytes switch
+    {
+        >= 1L << 30 => $"{bytes / (double)(1L << 30):0.0} GB",
+        >= 1L << 20 => $"{bytes / (double)(1L << 20):0.0} MB",
+        >= 1L << 10 => $"{bytes / 1024.0:0.0} KB",
+        _ => $"{bytes} B",
+    };
 
     private void ApplyColumnWidths()
     {
@@ -773,6 +835,8 @@ public sealed class MainForm : Form
     internal string DetailHeaderText => _detailHeader.Text;
 
     internal string DetailCurrentText => _detailCurrent.Text;
+
+    internal string DetailInfoText => _detailInfo.Text;
 
     internal string RescanButtonTextForTest => _btnRescan.Text;
 
@@ -936,7 +1000,7 @@ public sealed class MainForm : Form
                 if (item is null)
                 {
                     item = new ListViewItem(config.Name);
-                    for (var s = 0; s < 5; s++) item.SubItems.Add(string.Empty);
+                    for (var s = 0; s < 6; s++) item.SubItems.Add(string.Empty);
                     _list.Items.Add(item);
                 }
                 item.ImageKey = StateIconKey(config, status?.State ?? SyncTaskState.Idle, taskError);
@@ -947,6 +1011,7 @@ public sealed class MainForm : Form
                 item.SubItems[5].Text = status?.LastPassAtUtc is null
                     ? "—"
                     : status.LastPassAtUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+                item.SubItems[6].Text = FormatProgressCell(status);
                 item.ForeColor = RowColor(config, status, taskError) ?? _list.ForeColor;
                 var wantChecked = checkedNames.Contains(config.Name);
                 if (item.Checked != wantChecked)
@@ -981,6 +1046,7 @@ public sealed class MainForm : Form
     {
         UpdateDetailsCore();
         SyncTip(_detailTip, _detailHeader);
+        SyncTip(_detailTip, _detailInfo);
         SyncTip(_detailTip, _detailCurrent);
     }
 
@@ -1001,6 +1067,7 @@ public sealed class MainForm : Form
                 _detailCurrent.Text = errorLabel == "配置错误"
                     ? "请点上方「编辑」修正配置后保存（保存时会重新校验）"
                     : "请点上方「查看日志」查看启动失败详情";
+                _detailInfo.Text = "";
                 _detailBar.Visible = false;
                 _detailLog.Visible = false;
                 _rescanRow.Visible = false;
@@ -1009,6 +1076,7 @@ public sealed class MainForm : Form
             }
             _detailHeader.Text = "勾选上方任务查看实时进度";
             _detailCurrent.Text = "";
+            _detailInfo.Text = "";
             _detailBar.Visible = false;
             _detailLog.Visible = false;      // 空块折叠：不占面板高度（对齐冲突表做法）
             _rescanRow.Visible = false;
@@ -1020,7 +1088,7 @@ public sealed class MainForm : Form
         var live = status.Live ?? LiveProgress.Empty;
 
         // 速度采样（v2.0.0 S5-c）：执行阶段每秒采一个样本；非执行阶段清空——旧样本不再外推
-        // 全量内容校验（带总数）也是「逐个文件推进」的阶段：与执行阶段同样采样，头部才给得出速率和剩余时间
+        // 全量内容校验（带总数）也是「逐个文件推进」的阶段：与执行阶段同样采样，信息行才给得出速率和剩余时间
         var verifying = live.Phase == SyncProgressPhase.Diff && live.PhaseTotal > 0;
         if (live.Phase == SyncProgressPhase.Execute)
             _speed.Sample(live.Done, live.BytesDone, live.BytesUp, live.BytesDown);
@@ -1029,73 +1097,115 @@ public sealed class MainForm : Form
         else
             _speed.Reset();
 
-        if (live.Phase == SyncProgressPhase.Execute && live.Total > 0)
+        // v2.1 B3：头部只留「任务名 + 阶段词」，长信息全部下放到进度信息行（旧版全拼一行最小宽被省略）
+        _detailHeader.Text = $"「{runner.Name}」" + status.State switch
         {
-            // 状态列已显示「同步中」，头部只呈现进度本身，不重复状态词
-            var rest = Math.Max(0, live.Total - live.Done);
-            _detailHeader.Text = $"「{runner.Name}」已完成 {live.Done}/{live.Total}（剩余 {rest}）{BuildSpeedText(live)}{RemainingEtaText(live)}";
-            _detailCurrent.Text = live.CurrentItem is null ? "" : $"正在处理：{live.CurrentItem}";
-            _detailBar.Visible = true;
-            _detailBar.Maximum = live.Total;
-            _detailBar.Value = Math.Min(live.Done, live.Total);
+            SyncTaskState.Error => "错误（自动重试中）",
+            SyncTaskState.Paused => "已暂停",
+            SyncTaskState.Syncing => live.Phase switch
+            {
+                SyncProgressPhase.Scan => "扫描中",
+                SyncProgressPhase.Diff => "比对校验中",
+                _ => "同步中",
+            },
+            _ => "等待文件变化",
+        };
+
+        string? speedText = null, etaText = null;
+        if (status.State == SyncTaskState.Syncing && live.Phase == SyncProgressPhase.Scan)
+        {
+            if (ScanItemsPerSecond(live) is { } rate) speedText = $"{rate:N0} 项/秒";
+            if (EstimateScanRemainingSeconds(live) is { } eta) etaText = $"预计剩余{EtaSecondsToText(eta)}";
         }
-        else if (status.State == SyncTaskState.Syncing)
+        else if (status.State == SyncTaskState.Syncing && live.Phase == SyncProgressPhase.Execute)
         {
-            var head = live.Phase switch
+            if (_speed.Rates() is { } r)
+                speedText = $"速度：{r.FilesPerSec:F1} 文件/秒 · 上行 {RateText(r.UpBytesPerSec)} · 下行 {RateText(r.DownBytesPerSec)}";
+            double? perSecond = _speed.Rates()?.FilesPerSec;
+            if (perSecond is null or <= 0 && live.PassStartedUtc is { } start)
             {
-                SyncProgressPhase.Scan => $"扫描中：已扫描 {Math.Max(0, live.ScannedItems):N0} 项",
-                SyncProgressPhase.Diff => verifying
-                    ? VerifyHead(live)   // 全量内容校验：已校验 N/M（v2.0.1：此前只有 N、没有总数和剩余时间）
-                    : $"比对校验中：已校验 {Math.Max(0, live.ScannedItems):N0} 个文件",
-                _ => "执行变更中…",
-            };
-            if (live.Phase == SyncProgressPhase.Scan)
-            {
-                var rate = ScanItemsPerSecond(live);
-                if (rate is not null) head += $"（{rate.Value:N0} 项/秒）";
-                var eta = EstimateScanRemainingSeconds(live);
-                if (eta is not null) head += $"，预计剩余{EtaSecondsToText(eta.Value)}";
-                if (!string.IsNullOrEmpty(live.CurrentItem))
-                    _detailCurrent.Text = $"正在扫描：{Tail(live.CurrentItem, 60)}";
+                var seconds = (DateTime.UtcNow - start).TotalSeconds;
+                if (seconds >= 1) perSecond = live.Done / seconds;
             }
-            if (live.Phase == SyncProgressPhase.Diff && !string.IsNullOrEmpty(live.CurrentItem))
-                _detailCurrent.Text = $"正在校验：{Tail(live.CurrentItem, 60)}";
-            _detailHeader.Text = $"「{runner.Name}」{head}";
-            if (live.Phase != SyncProgressPhase.Scan) _detailCurrent.Text = live.Phase == SyncProgressPhase.Diff ? _detailCurrent.Text : "";
-            _detailBar.Visible = false;
+            if (perSecond is > 0)
+            {
+                var remaining = (live.Total - live.Done) / perSecond.Value;
+                if (remaining >= 0.5) etaText = $"预计剩余{EtaSecondsToText(remaining)}";
+            }
         }
-        else if (status.State == SyncTaskState.Error)
+        else if (verifying)
         {
-            // v1.7.0：通道级错误的原因上行（根目录不可达/权限等），不能只让用户看到「错误（重试中）」
-            _detailHeader.Text = string.IsNullOrEmpty(status.LastError)
-                ? $"「{runner.Name}」错误（自动重试中）"
-                : $"「{runner.Name}」错误（自动重试中）：{status.LastError}";
-            _detailCurrent.Text = "";
-            _detailBar.Visible = false;
+            double? rate = _speed.Rates()?.FilesPerSec;
+            if (rate is null or <= 0 && live.PassStartedUtc is { } start)
+            {
+                var seconds = (DateTime.UtcNow - start).TotalSeconds;
+                if (seconds >= 2) rate = live.ScannedItems / seconds;
+            }
+            if (rate is > 0)
+            {
+                speedText = $"{rate:N0} 个/秒";
+                var eta = Math.Max(0, live.PhaseTotal - live.ScannedItems) / rate.Value;
+                if (eta >= 1) etaText = $"预计剩余{EtaSecondsToText(eta)}";
+            }
         }
-        else if (live.Total > 0)
+        _detailInfo.Text = BuildProgressInfo(status, speedText, etaText);
+
+        // 当前项行
+        _detailCurrent.Text = status.State == SyncTaskState.Syncing && !string.IsNullOrEmpty(live.CurrentItem)
+            ? live.Phase switch
+            {
+                SyncProgressPhase.Scan => $"正在扫描：{Tail(live.CurrentItem, 60)}",
+                SyncProgressPhase.Diff => $"正在校验：{Tail(live.CurrentItem, 60)}",
+                _ => $"正在处理：{Tail(live.CurrentItem, 60)}",
+            }
+            : "";
+
+        // v2.1 B3：进度条三阶段常驻——扫描/比对（无总量）= 不确定流动；执行/校验（有总量）= 实比；空闲保留上轮值
+        _detailBar.Visible = true;
+        if (status.State is SyncTaskState.Error or SyncTaskState.Paused)
         {
-            // 空闲但保留最近一轮的完整进度信息（不折叠成一行摘要）；状态词由列表列呈现，头部不重复
-            var elapsedText = live.PassStartedUtc is not null && live.PassEndedUtc is not null
-                ? $"，用时 {(live.PassEndedUtc.Value - live.PassStartedUtc.Value).TotalSeconds:F1} 秒"
-                : "";
-            // 扫描说明（v2.0.0 S3）：增量通道标明「重扫 N/M 个目录」，让用户知道这一轮没整树重扫
-            var scanNote = status.LastSummary?.ScanNote is { } note ? note + "。" : "";
-            _detailHeader.Text = $"「{runner.Name}」{scanNote}上轮同步：完成 {live.Done}/{live.Total}{elapsedText}，共 {FormatBytes(live.BytesDone)}　" +
-                                 $"最近同步：{FormatTime(status.LastPassAtUtc)}";
-            _detailCurrent.Text = "";
-            _detailBar.Visible = true;
-            _detailBar.Maximum = Math.Max(1, live.Total);
-            _detailBar.Value = Math.Min(live.Done, _detailBar.Maximum);
+            _detailBar.Indeterminate = false;   // 保留上轮值
+        }
+        else if (status.State == SyncTaskState.Syncing
+                 && (live.Phase == SyncProgressPhase.Scan
+                     || (live.Phase == SyncProgressPhase.Diff && live.PhaseTotal <= 0)))
+        {
+            _detailBar.Indeterminate = true;
         }
         else
         {
-            var summary = status.LastSummary;
-            _detailHeader.Text = $"「{runner.Name}」" + (summary is null
-                ? "尚无同步记录"
-                : $"最近同步：{FormatTime(status.LastPassAtUtc)}　（复制 {summary.Copied}，删除 {summary.Deleted}，改名 {summary.Renamed}，冲突 {summary.Conflicts}，失败 {summary.Failed}）");
-            _detailCurrent.Text = "";
-            _detailBar.Visible = false;
+            _detailBar.Indeterminate = false;
+            long max = 0, val = 0;
+            if (live.Phase == SyncProgressPhase.Execute && live.BytesTotal > 0)
+            {
+                max = live.BytesTotal;
+                val = live.BytesDone;
+            }
+            else if (live.Phase == SyncProgressPhase.Execute && live.Total > 0)
+            {
+                max = live.Total;
+                val = live.Done;
+            }
+            else if (verifying)
+            {
+                max = live.PhaseTotal;
+                val = live.ScannedItems;
+            }
+            else if (live.BytesTotal > 0)
+            {
+                max = live.BytesTotal;
+                val = live.BytesDone;
+            }
+            else if (live.Total > 0)
+            {
+                max = live.Total;
+                val = live.Done;
+            }
+            if (max > 0)
+            {
+                _detailBar.Maximum = max;
+                _detailBar.Value = Math.Clamp(val, 0, max);
+            }
         }
 
         // 完成后展示上一轮完整动作清单（每轮整份替换，天然无重复）；进行中用滚动日志。
@@ -1237,23 +1347,61 @@ public sealed class MainForm : Form
         return elapsed / fraction * (1 - fraction);
     }
 
-    /// <summary>内容校验头部的速率与剩余时间：优先滑动窗口；窗口内样本不足时退回通道开始的平均值
-    /// （校验排在常规通道之后，这个平均值偏低——宁可把剩余时间说长，不说短）。数据不足时不显示。</summary>
-    private string VerifyHead(LiveProgress live)
+    /// <summary>v2.1 B3：详情面板进度信息行文本（纯函数，测试锁定）。
+    /// 执行=已完成 N/M · 百分比 · 字节/字节 · 速度 · 剩余；扫描=已扫描 N 项 · 速率 · 剩余；
+    /// 内容校验=已校验 N/M 个文件；空闲=上轮摘要。</summary>
+    internal static string BuildProgressInfo(SyncTaskStatus status, string? speedText = null, string? etaText = null)
     {
-        double? rate = _speed.Rates()?.FilesPerSec;
-        if (rate is null or <= 0)
+        var live = status.Live ?? LiveProgress.Empty;
+        string WithExtra(string text)
         {
-            rate = null;
-            if (live.PassStartedUtc is { } start)
-            {
-                var seconds = (DateTime.UtcNow - start).TotalSeconds;
-                if (seconds >= 2) rate = live.ScannedItems / seconds;
-            }
+            if (!string.IsNullOrEmpty(speedText)) text += " · " + speedText;
+            if (!string.IsNullOrEmpty(etaText)) text += " · " + etaText;
+            return text;
         }
-        double? eta = rate is { } r ? Math.Max(0, live.PhaseTotal - live.ScannedItems) / r : null;
-        return BuildVerifyHead(live.ScannedItems, live.PhaseTotal, rate, eta);
+
+        switch (status.State)
+        {
+            case SyncTaskState.Error:
+                return string.IsNullOrEmpty(status.LastError) ? "通道错误，正在自动重试" : status.LastError!;
+            case SyncTaskState.Paused:
+                return "已暂停";
+            case SyncTaskState.Syncing:
+                if (live.Phase == SyncProgressPhase.Scan)
+                    return WithExtra($"已扫描 {Math.Max(0, live.ScannedItems):N0} 项");
+                if (live.Phase == SyncProgressPhase.Diff && live.PhaseTotal > 0)
+                    return WithExtra($"全量内容校验：已校验 {Math.Max(0, live.ScannedItems):N0}/{Math.Max(0, live.PhaseTotal):N0} 个文件");
+                if (live.Phase == SyncProgressPhase.Diff)
+                    return WithExtra($"比对校验中：已校验 {Math.Max(0, live.ScannedItems):N0} 个文件");
+                if (live.Total > 0)
+                {
+                    var parts = new List<string> { $"已完成 {live.Done}/{live.Total}" };
+                    var hasBytes = live.BytesTotal > 0;
+                    var pct = hasBytes
+                        ? (int)Math.Clamp(live.BytesDone * 100 / live.BytesTotal, 0, 100)
+                        : (int)Math.Clamp(live.Done * 100L / Math.Max(1, live.Total), 0, 100);
+                    parts.Add($"{pct}%");
+                    if (hasBytes) parts.Add($"{FormatBytesCompact(live.BytesDone)} / {FormatBytesCompact(live.BytesTotal)}");
+                    return WithExtra(string.Join(" · ", parts));
+                }
+                return WithExtra("同步中");
+            default:
+                var summary = status.LastSummary;
+                if (summary is null && live.Total <= 0) return "尚无同步记录";
+                var elapsedText = live.PassStartedUtc is not null && live.PassEndedUtc is not null
+                    ? $"，用时 {(live.PassEndedUtc.Value - live.PassStartedUtc.Value).TotalSeconds:F1} 秒"
+                    : "";
+                var scanNote = summary?.ScanNote is { } note ? note + "。" : "";
+                var bytesText = live.BytesDone > 0 ? $"，共 {FormatBytes(live.BytesDone)}" : "";
+                var summaryText = summary is null
+                    ? ""
+                    : $"（复制 {summary.Copied}，删除 {summary.Deleted}，改名 {summary.Renamed}，冲突 {summary.Conflicts}，失败 {summary.Failed}）";
+                return $"{scanNote}上轮同步：完成 {live.Done}/{live.Total}{elapsedText}{bytesText}{summaryText}　最近同步：{FormatTime(status.LastPassAtUtc)}";
+        }
     }
+
+    private static string RateText(double bytesPerSecond)
+        => bytesPerSecond > 0 ? FormatBytes((long)bytesPerSecond) + "/s" : "—";
 
     /// <summary>内容校验阶段的头部文案（纯函数，测试锁定）：总数、速率、剩余时间都齐全。</summary>
     public static string BuildVerifyHead(int done, int total, double? filesPerSecond, double? etaSeconds)
@@ -1262,36 +1410,6 @@ public sealed class MainForm : Form
         if (filesPerSecond is { } rate && rate > 0) head += $"（{rate:N0} 个/秒）";
         if (etaSeconds is { } eta && eta >= 1) head += $"，预计剩余{EtaSecondsToText(eta)}";
         return head;
-    }
-
-    /// <summary>执行阶段剩余时间：按文件/秒速度外推（v2.0.0 S5-c：与速度三数字同一滑动窗口口径，
-    /// 窗口内没有样本时退回通道开始的平均值）。数据不足时不显示。</summary>
-    private string? RemainingEtaText(LiveProgress live)
-    {
-        if (live.Phase != SyncProgressPhase.Execute || live.Total <= 0 || live.Done <= 0 || live.PassStartedUtc is null)
-            return null;
-        double? perSecond = _speed.Rates()?.FilesPerSec;
-        if (perSecond is null or <= 0)
-        {
-            var seconds = (DateTime.UtcNow - live.PassStartedUtc.Value).TotalSeconds;
-            if (seconds < 1) return null;
-            perSecond = live.Done / seconds;
-        }
-        if (perSecond <= 0) return null;
-        var remaining = (live.Total - live.Done) / perSecond.Value;
-        if (remaining < 0.5) return null;
-        return $"，预计剩余{EtaSecondsToText(remaining)}";
-    }
-
-    /// <summary>速度三数字（v2.0.0 S5-c）：文件/秒、上行、下行统一按最近 5 秒滑动窗口。
-    /// 启动初期窗口内样本不足时不显示，避免瞎猜。</summary>
-    private string BuildSpeedText(LiveProgress live)
-    {
-        if (live.Phase != SyncProgressPhase.Execute) return "";
-        if (_speed.Rates() is not { } r) return "";
-        var up = r.UpBytesPerSec > 0 ? FormatBytes((long)r.UpBytesPerSec) + "/s" : "—";
-        var down = r.DownBytesPerSec > 0 ? FormatBytes((long)r.DownBytesPerSec) + "/s" : "—";
-        return $"　速度：{r.FilesPerSec:F1} 文件/秒 · 上行 {up} · 下行 {down}";
     }
 
     private static string FormatBytes(long bytes) => bytes switch

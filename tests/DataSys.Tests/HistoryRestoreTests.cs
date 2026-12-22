@@ -629,6 +629,7 @@ public class HistoryRestoreTests
             gate.Armed = true;
             Assert.True(runner.TryRestoreHistory("", t), "还原请求应被接受");
             Assert.True(gate.Entered.Wait(TimeSpan.FromSeconds(10)), "还原应开始处理 a.txt");
+            Assert.True(runner.Status.Live is { BytesTotal: > 0 }, "还原进度事件应携带版本字节合计");
             Assert.True(runner.IsRestorePendingOrRunning, "取消前应处于还原进行中");
             Assert.True(runner.TryCancelRestore(), "应能取消进行中的还原");
             gate.Release.Set();

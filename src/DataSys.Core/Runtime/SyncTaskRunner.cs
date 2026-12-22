@@ -584,6 +584,9 @@ public sealed class SyncTaskRunner : IDisposable
                 ScanErrors = [],
                 UnknownFiles = [],
                 BytesDone = 0,
+                BytesTotal = -1,
+                CurrentBytesDone = -1,
+                CurrentBytesTotal = -1,
                 PassStartedUtc = DateTime.UtcNow,
                 PassEndedUtc = null,
                 ScannedItems = 0,
@@ -729,6 +732,9 @@ public sealed class SyncTaskRunner : IDisposable
                 ScanErrors = [],
                 UnknownFiles = [],
                 BytesDone = 0,
+                BytesTotal = -1,
+                CurrentBytesDone = -1,
+                CurrentBytesTotal = -1,
                 PassStartedUtc = DateTime.UtcNow,
                 PassEndedUtc = null,
                 ScannedItems = 0,
@@ -796,9 +802,10 @@ public sealed class SyncTaskRunner : IDisposable
         long bytesDone = 0;
         var canceled = false;
         var startedUtc = DateTime.UtcNow;
+        var bytesTotal = versions.Sum(v => v.Bytes);
         log.Add($"历史还原开始：{scope}，{versions.Count} 个文件有待还原");
         progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Execute,
-            Total: versions.Count, Done: 0, BytesDone: 0, PassStartedUtc: startedUtc));
+            Total: versions.Count, Done: 0, BytesDone: 0, PassStartedUtc: startedUtc, BytesTotal: bytesTotal));
         foreach (var v in versions)
         {
             // 逐文件检查取消（当前文件完成后停止）：已还原的文件保持已还原（当前内容已存档可撤销），
@@ -809,7 +816,8 @@ public sealed class SyncTaskRunner : IDisposable
                 break;
             }
             progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Execute,
-                Total: versions.Count, Done: processed, Current: v.RelPath, BytesDone: bytesDone, PassStartedUtc: startedUtc));
+                Total: versions.Count, Done: processed, Current: v.RelPath, BytesDone: bytesDone,
+                PassStartedUtc: startedUtc, BytesTotal: bytesTotal));
             try
             {
                 _beforeRestoreFile?.Invoke(v.RelPath);
@@ -916,7 +924,8 @@ public sealed class SyncTaskRunner : IDisposable
                 bytesDone += bytes;
                 log.Add($"还原 {v.RelPath}（{v.ArchivedAt:yyyy-MM-dd HH:mm:ss} 的版本）→ 两端已一致");
                 progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Execute,
-                    Total: versions.Count, Done: processed, LogLine: log[^1], BytesDone: bytesDone, PassStartedUtc: startedUtc));
+                    Total: versions.Count, Done: processed, LogLine: log[^1], BytesDone: bytesDone,
+                    PassStartedUtc: startedUtc, BytesTotal: bytesTotal));
             }
             catch (Exception ex)
             {
@@ -927,7 +936,7 @@ public sealed class SyncTaskRunner : IDisposable
                 log.Add(reason + "，该文件保持不动");
                 progress?.Report(new Exec.SyncPassProgress(Exec.SyncProgressPhase.Execute,
                     Total: versions.Count, Done: processed, LogLine: log[^1], Failure: failure,
-                    BytesDone: bytesDone, PassStartedUtc: startedUtc));
+                    BytesDone: bytesDone, PassStartedUtc: startedUtc, BytesTotal: bytesTotal));
             }
         }
         if (canceled)
@@ -992,6 +1001,9 @@ public sealed class SyncTaskRunner : IDisposable
                 ScanErrors = [],
                 UnknownFiles = [],
                 BytesDone = 0,
+                BytesTotal = -1,
+                CurrentBytesDone = -1,
+                CurrentBytesTotal = -1,
                 PassStartedUtc = DateTime.UtcNow,
                 PassEndedUtc = null,
                 ScannedItems = 0,
@@ -1081,6 +1093,9 @@ public sealed class SyncTaskRunner : IDisposable
                 ScanErrors = [],
                 UnknownFiles = [],
                 BytesDone = 0,
+                BytesTotal = -1,
+                CurrentBytesDone = -1,
+                CurrentBytesTotal = -1,
                 PassStartedUtc = DateTime.UtcNow,
                 PassEndedUtc = null,
                 ScannedItems = 0,
@@ -1364,6 +1379,9 @@ public sealed class SyncTaskRunner : IDisposable
                         ScannedItems = e.ScannedItems >= 0 ? e.ScannedItems : owner._live.ScannedItems,
                         PhaseTotal = e.Total,
                         CurrentItem = null,
+                        BytesTotal = -1,
+                        CurrentBytesDone = -1,
+                        CurrentBytesTotal = -1,
                     };
                     return;
                 }
@@ -1385,7 +1403,10 @@ public sealed class SyncTaskRunner : IDisposable
                     Totals: owner._totals,
                     BytesUp: owner._live.BytesUp,
                     BytesDown: owner._live.BytesDown,
-                    ScanErrors: owner._live.ScanErrors);
+                    ScanErrors: owner._live.ScanErrors,
+                    BytesTotal: e.BytesTotal,
+                    CurrentBytesDone: e.CurrentBytesDone,
+                    CurrentBytesTotal: e.CurrentBytesTotal);
             }
         }
     }
@@ -1410,7 +1431,14 @@ public sealed class SyncTaskRunner : IDisposable
                 || result.ScanNote is not null;   // v2.0.0：校验/还原/增量说明通道「零动作但做了事」，摘要必须发布（否则说明被上一轮顶掉）
             if (!hasActions && _status.LastSummary is not null)
             {
-                _live = _live with { Phase = Exec.SyncProgressPhase.Idle, CurrentItem = null };
+                _live = _live with
+                {
+                    Phase = Exec.SyncProgressPhase.Idle,
+                    CurrentItem = null,
+                    BytesTotal = _live.BytesDone,   // v2.1 B3：收尾定稿——已完成即总量
+                    CurrentBytesDone = -1,
+                    CurrentBytesTotal = -1,
+                };
                 // 通道正常完成且已无任何待处理项：上一轮的待重试计数必须清零（目录恢复后的重试轮往往就是
                 // 这种空轮——不清的话已解决的问题一直显示「N 项待重试」）。异常/取消路径 summary 为 null，不动计数
                 var lastSummary = _status.LastSummary;
@@ -1452,7 +1480,10 @@ public sealed class SyncTaskRunner : IDisposable
                 BytesUp: result.UpBytes,
                 BytesDown: result.DownBytes,
                 ScanErrors: result.ScanErrors.TakeLast(MaxLiveFailures).ToArray(),   // 展示清单有上限；待重试计数走摘要，不受截断
-                UnknownFiles: result.UnknownFiles.TakeLast(MaxLiveFailures).ToArray());   // v1.9：未知文件清单上行详情面板
+                UnknownFiles: result.UnknownFiles.TakeLast(MaxLiveFailures).ToArray(),   // v1.9：未知文件清单上行详情面板
+                BytesTotal: _live.BytesDone,   // v2.1 B3：收尾定稿——已完成即总量
+                CurrentBytesDone: -1,
+                CurrentBytesTotal: -1);
             _status = new SyncTaskStatus(endState,
                 summary?.CompletedAtUtc ?? _status.LastPassAtUtc,
                 summary ?? _status.LastSummary,

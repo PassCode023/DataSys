@@ -196,7 +196,7 @@ public class SyncResultFormTests : IDisposable
 
             Assert.True(WaitUntil(() => main.TaskList.Items.Count > 0 && main.TaskList.Items[0].Checked,
                 "ui-state 勾选应恢复"), "勾选恢复");
-            Assert.True(WaitUntil(() => main.DetailHeaderText.Contains("上轮同步"), "应显示上轮同步摘要"), "上轮摘要");
+            Assert.True(WaitUntil(() => main.DetailInfoText.Contains("上轮同步"), "应显示上轮同步摘要"), "上轮摘要");
 
             if (TestBootstrap.ScreenshotPath("main-idle-summary.png") is { } shot)
                 main.CaptureScreenshot(shot);

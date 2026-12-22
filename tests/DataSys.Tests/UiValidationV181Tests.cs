@@ -102,20 +102,21 @@ public class UiValidationV181Tests
     // ---------- 任务列表列宽方案 ----------
 
     [Fact]
-    public void 列宽方案_默认与最小窗口宽下_全部六列都落在可用宽内()
+    public void 列宽方案_默认与最小窗口宽下_全部七列都落在可用宽内()
     {
         var scrollbar = SystemInformation.VerticalScrollBarWidth;
         foreach (var clientWidth in new[] { 696, 944 })   // 最小 720 与默认 960 窗口下列表的可用宽（实测口径）
         {
             var widths = MainForm.ComputeColumnWidths(clientWidth, Control.DefaultFont);
-            Assert.Equal(6, widths.Length);
+            Assert.Equal(7, widths.Length);   // v2.1 B3：新增「进度」列
             var total = widths.Sum();
             Assert.True(total <= clientWidth - scrollbar,
                 $"客户宽 {clientWidth} 时列宽合计 {total}px 超出可用宽（旧缺陷：最后一列被窗口右缘切掉）");
-            var lastSyncRight = widths.Take(5).Sum() + widths[5];
+            var lastSyncRight = widths.Take(6).Sum();
             Assert.True(lastSyncRight <= clientWidth - scrollbar, "「上次同步」列必须完整可见");
             Assert.True(widths[4] >= 90, "状态列必须保留最小宽度（「N 项待重试」曾在其内被截掉）");
-            Assert.True(widths[2] >= 60 && widths[3] >= 60, "路径列至少保留下限（靠悬浮提示与横向滚动兜底）");
+            Assert.True(widths[2] >= 40 && widths[3] >= 40, "路径列至少保留下限（七列下按实测收窄，靠悬浮提示看全文）");
+            Assert.True(widths[6] >= 60, "进度列必须有可读宽度");
         }
     }
 

@@ -654,7 +654,7 @@ public class MainFormRefreshTests
                         "任务应进入错误态");
                     main.UpdateDetails();
                     Assert.Contains("错误", main.DetailHeaderText);
-                    Assert.Contains("不存在的源", main.DetailHeaderText);   // 原因里的路径必须可见
+                    Assert.Contains("不存在的源", main.DetailInfoText);   // 原因里的路径必须可见
                 }
                 finally { orch.Dispose(); }
             });
@@ -696,9 +696,9 @@ public class MainFormRefreshTests
                     Assert.True(WaitUntil(() => orch.Find("无权任务")?.Status.State == SyncTaskState.Error),
                         "任务应进入错误态");
                     main.UpdateDetails();
-                    Assert.Contains("没有访问权限", main.DetailHeaderText);
-                    Assert.Contains("System Volume Information", main.DetailHeaderText);   // 哪个目录读不了，必须看得到
-                    Assert.DoesNotContain("Access to the path", main.DetailHeaderText);
+                    Assert.Contains("没有访问权限", main.DetailInfoText);
+                    Assert.Contains("System Volume Information", main.DetailInfoText);   // 哪个目录读不了，必须看得到
+                    Assert.DoesNotContain("Access to the path", main.DetailInfoText);
                 }
                 finally { orch.Dispose(); }
             });
@@ -807,7 +807,8 @@ public class MainFormRefreshTests
             LayoutGateTests.StaRun(() =>
             {
                 ResetUiState();
-                var longName = "这是一个非常非常长的任务名称用来验证详情头部放不下时会显示省略号并且悬浮能看到全文的用例";
+                // v2.1 B3：详情头部只留「任务名+阶段词」（旧版还拼着整段摘要），要验证放不下需要更长的名字
+                var longName = string.Concat(Enumerable.Repeat("这是一个非常非常长的任务名称用来验证详情头部放不下时会显示省略号并且悬浮能看到全文的用例", 3));
                 var configs = new List<SyncTaskConfig>
                 {
                     new(longName, SyncMode.ToRemote, local, remote) { PollIntervalSec = 3600 },

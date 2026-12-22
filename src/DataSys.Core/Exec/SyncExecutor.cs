@@ -145,6 +145,13 @@ public static class SyncExecutor
         var done = 0;
         long bytesDone = 0;
         var startedUtc = DateTime.UtcNow;
+        // v2.1 B3：执行阶段待传总字节（只计复制动作的非目录源；冲突/改名/删除不产生复制字节）
+        var bytesTotal = actions
+            .Where(a => a.Kind is ActionKind.CopyToRemote or ActionKind.CopyToLocal)
+            .Where(a => a.Source is { IsDir: false })
+            .Sum(a => a.Source!.Size);
+        var fileProgressGate = new object();
+        var lastFileProgressAt = DateTime.MinValue;
         // 本轮复制已写入的对端路径（含并行段）：类型冲突的「删除 + 复制」配对里，
         // 删除段晚于复制段执行——再删一次会把刚同步过去的文件当成「旧目录」删掉，
         // 同步内容当轮在对端消失、下一轮对账才补回（v1.7.4 前的实际行为）
@@ -152,13 +159,31 @@ public static class SyncExecutor
 
         int ReadDone() => Interlocked.CompareExchange(ref done, 0, 0);
 
-        void Report(string? current = null, string? logLine = null, FailedAction? failure = null)
+        void Report(string? current = null, string? logLine = null, FailedAction? failure = null,
+            long? bytesDoneSnapshot = null, long currentBytesDone = -1, long currentBytesTotal = -1)
             => progress?.Report(new SyncPassProgress(SyncProgressPhase.Execute, total, ReadDone(), current, logLine,
-                failure, bytesDone, startedUtc));
+                failure, bytesDoneSnapshot ?? bytesDone, startedUtc,
+                BytesTotal: bytesTotal, CurrentBytesDone: currentBytesDone, CurrentBytesTotal: currentBytesTotal));
 
         void ReportEnd()
             => progress?.Report(new SyncPassProgress(SyncProgressPhase.Execute, total, ReadDone(), null,
-                null, null, bytesDone, startedUtc, DateTime.UtcNow));   // LogLine 不带：成功事件已报过，避免双重记账
+                null, null, bytesDone, startedUtc, DateTime.UtcNow, BytesTotal: bytesTotal));   // LogLine 不带：成功事件已报过，避免双重记账
+
+        // v2.1 B3：大文件文件内进度（串行路径专用；按时间节流 ≥100ms 或块完成时上报）
+        void OnFileProgress(ActionItem action, long currentBytesDone, long currentBytesTotal)
+        {
+            var now = DateTime.UtcNow;
+            bool due;
+            lock (fileProgressGate)
+            {
+                due = ShouldEmitFileProgress(currentBytesDone, currentBytesTotal, now - lastFileProgressAt);
+                if (due) lastFileProgressAt = now;
+            }
+            if (!due) return;
+            Report(current: $"[{SideName(action.Kind)}] {action.RelPath}",
+                bytesDoneSnapshot: bytesDone + currentBytesDone,
+                currentBytesDone: currentBytesDone, currentBytesTotal: currentBytesTotal);
+        }
 
         // 复制/冲突/重命名动作按原顺序执行；删除动作统一排后（目录删除再排最后、由深到浅）。
         // 单次线性分流——不得用 List.Contains 逐条筛（O(N×D)，整树删除会卡死）。
@@ -202,7 +227,8 @@ public static class SyncExecutor
                 {
                     ExecuteNonDelete(action, i, parallelSlots, localRoot, remoteRoot, baseline, log, records,
                         failures, affected, conflictResults, options, pacer, writtenThisPass,
-                        ref copied, ref deleted, ref renamed, ref bytesDone, ref upBytes, ref downBytes);
+                        ref copied, ref deleted, ref renamed, ref bytesDone, ref upBytes, ref downBytes,
+                        onFileProgress: (d, t) => OnFileProgress(action, d, t));
                     done++;   // 成功才算完成（失败在异常路径记录，不计入）
                     Report(logLine: log[^1]);
                 }
@@ -212,7 +238,8 @@ public static class SyncExecutor
                 }
                 catch (Exception ex)
                 {
-                    RecordFailure(action, ex, log, records, failures, Report);
+                    RecordFailure(action, ex, log, records, failures,
+                        (logLine, _, failed) => Report(logLine: logLine, failure: failed));
                     AddFailedTmpEcho(action, localRoot, remoteRoot, affected);
                 }
             }
@@ -367,13 +394,14 @@ public static class SyncExecutor
         List<ConflictResult> conflictResults,
         SyncPassOptions options, BandwidthPacer? pacer, HashSet<string> writtenThisPass,
         ref int copied, ref int deleted, ref int renamed, ref long bytesDone, ref long upBytes, ref long downBytes,
-        bool parallel = false)
+        bool parallel = false, Action<long, long>? onFileProgress = null)
     {
         switch (action.Kind)
         {
             case ActionKind.CopyToRemote:
             {
-                var (line, len, mtimeUtc) = Copy(localRoot, remoteRoot, action, baseline, options, pacer);
+                var (line, len, mtimeUtc) = Copy(localRoot, remoteRoot, action, baseline, options, pacer,
+                    parallel ? null : onFileProgress);
                 var record = (SyncActionRecord?)null;
                 var affectedPath = FullPath(remoteRoot, action.RelPath);
                 AffectedWrite affectedWrite;
@@ -401,7 +429,8 @@ public static class SyncExecutor
             }
             case ActionKind.CopyToLocal:
             {
-                var (line, len, mtimeUtc) = Copy(remoteRoot, localRoot, action, baseline, options, pacer);
+                var (line, len, mtimeUtc) = Copy(remoteRoot, localRoot, action, baseline, options, pacer,
+                    parallel ? null : onFileProgress);
                 SyncActionRecord? record = null;
                 var affectedPath = FullPath(localRoot, action.RelPath);
                 AffectedWrite affectedWrite;
@@ -668,7 +697,8 @@ public static class SyncExecutor
     /// <summary>执行一次复制（临时文件 + 原子改名 + 源端稳定性守卫 + 可选回读校验），
     /// 返回日志行与落位元数据（长度/修改时间取自复制前后取样一致的源端状态）。</summary>
     private static (string Line, long Length, DateTime MtimeUtc) Copy(string srcRoot, string dstRoot, ActionItem action,
-        BaselineRecorder baseline, SyncPassOptions options, BandwidthPacer? pacer)
+        BaselineRecorder baseline, SyncPassOptions options, BandwidthPacer? pacer,
+        Action<long, long>? onFileProgress = null)
     {
         var rel = action.RelPath;
         var src = FullPath(srcRoot, rel);
@@ -706,12 +736,15 @@ public static class SyncExecutor
                 // 大文件传输中途也要能响应停止/编辑任务（v1.7.4 前整个循环没有检查点）
                 using var sha = System.Security.Cryptography.SHA256.Create();
                 var buffer = new byte[1024 * 1024];
+                long copiedBytes = 0;
                 int read;
                 while ((read = inStream.Read(buffer, 0, buffer.Length)) > 0)
                 {
                     options.Cancel.ThrowIfCancellationRequested();
                     sha.TransformBlock(buffer, 0, read, buffer, 0);
                     outStream.Write(buffer, 0, read);
+                    copiedBytes += read;
+                    onFileProgress?.Invoke(copiedBytes, beforeLength);   // 文件内进度（调用方负责节流）
                     pacer?.WaitPermitted(read);   // 限速：按配额休眠补齐
                 }
                 sha.TransformFinalBlock([], 0, 0);
@@ -974,6 +1007,10 @@ public static class SyncExecutor
         try { return !Directory.EnumerateFileSystemEntries(path).Any(); }
         catch { return false; }   // 读不了按非空处理（保守保留）
     }
+
+    /// <summary>v2.1 B3：文件内进度事件节流判定（≥100ms 或当前文件拷完时上报）。</summary>
+    internal static bool ShouldEmitFileProgress(long currentBytesDone, long currentBytesTotal, TimeSpan sinceLast)
+        => currentBytesDone >= currentBytesTotal || sinceLast >= TimeSpan.FromMilliseconds(100);
 
     // ---------- 工具 ----------
 

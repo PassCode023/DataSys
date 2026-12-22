@@ -27,4 +27,7 @@ public sealed record SyncPassProgress(
     long BytesDone = -1,
     DateTime? PassStartedUtc = null,
     DateTime? PassEndedUtc = null,
-    int ScannedItems = -1);
+    int ScannedItems = -1,
+    long BytesTotal = -1,
+    long CurrentBytesDone = -1,
+    long CurrentBytesTotal = -1);
