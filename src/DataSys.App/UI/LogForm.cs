@@ -48,7 +48,7 @@ public sealed class LogForm : Form
 
     public LogForm()
     {
-        Text = "同步日志";
+        Text = "运行日志";
         MinimumSize = new Size(640, 360);
         Size = new Size(880, 540);
         StartPosition = FormStartPosition.CenterParent;

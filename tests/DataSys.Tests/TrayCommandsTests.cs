@@ -45,7 +45,7 @@ public class TrayCommandsTests
         cmd.SetAutostart(true, v => rolls.Add(v));
         Assert.Equal([true, false], rolls);          // 先设目标态，失败回滚
         Assert.NotNull(boxed);
-        Assert.Contains("设置开机自启失败", boxed!.Value.Headline);
+        Assert.Contains("设置开机自动启动失败", boxed!.Value.Headline);
         Assert.Contains("注册表拒绝", boxed.Value.Ex.Message);   // 原始异常交给 UiError 记编号/堆栈
     }
 

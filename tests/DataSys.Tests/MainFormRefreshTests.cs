@@ -75,9 +75,9 @@ public class MainFormRefreshTests
         Assert.Null(MainForm.RowColor(config, null, null));
         Assert.Equal("run", MainForm.StateIconKey(config, SyncTaskState.Idle, null));
 
-        // v2.0.3：还原失败时的重试入口按钮文案
+        // v2.0.3：还原失败时的重试入口按钮文案（v2.2.0「重新扫描同步」改名「立即重试」）
         Assert.Equal("重试还原", MainForm.RescanButtonText(true));
-        Assert.Equal("重新扫描同步", MainForm.RescanButtonText(false));
+        Assert.Equal("立即重试", MainForm.RescanButtonText(false));
     }
 
     [Fact]
@@ -115,7 +115,7 @@ public class MainFormRefreshTests
                     Assert.Contains("「坏任务」", main.DetailHeaderText);
                     Assert.Contains("配置错误", main.DetailHeaderText);
                     Assert.Contains("本地路径不能为空", main.DetailHeaderText);
-                    Assert.Contains("编辑", main.DetailCurrentText);
+                    Assert.Contains("修改设置", main.DetailCurrentText);   // v2.2.0：按钮改名「编辑→修改设置」
 
                     // 修正配置并重载后错误状态清除、任务正常启动
                     var good = bad with { LocalPath = Path.Combine(stateDir, "本地") };
@@ -146,7 +146,7 @@ public class MainFormRefreshTests
             var disabled = new SyncTaskConfig("任务B", SyncMode.Bidirectional, @"D:\A", @"E:\B") { Enabled = false };
             main.RefreshRows([Config("任务A"), disabled]);
 
-            Assert.Equal("run", main.TaskList.Items[0].ImageKey);      // 启用任务=绿色箭头
+            Assert.Equal("run", main.TaskList.Items[0].ImageKey);      // 启用任务=蓝色箭头
             Assert.Equal("stopped", main.TaskList.Items[1].ImageKey);  // 禁用任务=红色圆圈
 
             // 自截图留档：真实图标渲染（交付前人工复核，不依赖桌面解锁状态）
@@ -394,7 +394,7 @@ public class MainFormRefreshTests
         Assert.Equal(0, hidden);
         Assert.Equal("【远程】vault", rows[0].Location);
         Assert.Equal(@"没有访问权限：Z:\vault", rows[0].Reason);
-        Assert.Contains("重新扫描同步", rows[0].Advice);
+        Assert.Contains("立即重试", rows[0].Advice);
         Assert.Equal("【本地】本地库", rows[1].Location);
         Assert.Equal(
             "⚠ 2 项待处理 · 失败动作将于 5 秒后自动重试（退避节奏 5秒→15秒→45秒→5分钟）",
@@ -407,7 +407,7 @@ public class MainFormRefreshTests
         Assert.Equal(3, both.Count);
         Assert.Equal("a.txt", both[2].Location);   // 整段子树未处理的排在前面
         Assert.Equal("被占用", both[2].Reason);
-        Assert.Contains("打开日志目录", both[2].Advice);   // 旧失败动作无建议时回退通用建议
+        Assert.Contains("运行日志", both[2].Advice);   // 旧失败动作无建议时回退通用建议（v2.2.0 改说运行日志/立即重试）
 
         Assert.Empty(MainForm.BuildFailureCardRows(LiveProgress.Empty, out hidden));
         Assert.Equal("", MainForm.BuildFailureSummary(LiveProgress.Empty));
@@ -515,8 +515,8 @@ public class MainFormRefreshTests
                         .Select(c => c.FormattedValue?.ToString()).ToArray();
                     Assert.Equal("【远程】locked", card[0]);
                     Assert.Contains("locked", card[1]);
-                    Assert.Contains("重新扫描同步", card[2]);
-                    Assert.True(main.RescanButtonVisible, "有问题时应给出「重新扫描同步」按钮");
+                    Assert.Contains("立即重试", card[2]);
+                    Assert.True(main.RescanButtonVisible, "有问题时应给出「立即重试」按钮");
                     Assert.Equal("等待文件变化（1 项待重试）", main.TaskList.Items[0].SubItems[4].Text);
                     Assert.Equal(MainForm.RetryOrange, main.TaskList.Items[0].ForeColor);
 

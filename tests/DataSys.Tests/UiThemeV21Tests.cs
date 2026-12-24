@@ -15,8 +15,9 @@ public class UiThemeV21Tests
     [Fact]
     public void 色板常量锁定()
     {
-        Assert.Equal(0x07C160, Rgb(UiTheme.Accent));
-        Assert.Equal(0x06AD56, Rgb(UiTheme.AccentHover));
+        // v2.2.0：前端配色由白绿改为白蓝（强调色蓝 #1677FF、悬停深蓝 #0958D9、选中浅蓝底 #E6F4FF）
+        Assert.Equal(0x1677FF, Rgb(UiTheme.Accent));
+        Assert.Equal(0x0958D9, Rgb(UiTheme.AccentHover));
         Assert.Equal(0xF7F7F7, Rgb(UiTheme.WindowBg));
         Assert.Equal(0xFFFFFF, Rgb(UiTheme.Surface));
         Assert.Equal(0xEDEDED, Rgb(UiTheme.Separator));
@@ -24,7 +25,7 @@ public class UiThemeV21Tests
         Assert.Equal(0x888888, Rgb(UiTheme.TextSecondary));
         Assert.Equal(0xFA5151, Rgb(UiTheme.Error));
         Assert.Equal(0xFA9D3B, Rgb(UiTheme.Warning));
-        Assert.Equal(0xE8F8EE, Rgb(UiTheme.SelectionBg));
+        Assert.Equal(0xE6F4FF, Rgb(UiTheme.SelectionBg));
         Assert.Equal(0xDCDCDC, Rgb(UiTheme.ButtonBorder));
         Assert.Equal(0xF2F2F2, Rgb(UiTheme.ButtonHover));
         Assert.Equal("Microsoft YaHei UI", UiTheme.UiFont.Name);

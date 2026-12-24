@@ -4,14 +4,14 @@ using System.Windows.Forms;
 namespace DataSys.App.UI;
 
 /// <summary>
-/// v2.1 B2：扁平化主题层（参考微信浅色风格）。零第三方依赖；色板/字体集中于此。
+/// v2.1 B2：扁平化主题层（v2.2.0 起白蓝配色：白底内容面 + 蓝色强调色）。零第三方依赖；色板/字体集中于此。
 /// 必须由每个窗体构造函数显式调用 <see cref="Apply"/>——布局门禁与测试直接 new 窗体、
 /// 不经全局入口；只在 csproj/Main 设全局字体会让门禁量旧字体、真实程序用新字体（门禁失明）。
 /// </summary>
 public static class UiTheme
 {
-    public static readonly Color Accent = Color.FromArgb(0x07, 0xC1, 0x60);        // 微信绿 #07C160
-    public static readonly Color AccentHover = Color.FromArgb(0x06, 0xAD, 0x56);   // #06AD56
+    public static readonly Color Accent = Color.FromArgb(0x16, 0x77, 0xFF);        // 强调蓝 #1677FF
+    public static readonly Color AccentHover = Color.FromArgb(0x09, 0x58, 0xD9);   // 悬停深蓝 #0958D9
     public static readonly Color WindowBg = Color.FromArgb(0xF7, 0xF7, 0xF7);     // #F7F7F7
     public static readonly Color Surface = Color.White;
     public static readonly Color Separator = Color.FromArgb(0xED, 0xED, 0xED);    // #EDEDED
@@ -19,7 +19,7 @@ public static class UiTheme
     public static readonly Color TextSecondary = Color.FromArgb(0x88, 0x88, 0x88); // #888888
     public static readonly Color Error = Color.FromArgb(0xFA, 0x51, 0x51);        // #FA5151
     public static readonly Color Warning = Color.FromArgb(0xFA, 0x9D, 0x3B);      // #FA9D3B
-    public static readonly Color SelectionBg = Color.FromArgb(0xE8, 0xF8, 0xEE);  // #E8F8EE
+    public static readonly Color SelectionBg = Color.FromArgb(0xE6, 0xF4, 0xFF);  // 选中浅蓝底 #E6F4FF
     public static readonly Color ButtonBorder = Color.FromArgb(0xDC, 0xDC, 0xDC); // #DCDCDC
     public static readonly Color ButtonHover = Color.FromArgb(0xF2, 0xF2, 0xF2);  // #F2F2F2
 
@@ -118,7 +118,7 @@ public static class UiTheme
         }
     }
 
-    private static void StyleButton(Button button)
+    internal static void StyleButton(Button button)
     {
         button.FlatStyle = FlatStyle.Flat;
         button.UseVisualStyleBackColor = false;

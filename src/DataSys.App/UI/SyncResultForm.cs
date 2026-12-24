@@ -37,7 +37,7 @@ public sealed class SyncResultForm : Form
     {
         _orchestrator = orchestrator;
 
-        Text = "同步结果明细";
+        Text = "同步记录";
         MinimumSize = new Size(860, 560);
         Size = new Size(960, 640);
         StartPosition = FormStartPosition.CenterParent;

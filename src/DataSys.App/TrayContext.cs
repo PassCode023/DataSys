@@ -38,7 +38,7 @@ public sealed class TrayContext : ApplicationContext
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("打开管理器", null, (_, _) => ShowMain());
-        var autostartItem = new ToolStripMenuItem("开机自启")
+        var autostartItem = new ToolStripMenuItem("开机时自动启动")
         {
             CheckOnClick = true,
             Checked = AutostartManager.IsEnabled(),
@@ -49,7 +49,7 @@ public sealed class TrayContext : ApplicationContext
         menu.Items.Add("全部立即同步", null, (_, _) => _commands.SyncNowAll(_orchestrator.Tasks));
         menu.Items.Add("全部暂停", null, (_, _) => _commands.PauseAll(_orchestrator.Tasks));
         menu.Items.Add("全部恢复", null, (_, _) => _commands.ResumeAll(_orchestrator.Tasks));
-        menu.Items.Add("同步结果明细", null, (_, _) => ShowResultForm());
+        menu.Items.Add("同步记录", null, (_, _) => ShowResultForm());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add($"关于（v{AppInfo.DisplayVersion}）", null, (_, _) =>
             MessageBox.Show(TrayCommands.AboutText, "关于 DataSys", MessageBoxButtons.OK, MessageBoxIcon.Information));

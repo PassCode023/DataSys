@@ -33,7 +33,7 @@ internal sealed class TrayCommands
         catch (Exception ex)
         {
             setChecked(!desired);
-            _showErrorBox("设置开机自启失败", ex);
+            _showErrorBox("设置开机自动启动失败", ex);
         }
     }
 

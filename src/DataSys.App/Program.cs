@@ -185,6 +185,21 @@ static class Program
         }
         main.Visible = false;
 
+        // v2.2.0：「更多 ▾」弹出菜单不在窗体布局门禁扫描范围内（ContextMenuStrip 是顶层窗口，
+        // 不是窗体子控件）——单独展开并截图留档，交付前人工目检菜单项文字是否完整
+        main.Size = mainDefaultSize;
+        main.PerformLayout();
+        main.Visible = true;
+        main.MoreMenu.Show(main.MoreButton, new Point(0, main.MoreButton.Height));
+        Application.DoEvents();
+        using (var menuBitmap = new Bitmap(main.MoreMenu.Width, main.MoreMenu.Height))
+        {
+            main.MoreMenu.DrawToBitmap(menuBitmap, new Rectangle(0, 0, main.MoreMenu.Width, main.MoreMenu.Height));
+            menuBitmap.Save(Path.Combine(outDir, "MainForm-more-menu.png"), System.Drawing.Imaging.ImageFormat.Png);
+        }
+        main.MoreMenu.Close();
+        main.Visible = false;
+
         // 带还原入口的历史窗体（v2.0.1）：上面那架是不带触发入口的空窗体——还原条整行隐藏，
         // v2.0.0 S2-c 新增的这一行从来没被门禁扫描/截图过。这里预填一条历史记录并选中它，
         // 让版本列表与按钮的启用态也进画面；先显示一帧（Load 读历史库，与真实打开一致）再扫描

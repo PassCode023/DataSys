@@ -77,7 +77,7 @@ internal static class TestBootstrap
 
 /// <summary>
 /// 本机全流程 E2E（用户实测口径）：在与生产一致的 Application.Run 消息泵里，屏幕外驱动**真实窗体**——
-/// 点「新增」→ 真实对话框里填路径 → 确定 → 任务行自动勾选 → 点「立即同步」不得弹「请先选中一个任务」
+/// 点「新建同步」→ 真实对话框里填路径 → 确定 → 任务行自动勾选 → 点「立即同步」不得弹「请先选中一个任务」
 /// → 文件真实从本地沙盒复制到远程沙盒的对应位置。全程窗口定位屏幕外，不打扰前台；
 /// 数据走 DATASYS_HOME 沙盒；两端用 TestSandbox（v2.0.0 S1-a）独立沙盒，不碰用户的文件。
 /// </summary>
@@ -136,9 +136,9 @@ public sealed class LocalJourneyE2ETests : IDisposable
                         throw new TimeoutException("旅程超时");
                     switch (stage)
                     {
-                        case 0:   // 点真实「新增」——ShowDialog 阻塞在本 tick，模态期间的 tick 走 case 1
+                        case 0:   // 点真实「新建同步」（v2.2.0 前叫「新增」）——ShowDialog 阻塞在本 tick，模态期间的 tick 走 case 1
                             stage = 1;
-                            FindDescendantButton(main, "新增")!.PerformClick();
+                            FindDescendantButton(main, "新建同步")!.PerformClick();
                             stage = 2;   // 模态已解除
                             break;
 
@@ -231,7 +231,7 @@ public sealed class LocalJourneyE2ETests : IDisposable
                     {
                         case 0:   // 新增任务「旧名」
                             stage = 1;
-                            FindDescendantButton(main, "新增")!.PerformClick();
+                            FindDescendantButton(main, "新建同步")!.PerformClick();
                             stage = 2;
                             break;
 
@@ -244,12 +244,12 @@ public sealed class LocalJourneyE2ETests : IDisposable
                             ((System.Windows.Forms.Button)addDialog.AcceptButton!).PerformClick();
                             break;
 
-                        case 2:   // 等首轮落位（建立基线）→ 点「编辑」
+                        case 2:   // 等首轮落位（建立基线）→ 点「修改设置」
                             if (!File.Exists(Path.Combine(_dst, ProbeFile))) return;
                             synced1 = true;
                             main.TaskList.Items[0].Selected = true;
                             stage = 3;
-                            FindDescendantButton(main, "编辑")!.PerformClick();
+                            FindDescendantButton(main, "修改设置")!.PerformClick();
                             stage = 4;
                             break;
 
@@ -342,7 +342,7 @@ public sealed class LocalJourneyE2ETests : IDisposable
         });
 
         var popup = Assert.Single(popups);
-        Assert.Contains("新增", popup);   // 空列表必须指向「去新增」，而不是让用户莫名其妙
+        Assert.Contains("新建同步", popup);   // 空列表必须指向「新建同步」（v2.2.0 前叫「新增」），而不是让用户莫名其妙
     }
 
     [Fact]
@@ -413,7 +413,7 @@ public sealed class LocalJourneyE2ETests : IDisposable
                     {
                         case 0:
                             stage = 1;
-                            FindDescendantButton(main, "新增")!.PerformClick();
+                            FindDescendantButton(main, "新建同步")!.PerformClick();
                             stage = 2;
                             break;
 
@@ -459,7 +459,7 @@ public sealed class LocalJourneyE2ETests : IDisposable
 
         Assert.Single(popups);
         Assert.Contains("禁用状态", popups[0]);
-        Assert.Contains("编辑", popups[0]);
+        Assert.Contains("修改设置", popups[0]);   // v2.2.0：按钮改名「编辑→修改设置」
         Assert.Equal("已禁用", rowState);
     }
 
@@ -499,7 +499,7 @@ public sealed class LocalJourneyE2ETests : IDisposable
                         {
                             case 0:
                                 stage = 1;
-                                FindDescendantButton(main, "新增")!.PerformClick();
+                                FindDescendantButton(main, "新建同步")!.PerformClick();
                                 stage = 2;
                                 break;
                             case 1:

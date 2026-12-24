@@ -609,7 +609,7 @@ public static class SyncExecutor
     {
         var advice = ex.HResult switch
         {
-            SharingViolation or LockViolation => "关闭正在使用该文件的程序，稍后自动重试，或点『重新扫描同步』立即重试",
+            SharingViolation or LockViolation => "关闭正在使用该文件的程序，稍后自动重试，或点『立即重试』",
             AccessDenied => "检查文件只读属性与共享权限，或用管理员身份运行",
             PathTooLongCode => "缩短文件或文件夹路径后重试",
             DiskFull => "清理磁盘空间后自动重试",
@@ -621,7 +621,7 @@ public static class SyncExecutor
         if (advice is not null) return advice;
         if (ex is DirectoryNotFoundException or FileNotFoundException)
             return "检查路径是否存在或网络盘是否已连接，恢复后重新扫描";
-        return "点『打开日志目录』查看详情，排除后点『重新扫描同步』";
+        return "打开『运行日志』查看详情，排除后点『立即重试』";
     }
 
     /// <summary>系统英文消息里第一段单引号内的内容（通常是出问题的路径）；没有引号则返回 null。</summary>

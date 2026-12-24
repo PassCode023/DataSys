@@ -112,7 +112,7 @@ public sealed class HistoryForm : Form
         _cancelRestoreTrigger = cancelRestoreTrigger;
         _log = log;
 
-        Text = string.IsNullOrEmpty(taskName) ? "历史版本" : $"历史版本：{taskName}";
+        Text = string.IsNullOrEmpty(taskName) ? "找回旧文件" : $"找回旧文件：{taskName}";
         FormBorderStyle = FormBorderStyle.Sizable;
         MinimizeBox = false;
         MaximizeBox = true;
@@ -246,9 +246,23 @@ public sealed class HistoryForm : Form
         var active = RestoreActive;
         _btnRestoreFolder.Text = active ? "取消还原" : "还原到该时间点…";
         _btnRestoreFolder.Enabled = active ? _cancelRestoreTrigger is not null : true;
-        _btnRestore.Enabled = _versions.SelectedItems.Count > 0 && _restoreVersionTrigger is not null && !active;
+        SetRestoreEnabled(_versions.SelectedItems.Count > 0 && _restoreVersionTrigger is not null && !active);
         _folderBox.Enabled = !active;
         _asOfPicker.Enabled = !active;
+    }
+
+    /// <summary>「还原此版本」是本窗口的主操作：能用时上强调色让它一眼可见（v2.2.0）；
+    /// 不能用时回到普通按钮的样子，免得灰字的绿按钮一直挂着。</summary>
+    private void SetRestoreEnabled(bool enabled)
+    {
+        _btnRestore.Enabled = enabled;
+        StyleRestoreButton(_btnRestore, enabled);
+    }
+
+    internal static void StyleRestoreButton(Button button, bool enabled)
+    {
+        if (enabled) UiTheme.StylePrimary(button);
+        else UiTheme.StyleButton(button);
     }
 
     /// <summary>还原确认预览计数（v2.0.3）：历史库范围内将还原 N 个文件、另有 M 个在该时间点之后
@@ -359,7 +373,7 @@ public sealed class HistoryForm : Form
         var hasVersion = _versions.SelectedItems.Count > 0;
         _btnOpen.Enabled = hasVersion;
         _btnSaveAs.Enabled = hasVersion;
-        _btnRestore.Enabled = hasVersion && _restoreVersionTrigger is not null && !RestoreActive;
+        SetRestoreEnabled(hasVersion && _restoreVersionTrigger is not null && !RestoreActive);
         if (_restoreTrigger is not null) RefreshRestoreButton();
     }
 

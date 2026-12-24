@@ -5,8 +5,8 @@ namespace DataSys.App.Resources;
 public enum TrayState { Ok, Syncing, Error }
 
 /// <summary>
-/// 应用/托盘图标（与程序图标同款设计：浅绿圆角底 + 绿色双向箭头）。
-/// v2.1 B2：主题改用微信绿强调色——Ok=浅绿底；Error=浅红底；
+/// 应用/托盘图标（与程序图标同款设计：浅蓝圆角底 + 蓝色双向箭头）。
+/// v2.2.0：主题改用白蓝配色——Ok=浅蓝底；Error=浅红底；
 /// Syncing 两帧交替（箭头实/虚）实现托盘闪烁。
 /// </summary>
 public static class TrayIcons
@@ -56,10 +56,10 @@ public static class TrayIcons
 
         var bg = state switch
         {
-            TrayState.Ok => Color.FromArgb(230, 247, 236),      // 浅绿 #E6F7EC（同应用图标）
-            TrayState.Syncing => Color.FromArgb(214, 245, 227), // 同步中：略深的浅绿
+            TrayState.Ok => Color.FromArgb(230, 244, 255),      // 浅蓝 #E6F4FF（同应用图标）
+            TrayState.Syncing => Color.FromArgb(210, 232, 255), // 同步中：略深的浅蓝 #D2E8FF
             TrayState.Error => Color.FromArgb(250, 227, 227),   // 错误：浅红底
-            _ => Color.FromArgb(230, 247, 236),
+            _ => Color.FromArgb(230, 244, 255),
         };
 
         // 圆角底（16px 下半径约 2.75）
@@ -67,9 +67,9 @@ public static class TrayIcons
         using (var path = RoundedRect(new RectangleF(0, 0, Size, Size), BaseRadius * s))
             g.FillPath(bgBrush, path);
 
-        // 箭头：主题强调绿 #07C160；同步中第二帧用半透明箭头 → 闪烁
+        // 箭头：主题强调蓝 #1677FF；同步中第二帧用半透明箭头 → 闪烁
         var alpha = state == TrayState.Syncing && frame == 1 ? 80 : 255;
-        var arrow = Color.FromArgb(alpha, 0x07, 0xC1, 0x60);
+        var arrow = Color.FromArgb(alpha, 0x16, 0x77, 0xFF);
         FillArrow(g, arrow, up: true, cx: 82f, tipY: 62f, tailY: 198f, headW: 84f, headH: 62f, shaftW: 34f, s);
         FillArrow(g, arrow, up: false, cx: 174f, tipY: 194f, tailY: 58f, headW: 84f, headH: 62f, shaftW: 34f, s);
         return bmp;

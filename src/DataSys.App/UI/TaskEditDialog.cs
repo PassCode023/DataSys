@@ -49,7 +49,6 @@ public sealed class TaskEditDialog : Form
         Multiline = true, Height = 88, Dock = DockStyle.Fill,
         ScrollBars = ScrollBars.Vertical,
     };
-    private readonly Button _btnTest = new() { Text = "测试连接", AutoSize = true };
     private readonly Button _btnOk = new() { Text = "确定", AutoSize = true };
     private readonly Button _btnCancel = new() { Text = "取消", AutoSize = true };
     private readonly TabControl _tabs = new() { Dock = DockStyle.Fill };
@@ -66,6 +65,10 @@ public sealed class TaskEditDialog : Form
     internal NumericUpDown DebounceBox => _debounce;
     internal NumericUpDown HistDaysBox => _histDays;
     internal NumericUpDown HistMbBox => _histMb;
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    internal Func<string, bool>? DirectoryExistsOverride { get; set; }
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    internal Func<string, bool>? MissingFolderPrompt { get; set; }
 
     /// <param name="takenNames">已存在的任务名（v1.8.1 重名拦截：重名任务的第二个此前会被编排器
     /// 静默跳过、永远不同步）。编辑时传入排除自身以外的全部任务名。</param>
@@ -150,7 +153,7 @@ public sealed class TaskEditDialog : Form
             Padding = new Padding(12),
             WrapContents = false,
         };
-        buttons.Controls.AddRange([_btnCancel, _btnOk, _btnTest]);
+        buttons.Controls.AddRange([_btnCancel, _btnOk]);
 
         Controls.Add(_tabs);
         Controls.Add(buttons);
@@ -161,7 +164,6 @@ public sealed class TaskEditDialog : Form
 
         _btnOk.Click += (_, _) => OnOk();
         _btnCancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
-        _btnTest.Click += (_, _) => TestConnection();
         AcceptButton = _btnOk;
         CancelButton = _btnCancel;
     }
@@ -410,6 +412,23 @@ public sealed class TaskEditDialog : Form
             return;
         }
 
+        // v2.2.0：保存前检查两个文件夹在不在（原「测试连接」按钮并入这里）。小白不知道文件夹的「连接」
+        // 是什么，通常直接点确定——路径写错了要等任务报错才发现。不拦死：网络盘暂时没连上时也要能先存
+        var local = _localPath.Text.Trim();
+        var remote = _remotePath.Text.Trim();
+        var missing = MissingFolderMessage(local, FolderExists(local), remote, FolderExists(remote));
+        if (missing is not null)
+        {
+            var goBack = MissingFolderPrompt?.Invoke(missing)
+                         ?? MessageBox.Show(this, missing, "找不到文件夹", MessageBoxButtons.YesNo,
+                             MessageBoxIcon.Warning, MessageBoxDefaultButton.Button1) == DialogResult.Yes;
+            if (goBack)
+            {
+                (FolderExists(local) ? _remotePath : _localPath).Focus();
+                return;
+            }
+        }
+
         Config = new SyncTaskConfig(
             _name.Text.Trim(),
             (SyncMode)_mode.SelectedIndex,
@@ -435,13 +454,20 @@ public sealed class TaskEditDialog : Form
         Close();
     }
 
-    private void TestConnection()
+    private bool FolderExists(string path)
+        => (DirectoryExistsOverride ?? Directory.Exists)(path);
+
+    /// <summary>保存前的文件夹检查提示（纯函数）：两个都在返回 null；否则列出找不到的那几个，
+    /// 并说明「是 = 回去修改，否 = 仍然保存」。</summary>
+    internal static string? MissingFolderMessage(string localPath, bool localExists, string remotePath, bool remoteExists)
     {
-        var localOk = Directory.Exists(_localPath.Text.Trim());
-        var remoteOk = Directory.Exists(_remotePath.Text.Trim());
-        var message = $"本地路径：{(localOk ? "可达" : "不可达")}{Environment.NewLine}" +
-                      $"远程路径：{(remoteOk ? "可达" : "不可达")}";
-        MessageBox.Show(this, message, "连通性测试",
-            MessageBoxButtons.OK, localOk && remoteOk ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+        if (localExists && remoteExists) return null;
+        var missing = new List<string>();
+        if (!localExists) missing.Add($"本地文件夹：{localPath}");
+        if (!remoteExists) missing.Add($"远程文件夹：{remotePath}");
+        return $"找不到{(missing.Count > 1 ? "下面这些文件夹" : "这个文件夹")}：\n"
+               + string.Join("\n", missing)
+               + "\n\n请检查路径有没有写对，或者网络盘有没有连接。\n\n"
+               + "点「是」回去修改，点「否」仍然保存。";
     }
 }

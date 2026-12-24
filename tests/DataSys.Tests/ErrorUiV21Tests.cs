@@ -27,8 +27,9 @@ public class ErrorUiV21Tests
         Assert.Contains("检查路径是否存在", SyncExecutor.DescribeAdvice(new DirectoryNotFoundException("找不到目录")));
         Assert.Contains("检查路径是否存在", SyncExecutor.DescribeAdvice(new FileNotFoundException("找不到文件")));
         var unknown = SyncExecutor.DescribeAdvice(new Exception("未知错误"));
-        Assert.Contains("打开日志目录", unknown);
-        Assert.Contains("重新扫描同步", unknown);
+        Assert.Contains("运行日志", unknown);
+        Assert.Contains("立即重试", unknown);   // v2.2.0：建议里点名的按钮与界面上同名（原「重新扫描同步」）
+        Assert.Contains("立即重试", SyncExecutor.DescribeAdvice(Io(0x80070020)));
     }
 
     [Fact]

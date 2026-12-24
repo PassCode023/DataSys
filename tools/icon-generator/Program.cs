@@ -1,7 +1,7 @@
 using System.Drawing.Drawing2D;
 
 // ============================================================
-// DataSys 应用图标生成器：浅绿色圆角底 + 绿色双向箭头
+// DataSys 应用图标生成器：浅蓝色圆角底 + 蓝色双向箭头（v2.2.0 白蓝配色）
 // 输出：app-icon.ico（256/48/32/16 多尺寸 PNG 条目）+ 各尺寸预览 PNG
 // 用法：dotnet run -- <输出目录>
 // ============================================================
@@ -11,8 +11,8 @@ Directory.CreateDirectory(outDir);
 
 const int Master = 256;
 const int BaseRadius = 44;          // 256 画布下的圆角半径
-static Color Bg() => Color.FromArgb(230, 247, 236);                 // 浅绿 #E6F7EC
-static Color ArrowColor() => Color.FromArgb(7, 193, 96);          // 强调绿 #07C160
+static Color Bg() => Color.FromArgb(230, 244, 255);               // 浅蓝 #E6F4FF
+static Color ArrowColor() => Color.FromArgb(22, 119, 255);        // 强调蓝 #1677FF
 
 using var master = DrawAt(Master);
 master.Save(Path.Combine(outDir, "icon-256.png"), System.Drawing.Imaging.ImageFormat.Png);

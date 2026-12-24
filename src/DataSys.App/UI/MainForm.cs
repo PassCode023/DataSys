@@ -21,26 +21,42 @@ public sealed class MainForm : Form
     private readonly ToolTip _listTip = new() { ShowAlways = true };
     private readonly ToolTip _detailTip = new() { ShowAlways = true };
     private string? _listTipText;
-    private readonly Button _btnAdd = new() { Text = "新增", AutoSize = true };
-    private readonly Button _btnEdit = new() { Text = "编辑", AutoSize = true };
+    // v2.2.0 小白导向精简：工具条只留常用六项（管任务三项 + 对当前任务三项），按钮名说「做什么」；
+    // 同步记录 / 运行日志 / 内容校验 / 开机自动启动收进「更多 ▾」（出事了才看、手动才用、设一次就不碰）
+    private readonly Button _btnAdd = new() { Text = "新建同步", AutoSize = true };
+    private readonly Button _btnEdit = new() { Text = "修改设置", AutoSize = true };
     private readonly Button _btnDelete = new() { Text = "删除", AutoSize = true };
     private readonly Button _btnSyncNow = new() { Text = "立即同步", AutoSize = true };
     private readonly Button _btnPauseResume = new() { Text = "暂停", AutoSize = true };
-    private readonly Button _btnHistory = new() { Text = "历史版本", AutoSize = true };
-    private readonly Button _btnVerifyContent = new() { Text = "内容校验", AutoSize = true };
-    private readonly Button _btnLog = new() { Text = "查看日志", AutoSize = true };
-    private readonly Button _btnResults = new() { Text = "结果明细", AutoSize = true };
-    private readonly CheckBox _autostart = new()
+    private readonly Button _btnHistory = new() { Text = "找回旧文件", AutoSize = true };
+    private readonly Button _btnMore = new() { Text = "更多 ▾", AutoSize = true };
+    private readonly ToolStripMenuItem _miResults = new("同步记录");
+    private readonly ToolStripMenuItem _miLog = new("运行日志");
+    private readonly ToolStripMenuItem _miVerify = new("内容校验…");   // 「…」= 点了还会先确认
+    private readonly ToolStripMenuItem _miAutostart = new("开机时自动启动")
     {
-        Text = "开机自启",
-        AutoSize = true,
+        CheckOnClick = true,
         Checked = AutostartManager.IsEnabled(),
-        Margin = new Padding(12, 9, 3, 3),
     };
     private readonly ToolStripStatusLabel _statusLabel = new("就绪");
+    // 顶部工具条。WrapContents 保留作保险：六项加「更多 ▾」在最小 720 宽下一行放得下
+    //（NoviceUiV22Tests 锁定），万一放不下也只是换行，绝不出裁切
+    private readonly FlowLayoutPanel _toolbar = new()
+    {
+        Dock = DockStyle.Top,
+        AutoSize = true,
+        WrapContents = true,
+        Padding = new Padding(8),
+    };
+    internal FlowLayoutPanel Toolbar => _toolbar;
+    internal Button MoreButton => _btnMore;
+    private readonly ContextMenuStrip _moreMenu = new() { Font = UiTheme.UiFont };
+    internal ContextMenuStrip MoreMenu => _moreMenu;
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    internal Func<string, string, bool>? ConfirmPrompt { get; set; }
     private readonly Label _detailHeader = new()
     {
-        Text = "勾选上方任务查看实时进度",
+        Text = "点选上方任务查看实时进度",
         AutoSize = false,
         Height = 26,
         Dock = DockStyle.Top,
@@ -114,10 +130,14 @@ public sealed class MainForm : Form
         Visible = false,
     };
     private string _failureSig = "";
-    // 「重新扫描同步」按钮（v1.7.5）：详情面板跟随的任务本轮有读不出来的目录/失败动作时出现，
-    // 点一下立即重跑一轮完整同步（不等自动重试）。独占一行、紧贴红色提示框上方；整行随可见性塌缩，
-    // 没有问题时不占高度。不与详情头部同行：头部是单行定高标签，再让出按钮宽度文字只会更早省略
-    private readonly Button _btnRescan = new() { Text = "重新扫描同步", AutoSize = true, Margin = new Padding(0, 3, 3, 3) };
+    // 情景按钮行（v2.2.0：只在相关情况下出现，平时整行收起不占高度）：「立即重试」——详情面板跟随的任务
+    // 本轮有读不出来的目录/失败动作时出现（v1.7.5，原名「重新扫描同步」），点一下立即重跑一轮完整同步
+    //（不等自动重试）；「重试还原」——上次还原有文件失败时同一个按钮变过去；「取消校验」——内容校验
+    // 排队/进行中出现，紧挨着它要中止的那条校验进度（入口在「更多 ▾」，取消放这里才找得到）。
+    // 不与详情头部同行：头部是单行定高标签，再让出按钮宽度文字只会更早省略
+    private readonly Button _btnRescan = new() { Text = "立即重试", AutoSize = true, Margin = new Padding(0, 3, 3, 3) };
+    private readonly Button _btnCancelVerify = new() { Text = "取消校验", AutoSize = true, Margin = new Padding(0, 3, 3, 3), Visible = false };
+    internal bool CancelVerifyButtonVisible => _btnCancelVerify.Visible;
     private readonly FlowLayoutPanel _rescanRow = new()
     {
         Dock = DockStyle.Top,
@@ -196,18 +216,23 @@ public sealed class MainForm : Form
                 e.Value = GridText.BreakLongRuns(text, _failureGrid.Columns[e.ColumnIndex].Width, _failureGrid.Font);
         };
 
-        // 顶部工具条。v1.9 起允许换行（WrapContents=true）：按钮加到 9 个后，最小 720 宽下
-        // 排不下会整行裁掉尾部按钮（FlowLayout 不换行且门禁对它失明）；换行只是多占一行，绝不出裁切
-        var toolbar = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            WrapContents = true,
-            Padding = new Padding(8),
-        };
-        toolbar.Controls.AddRange([_btnAdd, _btnEdit, _btnDelete, _btnSyncNow, _btnPauseResume, _btnHistory, _btnVerifyContent, _btnResults, _btnLog, _autostart]);
+        // 顶部工具条（v2.2.0）：管任务三项 | 对当前任务三项 | 更多 ▾。细竖线只是分组，不承载内容
+        _toolbar.Controls.AddRange([
+            _btnAdd, _btnEdit, _btnDelete,
+            ToolbarSeparator(),
+            _btnSyncNow, _btnPauseResume, _btnHistory,
+            ToolbarSeparator(),
+            _btnMore,
+        ]);
+        _moreMenu.Items.AddRange([
+            _miResults, _miLog,
+            new ToolStripSeparator(),
+            _miVerify,
+            new ToolStripSeparator(),
+            _miAutostart,
+        ]);
 
-        // 任务列表（复选框勾选 = 详情面板跟随该任务；按钮操作跟随点选行，v1.5.0）
+        // 任务列表（点选 = 当前任务：按钮与详情面板都以它为准；勾选 = 启动时的默认查看项，v2.2.0）
         _list.Dock = DockStyle.Fill;
         _list.View = View.Details;
         _list.FullRowSelect = true;
@@ -239,7 +264,7 @@ public sealed class MainForm : Form
         var detailPanel = new TableLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, ColumnCount = 1 };
         detailPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         for (var i = 0; i < 9; i++) detailPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        _rescanRow.Controls.Add(_btnRescan);
+        _rescanRow.Controls.AddRange([_btnRescan, _btnCancelVerify]);
         detailPanel.Controls.Add(_detailHeader, 0, 0);
         detailPanel.Controls.Add(_detailBar, 0, 1);
         detailPanel.Controls.Add(_detailInfo, 0, 2);
@@ -252,7 +277,7 @@ public sealed class MainForm : Form
 
         Controls.Add(_list);
         Controls.Add(detailPanel);
-        Controls.Add(toolbar);
+        Controls.Add(_toolbar);
         Controls.Add(status);
 
         // v2.1 B2：扁平主题在控件装配完成后显式应用（门禁/测试直接 new 窗体也会走到这里），
@@ -266,29 +291,48 @@ public sealed class MainForm : Form
         _btnSyncNow.Click += (_, _) => SyncNowSelected();
         _btnPauseResume.Click += (_, _) => PauseResumeSelected();
         _btnHistory.Click += (_, _) => ShowHistory();
-        _btnVerifyContent.Click += (_, _) => VerifyContentSelected();
-        _btnLog.Click += (_, _) => ShowLog();
-        _btnResults.Click += (_, _) => ShowResults();
-        _btnRescan.Click += (_, _) => ClickRescan();
-        _autostart.Click += (_, _) =>
+        _btnMore.Click += (_, _) => _moreMenu.Show(_btnMore, new Point(0, _btnMore.Height));
+        _miResults.Click += (_, _) => ShowResults();
+        _miLog.Click += (_, _) => ShowLog();
+        _miVerify.Click += (_, _) => VerifyContentSelected();
+        _miAutostart.Click += (_, _) =>
         {
             try
             {
-                AutostartManager.SetEnabled(_autostart.Checked);
+                AutostartManager.SetEnabled(_miAutostart.Checked);
             }
             catch (Exception ex)
             {
-                _autostart.Checked = !_autostart.Checked;   // 回滚勾选态
-                UiError.Show(this, _log, "设置开机自启失败", ex);
+                _miAutostart.Checked = !_miAutostart.Checked;   // 回滚勾选态
+                UiError.Show(this, _log, "设置开机自动启动失败", ex);
             }
         };
+        _btnRescan.Click += (_, _) => ClickRescan();
+        _btnCancelVerify.Click += (_, _) => ClickCancelVerify();
         _list.DoubleClick += (_, _) => EditSelected();
 
         _refreshTimer.Tick += (_, _) => { RefreshRows(); UpdateDetails(); UpdateTaskbar(); };
-        _list.ItemChecked += (_, _) => { UpdateDetails(); SaveCheckedNames(); };
+        _list.ItemChecked += (_, e) =>
+        {
+            // v2.2.0：勾选一行即选中它——点选与勾选指向同一个任务（勾选只多一层含义：启动时的默认查看项）。
+            // 旧规则里勾选只驱动详情面板、按钮却作用于点选行，两者可以不是同一个任务
+            if (e.Item is { Checked: true } checkedItem && !checkedItem.Selected) checkedItem.Selected = true;
+            UpdateDetails();
+            SaveCheckedNames();
+        };
         _configs = LoadConfigs();
         RefreshRows();
     }
+
+    /// <summary>工具条分组之间的细竖线。用 Panel 不用 Label：主题层会把 Label 背景设成透明，线就没了。</summary>
+    private static Panel ToolbarSeparator()
+        => new()
+        {
+            AutoSize = false,
+            Size = new Size(1, 16),
+            Margin = new Padding(6, 7, 6, 3),   // 左右各留 6px；上边距让 16px 的线落在约 25px 高的按钮行中间
+            BackColor = UiTheme.ButtonBorder,
+        };
 
     /// <summary>托盘隐藏期间停表：窗口不可见就没人看进度，每秒读配置+刷新列表纯属浪费
     /// （旧实现隐藏后照跑，且每秒重写 ui-state.json）。显示时恢复并立即刷新一轮。</summary>
@@ -309,9 +353,9 @@ public sealed class MainForm : Form
     /// <summary>刷新计时器运行状态（测试断言托盘隐藏停表）。</summary>
     internal bool RefreshTimerEnabled => _refreshTimer.Enabled;
 
-    /// <summary>按钮操作目标（编辑/删除/立即同步/暂停）：优先点选行（高亮），无点选时回退到勾选项。
-    /// v1.5.0 修正：旧实现勾选优先于点选——勾了任务A后点选高亮任务B再点「删除」，删的是A（误删陷阱）。
-    /// 勾选只驱动详情面板跟随，不参与按钮目标选择。</summary>
+    /// <summary>当前任务（新建/修改/删除/立即同步/暂停/找回旧文件/内容校验，以及详情面板）：
+    /// 优先点选行（高亮），无点选时回退到勾选项。
+    /// v1.5.0 修正：旧实现勾选优先于点选——勾了任务A后点选高亮任务B再点「删除」，删的是A（误删陷阱）。</summary>
     internal string? SelectedTaskName()
     {
         if (_list.SelectedItems.Count > 0) return _list.SelectedItems[0].Text;
@@ -322,15 +366,10 @@ public sealed class MainForm : Form
     private SyncTaskRunner? SelectedRunner()
         => SelectedTaskName() is { } name ? _orchestrator?.Find(name) : null;
 
-    /// <summary>详情面板跟随目标：优先勾选项（勾选语义），无勾选时回退到点选行。</summary>
-    private SyncTaskRunner? TrackedRunner()
-        => TrackedTaskName() is { } name ? _orchestrator?.Find(name) : null;
-
-    private string? TrackedTaskName()
-    {
-        if (_list.CheckedItems.Count > 0) return _list.CheckedItems[0].Text;
-        return SelectedTaskName();
-    }
+    /// <summary>详情面板跟随的目标（v2.2.0 统一）：与按钮目标同源——点哪一行，按钮和详情都是这一行；
+    /// 没有点选时（如刚启动）回退到勾选项（勾选 = 启动时的默认查看项）。
+    /// 旧规则面板跟随勾选的行、按钮却作用于点选的行：勾着 A 点一下 B，面板显示 A、「立即同步」却作用在 B 上。</summary>
+    private SyncTaskRunner? TrackedRunner() => SelectedRunner();
 
     private async void AddTask()
     {
@@ -417,10 +456,10 @@ public sealed class MainForm : Form
     private async void DeleteSelected()
     {
         var name = SelectedTaskName();
-        if (name is null) { Info("请先选中一个任务。"); return; }
+        if (name is null) { Info("请先在列表中点选一个任务。"); return; }
 
-        if (MessageBox.Show(this, $"确定删除任务「{name}」吗？（同步目录中的文件不受影响）",
-                "删除确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        if (!Confirm($"删除任务「{name}」？\n\n只是不再同步这一对文件夹，两边文件夹里的文件都不会动。",
+                "删除任务")) return;
 
         if (!SaveConfigWith(configs =>
         {
@@ -431,6 +470,25 @@ public sealed class MainForm : Form
         })) return;   // 写盘失败已在弹窗说明，任务未变更，不重载
         await ReloadOrWarnAsync();
         RefreshRows();
+    }
+
+    /// <summary>是/否确认框，默认焦点在「否」（v2.2.0）：删除、内容校验这类不该一回车就发生的操作，
+    /// 闭眼按回车不会误触发。<see cref="ConfirmPrompt"/> 供测试替换（参数：内容、标题；返回 true = 是）。</summary>
+    private bool Confirm(string message, string caption)
+        => ConfirmPrompt?.Invoke(message, caption)
+           ?? MessageBox.Show(this, message, caption, MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+               MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+
+    /// <summary>任务行在、但没有在跑的原因提示（立即同步 / 暂停恢复共用，同一口径）：禁用 / 配置错误 / 启动失败。</summary>
+    private string NotRunningHint(string name)
+    {
+        var config = _configs.FirstOrDefault(c => c.Name == name);
+        if (config is not null && !config.Enabled)
+            return $"任务「{name}」现在是禁用状态。想让它同步，请点「修改设置」，勾上「启用任务」再保存。";
+        var taskError = TaskErrorForName(name, config);
+        return taskError is not null
+            ? $"任务「{name}」启动不了：{TaskErrorHeadline(taskError)}\n请点「修改设置」改好后保存。"
+            : $"任务「{name}」保存了但没有启动起来。\n请点工具条右侧的「更多 ▾」→「运行日志」查看原因。";
     }
 
     /// <summary>暂停/恢复按钮文案（v1.8.1，纯函数）：与实际动作取同一个任务——旧实现文案只在
@@ -450,21 +508,11 @@ public sealed class MainForm : Form
         if (name is null)
         {
             Info(_list.Items.Count == 0
-                ? "任务列表为空：请先点「新增」创建同步任务。"
-                : "请先在列表中点选（或勾选）一个任务，再立即同步。");
+                ? "还没有任务。点「新建同步」，选好要同步的两个文件夹，就会自动开始同步。"
+                : "请先在列表中点选一个任务，再点「立即同步」。");
             return;
         }
-        // 有任务行但编排器里没有 runner：禁用 / 配置无效（Core 已跳过）/ 启动失败（日志有详情）——区分说明
-        var config = _configs.FirstOrDefault(c => c.Name == name);
-        if (config is not null && !config.Enabled)
-        {
-            Info($"任务「{name}」当前是禁用状态，请点「编辑」勾选「启用任务」后再同步。");
-            return;
-        }
-        var taskError = TaskErrorForName(name, config);
-        Info(taskError is not null
-            ? $"任务「{name}」无法启动：{TaskErrorHeadline(taskError)}\n请点「编辑」修正配置后保存。"
-            : $"任务「{name}」已保存但未能启动，请点顶部「查看日志」查看失败原因。");
+        Info(NotRunningHint(name));
     }
 
     /// <summary>任务无法启动的原因（v2.0.3）：编排器记录校验/启动失败原因；无编排器时现场按同一校验规则兜底。</summary>
@@ -487,7 +535,7 @@ public sealed class MainForm : Form
         return "配置错误：" + taskError;
     }
 
-    /// <summary>对一个任务立即触发一轮同步：「立即同步」与详情面板的「重新扫描同步」共用（暂停中给出提示，同一口径）。</summary>
+    /// <summary>对一个任务立即触发一轮同步：「立即同步」与详情面板的「立即重试」共用（暂停中给出提示，同一口径）。</summary>
     private void SyncNow(SyncTaskRunner runner)
     {
         if (runner.Status.State == SyncTaskState.Paused)
@@ -498,9 +546,9 @@ public sealed class MainForm : Form
         runner.TriggerNow();
     }
 
-    /// <summary>详情面板的「重新扫描同步」/「重试还原」（v2.0.3）：最近一次还原有失败文件时同一按钮
-    /// 变成重试还原（不必回历史窗体重选时间点）；否则立即重跑一轮完整同步——重新扫描、重新比对、
-    /// 补上读不出来的目录里落下的文件（跳过防抖，不等自动重试）。</summary>
+    /// <summary>详情面板的「立即重试」/「重试还原」（v2.0.3，原名「重新扫描同步」）：最近一次还原有失败文件时
+    /// 同一个按钮变成重试还原（不必回找回旧文件窗口重选时间点）；否则立即重跑一轮完整同步——重新扫描、
+    /// 重新比对、补上读不出来的目录里落下的文件（跳过防抖，不等自动重试）。</summary>
     internal void ClickRescan()
     {
         if (TrackedRunner() is { } runner)
@@ -516,7 +564,7 @@ public sealed class MainForm : Form
     }
 
     internal static string RescanButtonText(bool retryRestore)
-        => retryRestore ? "重试还原" : "重新扫描同步";
+        => retryRestore ? "重试还原" : "立即重试";
 
     private void PauseResumeSelected()
     {
@@ -529,19 +577,16 @@ public sealed class MainForm : Form
         var name = SelectedTaskName();
         if (name is null)
         {
-            Info("请先在列表中点选（或勾选）一个任务。");
+            Info("请先在列表中点选一个任务。");
             return;
         }
         var config = _configs.FirstOrDefault(c => c.Name == name);
         if (config is not null && !config.Enabled)
         {
-            Info($"任务「{name}」当前是禁用状态，无需暂停/恢复。");
+            Info($"任务「{name}」现在是禁用状态，不需要暂停。");
             return;
         }
-        var taskError = TaskErrorForName(name, config);
-        Info(taskError is not null
-            ? $"任务「{name}」无法启动：{TaskErrorHeadline(taskError)}\n请点「编辑」修正配置后保存。"
-            : $"任务「{name}」已保存但未能启动，请点顶部「查看日志」查看失败原因。");
+        Info(NotRunningHint(name));
     }
 
     private LogForm? _logForm;
@@ -579,11 +624,11 @@ public sealed class MainForm : Form
         ShowOwned(_resultForm);
     }
 
-    /// <summary>历史版本窗体（v1.9）：浏览该任务的旧版存档、还原、打开所在文件夹。</summary>
+    /// <summary>找回旧文件窗口（v1.9，原名历史版本）：浏览该任务的旧版存档、还原、另存、打开所在文件夹。</summary>
     internal void ShowHistory()
     {
         var name = SelectedTaskName();
-        if (name is null) { Info("请先在列表中点选（或勾选）一个任务，再查看它的历史版本。"); return; }
+        if (name is null) { Info("请先在列表中点选一个任务，再找回它的旧文件。"); return; }
         var config = _configs.FirstOrDefault(c => c.Name == name);
         if (config is null) return;
         var runner = _orchestrator?.Find(name);
@@ -595,39 +640,51 @@ public sealed class MainForm : Form
             log: _log));
     }
 
-    /// <summary>全量内容校验（v2.0.0 S4，仅手动触发）：确认代价后交通道执行——把两端元数据一致的
-    /// 文件各读一遍比对内容，发现「大小和修改时间都没变」的偏差并按语义修复。
-    /// 校验排队中或执行中时，同一个按钮改为取消（v2.0.1）。</summary>
+    /// <summary>全量内容校验（v2.0.0 S4，仅手动触发；v2.2.0 入口从工具条挪进「更多 ▾」）：确认代价后交通道执行——
+    /// 把两端元数据一致的文件各读一遍比对内容，发现「大小和修改时间都没变」的偏差并按语义修复。
+    /// 排队/进行中菜单项禁用，取消入口在详情面板（<see cref="ClickCancelVerify"/>）。</summary>
     private void VerifyContentSelected()
     {
         var runner = SelectedRunner();
-        if (runner is null) { Info("请先在列表中点选（或勾选）一个任务，再做内容校验。"); return; }
+        if (runner is null) { Info("请先在列表中点选一个任务，再做内容校验。"); return; }
         if (runner.IsVerifyPendingOrRunning)
         {
-            var cancel = MessageBox.Show(this,
-                $"取消任务「{runner.Name}」的内容校验？\n\n" +
-                "校验立即结束，任务本身继续同步；已经发现的偏差本次不修复，下次校验时会重新发现并修复。",
-                "取消内容校验", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-            if (cancel == DialogResult.Yes && !runner.TryCancelVerify())
-                Info("校验已经结束，无需取消。");
-            UpdateVerifyButtonText();
+            Info("这个任务正在做内容校验。想停下来，请在下面的详情里点「取消校验」。");
             return;
         }
-        var confirm = MessageBox.Show(this,
-            $"对任务「{runner.Name}」做全量内容校验？\n\n" +
-            "把两端元数据一致的每个文件各读一遍并比对内容哈希，能发现并修复「大小和修改时间都没变」的内容偏差。\n" +
-            "耗时与文件总量成正比（网络盘上可能非常久）。校验期间同步暂停，可随时点「取消校验」中止；确认后开始。",
-            "内容校验确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-        if (confirm != DialogResult.Yes) return;
+        var confirm = Confirm(
+            $"对任务「{runner.Name}」做内容校验？\n\n" +
+            "把两边的文件各读一遍、逐个比对内容，找出「大小和修改时间都没变、内容却不一样」的文件并修好。\n" +
+            "文件多的时候要跑很久，网络盘上更久。校验期间先不同步，想停就点下面详情里的「取消校验」。\n\n" +
+            "确定现在开始吗？",
+            "内容校验");
+        if (!confirm) return;
         if (!runner.TryVerifyContentNow())
             Info("任务已暂停或已停止，请先恢复后再做内容校验。");
-        UpdateVerifyButtonText();
+        UpdateVerifyState();
     }
 
-    /// <summary>校验排队中/执行中时同一个按钮变成「取消校验」（v2.0.1：此前没有取消入口——
-    /// 百万文件级的校验以小时计，点错了只能等它跑完）。两个文案等宽，切换不引起工具条重排。</summary>
-    private void UpdateVerifyButtonText()
-        => _btnVerifyContent.Text = SelectedRunner() is { IsVerifyPendingOrRunning: true } ? "取消校验" : "内容校验";
+    /// <summary>详情面板的「取消校验」（v2.2.0 从工具条挪来，v2.0.1 首次提供取消入口——百万文件级的校验以小时计，
+    /// 点错了不该只能等它跑完）：只在校验排队/进行中出现，紧挨着它要中止的那条校验进度。</summary>
+    internal void ClickCancelVerify()
+    {
+        if (TrackedRunner() is { IsVerifyPendingOrRunning: true } runner)
+        {
+            var cancel = Confirm(
+                $"取消任务「{runner.Name}」的内容校验？\n\n" +
+                "校验马上停下，同步照常继续。这次已经发现的偏差先不修复，下次校验时会重新发现并修复。",
+                "取消校验");
+            if (cancel && !runner.TryCancelVerify())
+                Info("校验已经结束，不用取消。");
+        }
+        UpdateDetails();
+    }
+
+    /// <summary>「更多 ▾」里的「内容校验…」：校验排队中/执行中禁用——同一任务不重复发起，取消走详情面板。</summary>
+    private void UpdateVerifyState()
+        => _miVerify.Enabled = SelectedRunner() is not { IsVerifyPendingOrRunning: true };
+
+    internal bool VerifyMenuItemEnabled => _miVerify.Enabled;
 
     // ---------- 数据 ----------
 
@@ -654,7 +711,7 @@ public sealed class MainForm : Form
         return true;
     }
 
-    /// <summary>状态图标：运行中=绿色箭头，暂停=黄色双竖条，已停止=红色圆圈，异常/无法启动=红圈叹号（与状态文字同行互补）。</summary>
+    /// <summary>状态图标：运行中=蓝色箭头，暂停=黄色双竖条，已停止=灰色圆圈，异常/无法启动=红圈叹号（与状态文字同行互补）。</summary>
     internal static string StateIconKey(SyncTaskConfig config, SyncTaskState state, string? taskError = null)
     {
         if (!config.Enabled) return "stopped";
@@ -866,8 +923,8 @@ public sealed class MainForm : Form
 
     internal DataGridView FailureGrid => _failureGrid;
 
-    /// <summary>「重新扫描同步」按钮可见性：有读不出来的目录/失败动作、且当前不在同步中。</summary>
-    internal bool RescanButtonVisible => _rescanRow.Visible;
+    /// <summary>详情面板「立即重试 / 重试还原」按钮可见性：有读不出来的目录/失败动作或还原待重试、且当前不在同步中。</summary>
+    internal bool RescanButtonVisible => _btnRescan.Visible;
 
     /// <summary>详情面板头部文本（测试断言占位符/摘要切换）。</summary>
     internal string DetailHeaderText => _detailHeader.Text;
@@ -936,6 +993,7 @@ public sealed class MainForm : Form
         {
             _listTip.Dispose();
             _detailTip.Dispose();
+            _moreMenu.Dispose();   // 「更多 ▾」弹出菜单不是窗体子控件，不会随窗体一起释放
         }
         base.Dispose(disposing);
     }
@@ -1065,7 +1123,7 @@ public sealed class MainForm : Form
                 configs.Count(c => _orchestrator?.Find(c.Name)?.Status.State == SyncTaskState.Error));
             // v1.8.1：文案与动作取同一个任务（SelectedRunner = 点选优先、勾选回退，与 PauseResumeSelected 同源）
             _btnPauseResume.Text = PauseResumeButtonText(SelectedRunner()?.Status.State ?? SyncTaskState.Idle);
-            UpdateVerifyButtonText();
+            UpdateVerifyState();
         }
         finally
         {
@@ -1078,8 +1136,7 @@ public sealed class MainForm : Form
 
     // ---------- 实时进度详情面板 ----------
 
-    /// <summary>详情面板刷新（每秒定时 + 勾选切换）。头部一律标注跟随的任务名：
-    /// 勾选多项时面板只跟随列表第一个勾选项，必须写明是谁，不能让用户猜。</summary>
+    /// <summary>详情面板刷新（每秒定时 + 点选/勾选切换）。头部一律标注当前任务名，不让用户猜面板在说谁。</summary>
     internal void UpdateDetails()
     {
         UpdateDetailsCore();
@@ -1093,9 +1150,13 @@ public sealed class MainForm : Form
         var runner = TrackedRunner();
         if (runner is null)
         {
+            // 没有在跑的任务：情景按钮一律收起
+            _btnRescan.Visible = false;
+            _btnCancelVerify.Visible = false;
+            _rescanRow.Visible = false;
             // v2.0.3：配置无效/启动失败的任务没有 runner，但必须让用户看到「为什么它不动」——
             // 旧实现只显示占位符，任务行还是绿箭+等待文件变化，用户点同步才得到一句模糊提示
-            var trackedName = TrackedTaskName();
+            var trackedName = SelectedTaskName();
             var config = trackedName is null ? null : _configs.FirstOrDefault(c => c.Name == trackedName);
             var taskError = trackedName is null ? null : TaskErrorForName(trackedName, config);
             if (config is not null && taskError is not null)
@@ -1103,24 +1164,22 @@ public sealed class MainForm : Form
                 var errorLabel = TaskErrorStatusText(taskError);
                 _detailHeader.Text = $"「{trackedName}」{TaskErrorHeadline(taskError)}";
                 _detailCurrent.Text = errorLabel == "配置错误"
-                    ? "请点上方「编辑」修正配置后保存（保存时会重新校验）"
-                    : "请点上方「查看日志」查看启动失败详情";
+                    ? "请点「修改设置」改好后保存（保存时会再检查一次）"
+                    : "请点工具条右侧的「更多 ▾」→「运行日志」查看失败原因";
                 _detailInfo.Text = "";
                 _detailBar.Visible = false;
                 _detailLog.Visible = false;
                 _failureSummary.Visible = false;
                 _failureGrid.Visible = false;
-                _rescanRow.Visible = false;
                 return;
             }
-            _detailHeader.Text = "勾选上方任务查看实时进度";
+            _detailHeader.Text = "点选上方任务查看实时进度";
             _detailCurrent.Text = "";
             _detailInfo.Text = "";
             _detailBar.Visible = false;
             _detailLog.Visible = false;      // 空块折叠：不占面板高度（对齐冲突表做法）
             _failureSummary.Visible = false;
             _failureGrid.Visible = false;
-            _rescanRow.Visible = false;
             return;
         }
 
@@ -1290,7 +1349,13 @@ public sealed class MainForm : Form
         // 但失败还原仍可重试）；同步进行中不显示——通道进行中的点击只会排到收尾之后，看着像没反应
         var retryRestore = runner.HasFailedRestoreToRetry;
         _btnRescan.Text = RescanButtonText(retryRestore);
-        _rescanRow.Visible = (failureRows.Count > 0 || retryRestore) && status.State != SyncTaskState.Syncing;
+        var showRescan = (failureRows.Count > 0 || retryRestore) && status.State != SyncTaskState.Syncing;
+        // v2.2.0：「取消校验」与校验进度同在——校验排队/进行中才出现，结束即收起
+        var showCancelVerify = runner.IsVerifyPendingOrRunning;
+        // 先放行按钮行再设置行内按钮：行不可见时设子控件可见，读回来的可见性恒为 false（含父链）
+        _rescanRow.Visible = showRescan || showCancelVerify;
+        _btnRescan.Visible = showRescan;
+        _btnCancelVerify.Visible = showCancelVerify;
     }
 
     /// <summary>v2.1 B4：失败卡片的一行（位置 / 原因 / 建议）。</summary>
@@ -1305,7 +1370,7 @@ public sealed class MainForm : Form
             rows.Add(new FailureCardRow(
                 $"【{(e.OnLocalSide ? "本地" : "远程")}】{e.RelPath}",
                 e.Reason,
-                "检查该目录的访问权限与网络盘连接，恢复后自动重试；也可点『重新扫描同步』立即重试"));
+                "检查该目录的访问权限与网络盘连接，恢复后自动重试；也可点『立即重试』"));
         foreach (var path in live.UnknownFiles ?? [])
             rows.Add(new FailureCardRow(
                 path,
@@ -1315,7 +1380,7 @@ public sealed class MainForm : Form
             rows.Add(new FailureCardRow(
                 f.Action.RelPath,
                 f.Reason,
-                f.Advice ?? "点『打开日志目录』查看详情，排除后点『重新扫描同步』"));
+                f.Advice ?? "打开『运行日志』查看详情，排除后点『立即重试』"));
         hidden = Math.Max(0, rows.Count - maxRows);
         if (hidden > 0) rows = rows.Take(maxRows).ToList();
         return rows;
