@@ -464,6 +464,9 @@ public sealed class SyncTaskRunner : IDisposable
             bool eventTriggered;   // 这一轮走增量扫描（纯事件触发且开关开启，v2.0.0 S3）
             bool restore;    // 这一轮走历史还原（v2.0.0 S2-c，还原期间不跑同步）
             bool verify;     // 这一轮走全量内容校验（v2.0.0 S4，手动触发）
+            bool firstPass;  // 首轮对账（启动后的第一通道，通常是全量大扫描，v2.2.1 摘要单独立标签）
+            bool trigManual, trigEvent, trigPoll, trigFull;   // 触发来源（v2.2.1 摘要标签；锁内取样）
+            string triggerLabel;
             RestoreRequest restoreRequest = default;
             lock (_gate)
             {
@@ -490,10 +493,18 @@ public sealed class SyncTaskRunner : IDisposable
                 }
                 // 纯校验请求走内容校验通道；混合时先跑普通通道、校验请求保留到下一拍
                 verify = _verifyDue && !_passRequested && !_manualSync && !_pollDue && !_retryDue && !_fullPassDue && _restoreRequest is null;
+                // 触发来源在旗标清零前取样（v2.2.1 摘要标签）：手动 > 事件 > 轮询 > 补跑，首轮优先
+                firstPass = _passesRun == 0;
+                trigManual = _manualSync;
+                trigEvent = _passRequested;
+                trigPoll = _pollDue;
+                trigFull = _fullPassDue;
                 _passRequested = _manualSync = _pollDue = _retryDue = _fullPassDue = false;
                 if (verify) _verifyDue = false;   // v2.0.1：只有真的被执行才清——旧实现无条件清零，与其他触发撞拍时用户点的校验被静默丢弃
             }
             if (!run) continue;
+            _passesRun++;
+            triggerLabel = PassTriggerLabel(firstPass, verify, trigManual, trigEvent, trigPoll, trigFull);
             if (restore)
             {
                 Volatile.Write(ref _restoreRunning, 1);
@@ -503,12 +514,12 @@ public sealed class SyncTaskRunner : IDisposable
             else if (verify)
             {
                 Volatile.Write(ref _verifyRunning, 1);   // 界面据此把「内容校验」切成「取消校验」
-                try { RunOnePass(allowIncremental: false, verifyContent: true); }
+                try { RunOnePass(allowIncremental: false, verifyContent: true, triggerLabel: triggerLabel); }
                 finally { Volatile.Write(ref _verifyRunning, 0); }
             }
             else if (probe) RunProbePass();
             else if (targeted) RunTargetedRetryPass();
-            else RunOnePass(allowIncremental: eventTriggered);
+            else RunOnePass(allowIncremental: eventTriggered, triggerLabel: triggerLabel);
         }
     }
 
@@ -568,8 +579,60 @@ public sealed class SyncTaskRunner : IDisposable
     internal static bool ShouldRetryTargeted(int failedCount, bool hasRenameFailure, bool armedForActions)
         => armedForActions && failedCount > 0 && failedCount <= MaxTargetedRetryPaths && !hasRenameFailure;
 
-    private void RunOnePass(bool allowIncremental = false, bool verifyContent = false)
+    // ---------- v2.2.1 轮次小结日志 ----------
+
+    private int _passesRun;   // 本实例已跑过的通道数（含还原/复查/定点）：首轮对账单独立标签
+
+    /// <summary>触发方式标签（纯函数，测试锁定）：启动首轮优先（首个对账通常是一次全量大扫描），
+    /// 其余按来源取最强的一个；全不匹配时「自动」兜底（按 run 判定不可达）。</summary>
+    internal static string PassTriggerLabel(bool firstPass, bool verifyContent, bool manual, bool eventSource, bool poll, bool fullPassDue)
+        => firstPass ? "启动首轮"
+         : verifyContent ? "内容校验"
+         : manual ? "手动同步"
+         : eventSource ? "事件触发"
+         : poll ? "周期对账"
+         : fullPassDue ? "补跑全量"
+         : "自动";
+
+    /// <summary>扫描模式标签：仅纯事件触发且增量开启且监听有效（allowIncremental）才走增量，其余全量。</summary>
+    internal static string PassModeLabel(bool allowIncremental)
+        => allowIncremental ? "增量" : "全量";
+
+    /// <summary>每轮同步结束的小结行（纯函数，测试锁定）。只在这一轮有动作、有失败/读不了（目录或文件）
+    /// 或耗时 ≥1 秒时返回内容，空闲空轮返回 null 不刷屏。</summary>
+    internal static string? BuildPassSummaryLog(string taskName, string trigger, string mode,
+        int scannedEntries, TimeSpan duration,
+        int copied, long copiedBytes, int deleted, int renamed, int conflicts, int failed,
+        int scanErrors, int unknownFiles, long workingSetBytes)
     {
+        var hasWork = copied + deleted + renamed + conflicts > 0 || failed > 0 || scanErrors > 0 || unknownFiles > 0;
+        if (!hasWork && duration < TimeSpan.FromSeconds(1)) return null;
+        var scan = scannedEntries >= 0 ? $"扫描 {scannedEntries.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} 项，" : "";
+        var bytes = copied > 0 ? $"共 {FormatBytes(copiedBytes)}" : "";
+        var mb = (long)Math.Round(workingSetBytes / 1024d / 1024d);
+        return $"任务 {taskName}：本轮完成（{trigger}，{mode}）{scan}用时 {duration.TotalSeconds.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)} 秒；"
+             + $"复制 {copied} 个{bytes}，删除 {deleted}，改名 {renamed}，冲突 {conflicts}，失败 {failed}；内存 {mb} MB";
+    }
+
+    /// <summary>紧凑字节数（0.# 单位）：8 B / 3.5 KB / 520 MB / 1.3 GB。</summary>
+    internal static string FormatBytes(long bytes) => bytes switch
+    {
+        >= 1L << 30 => $"{bytes / (double)(1L << 30):0.#} GB",
+        >= 1L << 20 => $"{bytes / (double)(1L << 20):0.#} MB",
+        >= 1L << 10 => $"{bytes / (double)(1L << 10):0.#} KB",
+        _ => $"{bytes} B",
+    };
+
+    /// <summary>当前进程工作集（任务管理器同口径）。失败吞掉返回 -1（摘要行照常写，只是没有内存段）。</summary>
+    private static long ProcessWorkingSetBytes()
+    {
+        try { using var p = System.Diagnostics.Process.GetCurrentProcess(); return p.WorkingSet64; }
+        catch { return -1; }
+    }
+
+    private void RunOnePass(bool allowIncremental = false, bool verifyContent = false, string triggerLabel = "自动")
+    {
+        var passStartedUtc = DateTime.UtcNow;   // 摘要行用时口径与 PassStartedUtc 同源
         // 通道开始快照：状态与阶段原子置位（Syncing + Scan 同帧发布）；日志/失败清单按「最近一轮」语义清空
         lock (_liveGate)
         {
@@ -587,7 +650,7 @@ public sealed class SyncTaskRunner : IDisposable
                 BytesTotal = -1,
                 CurrentBytesDone = -1,
                 CurrentBytesTotal = -1,
-                PassStartedUtc = DateTime.UtcNow,
+                PassStartedUtc = passStartedUtc,
                 PassEndedUtc = null,
                 ScannedItems = 0,
                 CurrentItem = null,
@@ -639,6 +702,17 @@ public sealed class SyncTaskRunner : IDisposable
             // 否则外部（用户排查/烟测）完全看不到这一轮发生了什么
             if (result.UnknownFileCount > 0)
                 _log.Info($"任务 {_config.Name}：{result.UnknownFileCount} 个文件暂时读不了（被占用等），本轮未同步、基线未动，稍后自动重试");
+
+            // v2.2.1：每轮一行小结（触发方式/全量增量/扫描条数/用时/动作计数/内存）——真实网络盘
+            // 试运行的性能与压力分析数据来源。只在有动作、有失败（或读不了）或耗时 ≥1 秒时写，
+            // 空闲空轮不刷屏；取消的通道不写（另有「通道已取消」日志）
+            var summaryLine = BuildPassSummaryLog(_config.Name, triggerLabel, PassModeLabel(allowIncremental),
+                result.ScannedEntries, DateTime.UtcNow - passStartedUtc,
+                result.Copied, result.UpBytes + result.DownBytes,
+                result.Deleted, result.Renamed, result.Conflicts, result.Failures.Count,
+                result.ScanErrors.Count, result.UnknownFileCount, ProcessWorkingSetBytes());
+            if (summaryLine is not null)
+                _log.Info(summaryLine);
 
             // 重试状态必须在 CompletePass 之前更新：它是 Live 快照的唯一发布点，
             // 发布之后再改 _nextRetryHint，UI 永远看不到新值
